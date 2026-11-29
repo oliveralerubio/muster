@@ -1153,6 +1153,10 @@ fn sync_status_succeeded(state_dir: &Path) -> bool {
 
 /// Remove embedded credentials (passwords, tokens, query params) from a Git
 /// remote URL before exposing it to the UI.
+///
+/// Handles Git remote-helper prefixes (`<helper>::<url>`) and all `scheme://`
+/// URLs. SCP-like remotes (`[user@]host:path`) have no password syntax in Git
+/// (everything after the first `:` is the repository path) and are kept intact.
 fn scrub_remote_url(raw: &str) -> String {
     let url = raw.trim();
     // Git remote-helper syntax: `<helper>::<inner>` (e.g. `https::https://...`).
@@ -1165,8 +1169,9 @@ fn scrub_remote_url(raw: &str) -> String {
         let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, tail) = rest.split_at(split_at);
         let is_file = scheme.eq_ignore_ascii_case("file");
-        let is_ssh =
-            scheme.eq_ignore_ascii_case("ssh") || scheme.eq_ignore_ascii_case("git+ssh");
+        let is_ssh = scheme.eq_ignore_ascii_case("ssh")
+            || scheme.eq_ignore_ascii_case("git+ssh")
+            || scheme.eq_ignore_ascii_case("ssh+git");
         // Drop query and fragment parameters on network remotes so `?token=...` never leaks.
         let clean_tail = if is_file {
             tail
@@ -1189,31 +1194,6 @@ fn scrub_remote_url(raw: &str) -> String {
             return format!("{scheme}://{hostport}{clean_tail}");
         }
         return format!("{scheme}://{authority}{clean_tail}");
-    }
-    // SCP-like syntax: `[user[:pass]@]host:path` (no scheme, no `/` before `:`).
-    // Only scrub a password when `:` appears before `@` prior to the `host:path` colon,
-    // leaving `@` inside the repository path (e.g. `git@host:repo@release.git`) untouched.
-    if let Some(colon1) = url.find(':') {
-        let slash1 = url.find('/');
-        if slash1.is_none_or(|s| colon1 < s) {
-            let before_colon1 = &url[..colon1];
-            let after_colon1 = &url[colon1 + 1..];
-            if !before_colon1.contains('@') {
-                if let Some(colon2) = after_colon1.find(':') {
-                    let mid = &after_colon1[..colon2];
-                    if !mid.contains('/') {
-                        if let Some((_pass, host)) = mid.rsplit_once('@') {
-                            let path_part = &after_colon1[colon2..];
-                            return if before_colon1.is_empty() {
-                                format!("{host}{path_part}")
-                            } else {
-                                format!("{before_colon1}@{host}{path_part}")
-                            };
-                        }
-                    }
-                }
-            }
-        }
     }
     url.to_owned()
 }
@@ -1245,12 +1225,24 @@ mod tests {
             "ftp://files.example.com/fleet.git"
         );
         assert_eq!(
-            scrub_remote_url("ssh://git:pass@example.com/org/repo.git"),
+            scrub_remote_url("ssh://git:pass:word@example.com/org/repo.git"),
             "ssh://git@example.com/org/repo.git"
         );
         assert_eq!(
             scrub_remote_url("ssh://git@example.com/org/repo.git"),
             "ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git+ssh://git@example.com/org/repo.git"),
+            "git+ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh+git://git@example.invalid/org/repo.git"),
+            "ssh+git://git@example.invalid/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh+git://git:p@ss:word@example.invalid/org/repo.git?x=1"),
+            "ssh+git://git@example.invalid/org/repo.git"
         );
         assert_eq!(
             scrub_remote_url("git@github.com:org/repo.git"),
@@ -1261,12 +1253,8 @@ mod tests {
             "git@example.invalid:repo@release.git"
         );
         assert_eq!(
-            scrub_remote_url("user:p@ss@example.invalid:org/repo@release.git"),
-            "user@example.invalid:org/repo@release.git"
-        );
-        assert_eq!(
-            scrub_remote_url("user:pass@github.com:org/repo.git"),
-            "user@github.com:org/repo.git"
+            scrub_remote_url("example.invalid:repo@release:tag.git"),
+            "example.invalid:repo@release:tag.git"
         );
         assert_eq!(
             scrub_remote_url("/tmp/fleet-remote.git"),

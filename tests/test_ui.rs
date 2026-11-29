@@ -2080,24 +2080,28 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
     assert!(!body.contains("AGE-SECRET-KEY"), "age secret key leaked");
     assert!(!body.contains(&signing_key_hex), "signing key leaked");
 
-    // 5. Verify SCP-like SSH remote containing '@' in the repository path is preserved verbatim.
-    let status_git = Command::new("git")
-        .args([
-            "-C",
-            env.config_dir().to_str().unwrap(),
-            "remote",
-            "set-url",
-            "origin",
-            "git@example.invalid:repo@release.git",
-        ])
-        .status()
-        .expect("git remote set-url");
-    assert!(status_git.success());
-    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
-    assert_eq!(status, 200, "{body}");
-    let ssh_at: Value = serde_json::from_str(&body).expect("ssh onboarding JSON");
-    assert_eq!(
-        ssh_at["result"]["remote_url"],
-        "git@example.invalid:repo@release.git"
-    );
+    // 5. Verify SCP-like SSH remotes with '@' and ':' in the path and `ssh+git://`
+    //    remotes preserve their exact account/host/path verbatim.
+    for remote in [
+        "git@example.invalid:repo@release.git",
+        "example.invalid:repo@release:tag.git",
+        "ssh+git://git@example.invalid/org/repo.git",
+    ] {
+        let status_git = Command::new("git")
+            .args([
+                "-C",
+                env.config_dir().to_str().unwrap(),
+                "remote",
+                "set-url",
+                "origin",
+                remote,
+            ])
+            .status()
+            .expect("git remote set-url");
+        assert!(status_git.success());
+        let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+        assert_eq!(status, 200, "{body}");
+        let res: Value = serde_json::from_str(&body).expect("ssh onboarding JSON");
+        assert_eq!(res["result"]["remote_url"], remote);
+    }
 }
