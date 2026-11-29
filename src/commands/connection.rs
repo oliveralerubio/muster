@@ -392,10 +392,13 @@ pub(crate) fn start(ctx: &Context, params: &Params) -> Result<Attempt, MusterErr
             .and_then(|p| p.service.as_deref())
         {
             if declared != service {
-                return Err(MusterError::Usage(format!(
-                    "{reference} is declared for the service `{declared}`; pick another --id"
-                )));
+                return Err(service_conflict(&reference, &id, declared));
             }
+        }
+    }
+    if let Some(stored) = local.tokens.load(&id).ok().flatten() {
+        if stored.service != service {
+            return Err(service_conflict(&reference, &id, &stored.service));
         }
     }
     let app = local.apps.app(&service)?;
@@ -495,6 +498,20 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 /// Store the tokens, declare the connection in `muster.toml` when needed,
 /// and publish that change. Holds the mutation lock only for this step, not
 /// while the person is in the browser.
+/// `reference` already belongs to another provider. Connecting it again
+/// with a different one would hand that connection's `allow` list and
+/// approval to a new account.
+fn service_conflict(reference: &str, id: &str, existing: &str) -> MusterError {
+    MusterError::Usage(format!(
+        "{reference} is already used for the service `{existing}`; pick another --id, or \
+         disconnect it first with `muster connection rm {id}`"
+    ))
+    .with_diagnostic(
+        "connection_service_conflict",
+        Some(format!("muster connection rm {id}")),
+    )
+}
+
 pub(crate) fn finish(
     ctx: &mut Context,
     spec: &ProviderSpec,
@@ -509,6 +526,17 @@ pub(crate) fn finish(
     let local = Local::open(&ctx.config_dir, &ctx.state_dir)?;
     let mut manifest = Manifest::load(&ctx.config_dir)?;
     let current = manifest.secrets.get(&reference).cloned();
+    let previous = local.tokens.load(&record.id).ok().flatten();
+    // Checked again under the lock: another attempt for the same id may have
+    // finished while this one waited for the browser.
+    let existing = current
+        .as_ref()
+        .and_then(|p| p.service.clone())
+        .or_else(|| previous.as_ref().map(|p| p.service.clone()));
+    if let Some(existing) = existing.filter(|s| *s != record.service) {
+        let _ = oauth::revoke(spec, app, &record);
+        return Err(service_conflict(&reference, &record.id, &existing));
+    }
     let mut policy: SecretPolicy = current.clone().unwrap_or_default();
     policy.service = Some(record.service.clone());
     if !allow.is_empty() {
@@ -518,7 +546,6 @@ pub(crate) fn finish(
         policy.approval = approval;
     }
     let changed = current.as_ref() != Some(&policy);
-    let previous = local.tokens.load(&record.id).ok().flatten();
     local.tokens.save(&record)?;
     crate::audit::record(&ctx.state_dir, "connection.connect", &reference)?;
     let mut committed = false;

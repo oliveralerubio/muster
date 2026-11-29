@@ -43,6 +43,13 @@ pub struct State {
     pub rotate_refresh: bool,
     /// Answer every refresh with `invalid_grant`.
     pub reject_refresh: bool,
+    /// Error descriptions echo what the client sent (token, verifier, client
+    /// secret), like a careless provider would.
+    pub echo_secrets_in_errors: bool,
+    /// Answer every code exchange with `invalid_grant`.
+    pub reject_exchange: bool,
+    /// The PKCE verifier of the last code exchange.
+    pub last_verifier: String,
     /// Delay inside the refresh handler, to widen races.
     pub refresh_delay: Duration,
     pub authorize_queries: Vec<HashMap<String, String>>,
@@ -387,11 +394,18 @@ fn token(state: &Arc<Mutex<State>>, request: tiny_http::Request, form: HashMap<S
         let mut s = state.lock().unwrap();
         let presented = form.get("refresh_token").cloned().unwrap_or_default();
         if s.reject_refresh || !s.live_refresh.contains(&presented) {
+            let description = if s.echo_secrets_in_errors {
+                format!(
+                    "refresh token {presented} of client {client_id}:{client_secret} was revoked"
+                )
+            } else {
+                "The refresh token is invalid or was revoked".to_owned()
+            };
             drop(s);
             json_reply(
                 request,
                 400,
-                serde_json::json!({"error": "invalid_grant", "error_description": "The refresh token is invalid or was revoked"}),
+                serde_json::json!({"error": "invalid_grant", "error_description": description}),
             );
             return;
         }
@@ -432,6 +446,21 @@ fn token(state: &Arc<Mutex<State>>, request: tiny_http::Request, form: HashMap<S
         return;
     };
     let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+    s.last_verifier = verifier.clone();
+    if s.reject_exchange {
+        let message = if s.echo_secrets_in_errors {
+            format!("code {code} with verifier {verifier} and secret {client_secret} rejected")
+        } else {
+            "rejected".to_owned()
+        };
+        drop(s);
+        json_reply(
+            request,
+            400,
+            serde_json::json!({"error": "invalid_grant", "error_description": message, "message": message}),
+        );
+        return;
+    }
     let computed = base64url(&Sha256::digest(verifier.as_bytes()));
     if grant.method != "S256" || computed != grant.challenge || verifier.len() < 43 {
         drop(s);

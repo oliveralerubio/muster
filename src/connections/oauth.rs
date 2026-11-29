@@ -188,6 +188,21 @@ struct TokenRequest<'a> {
     spec: &'a ProviderSpec,
     app: &'a OAuthApp,
     fields: Vec<(&'static str, Zeroizing<String>)>,
+    /// Values the provider's answer must never echo back to a person.
+    sensitive: Vec<Zeroizing<String>>,
+}
+
+/// A provider's answer and the values to redact from any text it contains.
+struct Answer {
+    status: u16,
+    body: Zeroizing<String>,
+    sensitive: Vec<Zeroizing<String>>,
+}
+
+impl Answer {
+    fn json(&self) -> Option<Value> {
+        serde_json::from_str(&self.body).ok()
+    }
 }
 
 impl<'a> TokenRequest<'a> {
@@ -196,7 +211,30 @@ impl<'a> TokenRequest<'a> {
             spec,
             app,
             fields: Vec::new(),
+            sensitive: app
+                .client_secret
+                .iter()
+                .map(|s| Zeroizing::new(s.expose().to_owned()))
+                .collect(),
         }
+    }
+
+    /// Add a field whose value is a credential (code, verifier, token).
+    fn secret(mut self, name: &'static str, value: &str) -> Self {
+        self.sensitive.push(Zeroizing::new(value.to_owned()));
+        self.field(name, value)
+    }
+
+    fn send(
+        self,
+        result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Answer, OAuthError> {
+        let (status, body) = read_response(self.spec, result)?;
+        Ok(Answer {
+            status,
+            body,
+            sensitive: self.sensitive,
+        })
     }
 
     fn field(mut self, name: &'static str, value: &str) -> Self {
@@ -218,8 +256,8 @@ impl<'a> TokenRequest<'a> {
         Zeroizing::new(format!("Basic {}", base64_standard(pair.as_bytes())))
     }
 
-    /// POST to `url` and return `(status, body)`.
-    fn post(mut self, url: &str) -> Result<(u16, Zeroizing<String>), OAuthError> {
+    /// POST to `url` and return the provider's answer.
+    fn post(mut self, url: &str) -> Result<Answer, OAuthError> {
         let basic = self.spec.client_auth == ClientAuth::Basic;
         if !basic {
             let id = self.app.client_id.expose().to_owned();
@@ -251,7 +289,7 @@ impl<'a> TokenRequest<'a> {
                 request.send_json(Value::Object(body))
             }
         };
-        read_response(self.spec, result)
+        self.send(result)
     }
 }
 
@@ -273,8 +311,16 @@ fn read_response(
     Ok((status, Zeroizing::new(body)))
 }
 
-/// Provider text shown to humans: bounded, single line, no control characters.
-fn clean(text: &str) -> String {
+/// Provider text shown to humans: no credential the request carried (a
+/// careless provider may echo it), bounded, single line, no control
+/// characters.
+fn clean(text: &str, sensitive: &[Zeroizing<String>]) -> String {
+    let mut text = text.to_owned();
+    for value in sensitive.iter().filter(|v| v.len() >= 8) {
+        for form in crate::commands::secret::secret_redaction_forms(value) {
+            text = text.replace(&form, "<redacted>");
+        }
+    }
     let cleaned: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -283,15 +329,18 @@ fn clean(text: &str) -> String {
     cleaned.trim().to_owned()
 }
 
-fn provider_error(spec: &ProviderSpec, status: u16, json: Option<&Value>) -> OAuthError {
+fn provider_error(spec: &ProviderSpec, answer: &Answer) -> OAuthError {
+    let status = answer.status;
+    let json = answer.json();
+    let json = json.as_ref();
     let error = json
         .and_then(|j| j.get("error"))
         .and_then(Value::as_str)
-        .map(clean);
+        .map(|t| clean(t, &answer.sensitive));
     let description = json
         .and_then(|j| j.get("error_description").or_else(|| j.get("message")))
         .and_then(Value::as_str)
-        .map(clean);
+        .map(|t| clean(t, &answer.sensitive));
     let detail = match (&error, &description) {
         (Some(e), Some(d)) => format!("{e}: {d}"),
         (Some(e), None) => e.clone(),
@@ -307,18 +356,14 @@ fn provider_error(spec: &ProviderSpec, status: u16, json: Option<&Value>) -> OAu
     }
 }
 
-fn parse_token_response(
-    spec: &ProviderSpec,
-    status: u16,
-    body: &str,
-) -> Result<TokenResponse, OAuthError> {
-    let json: Option<Value> = serde_json::from_str(body).ok();
+fn parse_token_response(spec: &ProviderSpec, answer: &Answer) -> Result<TokenResponse, OAuthError> {
+    let json = answer.json();
     let has_error = json
         .as_ref()
         .and_then(|j| j.get("error"))
         .is_some_and(|e| !e.is_null() && e != false);
-    if has_error || !(200..300).contains(&status) {
-        return Err(provider_error(spec, status, json.as_ref()));
+    if has_error || !(200..300).contains(&answer.status) {
+        return Err(provider_error(spec, answer));
     }
     let Some(json) = json else {
         return Err(OAuthError::Transport(format!(
@@ -370,13 +415,13 @@ pub fn exchange_code(
     verifier: &SecretValue,
     redirect_uri: &str,
 ) -> Result<TokenResponse, OAuthError> {
-    let (status, body) = TokenRequest::new(spec, app)
+    let answer = TokenRequest::new(spec, app)
         .field("grant_type", "authorization_code")
-        .field("code", code)
+        .secret("code", code)
         .field("redirect_uri", redirect_uri)
-        .field("code_verifier", verifier.expose())
+        .secret("code_verifier", verifier.expose())
         .post(&spec.token_url)?;
-    parse_token_response(spec, status, &body)
+    parse_token_response(spec, &answer)
 }
 
 /// Trade a refresh token for a new access token (and maybe a new refresh token).
@@ -385,11 +430,11 @@ pub fn refresh(
     app: &OAuthApp,
     refresh_token: &SecretValue,
 ) -> Result<TokenResponse, OAuthError> {
-    let (status, body) = TokenRequest::new(spec, app)
+    let answer = TokenRequest::new(spec, app)
         .field("grant_type", "refresh_token")
-        .field("refresh_token", refresh_token.expose())
+        .secret("refresh_token", refresh_token.expose())
         .post(&spec.token_url)?;
-    parse_token_response(spec, status, &body)
+    parse_token_response(spec, &answer)
 }
 
 /// Revoke the grant behind `record` at the provider. `Ok(false)`: the
@@ -402,7 +447,7 @@ pub fn revoke(
     let Some(url) = &spec.revocation_url else {
         return Ok(false);
     };
-    let (status, body) = match spec.revocation {
+    let answer = match spec.revocation {
         Revocation::None => return Ok(false),
         Revocation::Rfc7009 => {
             // Revoking the refresh token revokes the grant (RFC 7009 section 2.1).
@@ -411,7 +456,7 @@ pub fn revoke(
                 None => (record.access_token.expose(), "access_token"),
             };
             TokenRequest::new(spec, app)
-                .field("token", token)
+                .secret("token", token)
                 .field("token_type_hint", hint)
                 .post(url)?
         }
@@ -422,11 +467,15 @@ pub fn revoke(
                 .header("Accept", "application/json")
                 .header("Authorization", bearer.as_str())
                 .send_form(Vec::<(&str, &str)>::new());
-            read_response(spec, result)?
+            TokenRequest::new(spec, app)
+                .secret("token", record.access_token.expose())
+                .send(result)?
         }
         Revocation::GithubGrant => {
             let url = url.replace("{client_id}", &form_encode(app.client_id.expose()));
-            let basic = TokenRequest::new(spec, app).basic_header();
+            let request =
+                TokenRequest::new(spec, app).secret("token", record.access_token.expose());
+            let basic = request.basic_header();
             let body = serde_json::json!({ "access_token": record.access_token.expose() });
             let result = agent()
                 .delete(&url)
@@ -434,18 +483,18 @@ pub fn revoke(
                 .header("Authorization", basic.as_str())
                 .force_send_body()
                 .send_json(body);
-            read_response(spec, result)?
+            request.send(result)?
         }
     };
-    let json: Option<Value> = serde_json::from_str(&body).ok();
-    let error = json
+    let error = answer
+        .json()
         .as_ref()
         .and_then(|j| j.get("error"))
         .is_some_and(|e| !e.is_null() && e != false);
-    if (200..300).contains(&status) && !error {
+    if (200..300).contains(&answer.status) && !error {
         Ok(true)
     } else {
-        Err(provider_error(spec, status, json.as_ref()))
+        Err(provider_error(spec, &answer))
     }
 }
 
@@ -477,11 +526,44 @@ mod tests {
             .clone()
     }
 
+    fn answer(status: u16, body: &str, sensitive: &[&str]) -> Answer {
+        Answer {
+            status,
+            body: Zeroizing::new(body.to_owned()),
+            sensitive: sensitive
+                .iter()
+                .map(|v| Zeroizing::new((*v).to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn provider_messages_never_echo_the_request_credentials() {
+        let slack = spec();
+        let token = "xoxe-1-secret/refresh+token";
+        let body = format!(
+            r#"{{"error":"invalid_refresh_token","error_description":"token {token} or {} or {} is dead"}}"#,
+            form_encode(token),
+            base64_standard(token.as_bytes()),
+        );
+        let Err(OAuthError::InvalidGrant(message)) =
+            parse_token_response(&slack, &answer(400, &body, &[token]))
+        else {
+            panic!("expected invalid_grant");
+        };
+        assert!(!message.contains("secret/refresh"), "{message}");
+        assert!(
+            !message.contains(&base64_standard(token.as_bytes())),
+            "{message}"
+        );
+        assert_eq!(message.matches("<redacted>").count(), 3, "{message}");
+    }
+
     #[test]
     fn token_responses_errors_and_nested_user_tokens() {
         let slack = spec();
         let ok = r#"{"ok":true,"authed_user":{"access_token":"xoxp-1","refresh_token":"xoxe-1","expires_in":"43200","scope":"chat:write,users:read","token_type":"user"}}"#;
-        let parsed = parse_token_response(&slack, 200, ok).unwrap();
+        let parsed = parse_token_response(&slack, &answer(200, ok, &[])).unwrap();
         assert_eq!(parsed.access_token.expose(), "xoxp-1");
         assert_eq!(parsed.expires_in, Some(43200));
         assert_eq!(
@@ -491,16 +573,16 @@ mod tests {
         // Slack and GitHub report errors with HTTP 200.
         let dead = r#"{"ok":false,"error":"invalid_refresh_token"}"#;
         assert!(matches!(
-            parse_token_response(&slack, 200, dead),
+            parse_token_response(&slack, &answer(200, dead, &[])),
             Err(OAuthError::InvalidGrant(_))
         ));
         let other = r#"{"error":"invalid_client"}"#;
         assert!(matches!(
-            parse_token_response(&slack, 401, other),
+            parse_token_response(&slack, &answer(401, other, &[])),
             Err(OAuthError::Rejected(_))
         ));
         assert!(matches!(
-            parse_token_response(&slack, 503, "down"),
+            parse_token_response(&slack, &answer(503, "down", &[])),
             Err(OAuthError::Transport(_))
         ));
     }

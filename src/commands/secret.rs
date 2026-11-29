@@ -1558,7 +1558,7 @@ fn scrub_secrets(
     (out, redacted)
 }
 
-fn secret_redaction_forms(value: &str) -> Vec<String> {
+pub(crate) fn secret_redaction_forms(value: &str) -> Vec<String> {
     let json_escaped = serde_json::to_string(value)
         .unwrap_or_default()
         .trim_matches('"')

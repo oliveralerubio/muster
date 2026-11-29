@@ -738,6 +738,120 @@ fn connection_obeys_allow_and_approval_like_any_secret() {
     s.assert_never_printed(&access);
 }
 
+// 12. A provider that echoes what it received in its error text (the refresh
+//     token, the PKCE verifier, the client secret) never gets those values
+//     printed or stored in a readable message.
+#[test]
+fn provider_error_text_never_reveals_tokens_or_the_client_secret() {
+    let s = Setup::new(true);
+    {
+        let mut state = s.fake.state();
+        state.echo_secrets_in_errors = true;
+        state.reject_exchange = true;
+    }
+    let failed = s.connect(&[]);
+    assert!(!failed.ok());
+    let verifier = s.fake.state().last_verifier.clone();
+    assert!(verifier.len() >= 43);
+    s.assert_never_printed(&verifier);
+    s.assert_never_printed(CLIENT_SECRET);
+    assert!(
+        failed.envelope.to_string().contains("<redacted>"),
+        "{}",
+        failed.envelope
+    );
+
+    {
+        let mut state = s.fake.state();
+        state.reject_exchange = false;
+        state.expires_in = Some(1);
+    }
+    assert!(s.connect(&[]).ok());
+    let refresh = s.fake.state().issued_refresh[0].clone();
+    s.fake.state().reject_refresh = true;
+    std::thread::sleep(PAST_EXPIRY);
+    let (_, envelope) = s.json(&["secret", "check", "oauth://fake"]);
+    assert_eq!(
+        diag_code(&envelope),
+        "connection_needs_reconnect",
+        "{envelope}"
+    );
+    s.ok(&["connection", "list"]);
+    let text = s
+        .env
+        .run(&["--format", "text", "connection", "list"])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    s.keep(&text);
+    // The reason is stored with the record; it must be redacted there too.
+    assert!(String::from_utf8_lossy(&text.stdout).contains("<redacted>"));
+    s.assert_never_printed(&refresh);
+    s.assert_never_printed(CLIENT_SECRET);
+}
+
+// 13. Two overlapping attempts for the same connection id with different
+//     providers: the second cannot take over the first connection's
+//     declaration (and its allow list) or its tokens.
+#[test]
+fn overlapping_attempts_cannot_swap_a_connections_provider() {
+    let s = Setup::new(true);
+    let dir = state_dir(&s.env).join("connections");
+    let mut catalog = std::fs::read_to_string(dir.join("providers.toml")).unwrap();
+    catalog.push_str(&s.fake.provider_toml("other", true));
+    std::fs::write(dir.join("providers.toml"), catalog).unwrap();
+    s.env
+        .run(&["connection", "app", "other", "--value-stdin"])
+        .write_stdin(format!("{CLIENT_ID}\n{CLIENT_SECRET}\n"))
+        .assert()
+        .success();
+
+    let start = |service: &str, extra: &[&str]| {
+        let mut args = vec![
+            "--format",
+            "json",
+            "connection",
+            "add",
+            service,
+            "--id",
+            "shared",
+            "--no-browser",
+            "--timeout",
+            "30",
+        ];
+        args.extend_from_slice(extra);
+        let mut child = spawn(&s.env, &args, &[]);
+        let (lines, stderr) = drain_stderr(&mut child);
+        let url = wait_for_url(&lines, &s.fake.base());
+        (child, stderr, url)
+    };
+    let (first, first_err, first_url) = start("fake", &["--allow", "claude"]);
+    let (second, second_err, second_url) = start("other", &[]);
+    let callback = browse(&first_url);
+    let first = finish(first, first_err, first_url, callback);
+    assert!(first.ok(), "{}", first.envelope);
+    let callback = browse(&second_url);
+    let second = finish(second, second_err, second_url, callback);
+    assert!(!second.ok(), "{}", second.envelope);
+    assert_eq!(
+        second.error().0,
+        "connection_service_conflict",
+        "{}",
+        second.envelope
+    );
+
+    let manifest = s.manifest();
+    assert!(manifest.contains("service = \"fake\""), "{manifest}");
+    assert!(!manifest.contains("service = \"other\""), "{manifest}");
+    let listed = s.ok(&["connection", "list"]);
+    assert_eq!(listed[0]["service"], "fake", "{listed}");
+    assert_eq!(listed[0]["state"], "active", "{listed}");
+    // The losing attempt's grant is revoked, the first one's tokens still work.
+    let state = s.fake.state();
+    assert!(state.revoked.contains(&state.issued_refresh[1]));
+    assert!(!state.revoked.contains(&state.issued_refresh[0]));
+}
+
 // 11. The renewal logic runs against an in-memory token store with no files,
 //     so another persistence (Cloud's PostgreSQL) can plug in.
 mod in_memory {
