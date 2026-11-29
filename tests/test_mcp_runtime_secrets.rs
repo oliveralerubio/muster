@@ -178,8 +178,7 @@ fn argv(server: &Value) -> Vec<&str> {
 }
 
 fn wrapper_command(env: &MusterEnv, server: &Value) -> Command {
-    let source = std::env::current_exe().unwrap();
-    let binary = source.parent().unwrap().parent().unwrap().join("muster");
+    let binary = Path::new(env!("CARGO_BIN_EXE_muster"));
     let link = env.bin.join("muster");
     if !link.exists() {
         std::os::unix::fs::symlink(&binary, &link).unwrap();
@@ -205,10 +204,18 @@ fn wrapper_command(env: &MusterEnv, server: &Value) -> Command {
 }
 
 fn capture(command: Command) -> Output {
+    let program = Path::new(command.get_program()).to_path_buf();
     TestCommand::from_std(command)
         .timeout(Duration::from_secs(10))
         .output()
-        .unwrap()
+        .unwrap_or_else(|e| {
+            let target = std::fs::read_link(&program).ok();
+            panic!(
+                "spawn {}: {e} (link target {target:?}, target exists: {})",
+                program.display(),
+                target.as_deref().is_some_and(Path::exists)
+            )
+        })
 }
 
 fn assert_wrapper(args: &[&str], agent: &str, config_dir: &Path, program: &str) {
