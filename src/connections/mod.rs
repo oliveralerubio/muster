@@ -108,8 +108,33 @@ impl VaultApps {
 
 impl AppCredentials for VaultApps {
     fn app(&self, service: &str) -> Result<OAuthApp, MusterError> {
-        let _ = service;
-        Err(MusterError::Operational("not implemented".into()))
+        let (id_name, secret_name) = app_secret_names(service);
+        let vault = crate::vault::Vault::open(&self.config_dir)?;
+        let names: Vec<String> = if vault.groups()?.iter().any(|g| g == APP_GROUP) {
+            vault.list(APP_GROUP)?.into_iter().map(|m| m.name).collect()
+        } else {
+            Vec::new()
+        };
+        if !names.contains(&id_name) {
+            let command = format!("muster connection app {service} --value-stdin");
+            return Err(MusterError::Usage(format!(
+                "no OAuth app is configured for `{service}`: register one with the provider \
+                 (see docs/guides/oauth-connections.md), then pipe its client id and client \
+                 secret, one per line, to `{command}`"
+            ))
+            .with_diagnostic("connection_app_missing", Some(command)));
+        }
+        let identity = crate::identity::Identity::load(&self.state_dir)?;
+        let client_id = vault.get(APP_GROUP, &id_name, &identity)?;
+        let client_secret = if names.contains(&secret_name) {
+            Some(vault.get(APP_GROUP, &secret_name, &identity)?)
+        } else {
+            None
+        };
+        Ok(OAuthApp {
+            client_id,
+            client_secret,
+        })
     }
 }
 
@@ -121,6 +146,37 @@ pub struct Connections<'a> {
     pub events: &'a dyn ConnectionEvents,
     /// Unix seconds now.
     pub clock: fn() -> i64,
+}
+
+/// The self-hosted implementations, opened for one machine.
+pub struct Local {
+    pub catalog: Catalog,
+    pub apps: VaultApps,
+    pub tokens: FileTokenStore,
+    pub events: LocalAudit,
+}
+
+impl Local {
+    pub fn open(config_dir: &Path, state_dir: &Path) -> Result<Self, MusterError> {
+        Ok(Self {
+            catalog: Catalog::load(state_dir)?,
+            apps: VaultApps::new(config_dir, state_dir),
+            tokens: FileTokenStore::new(state_dir),
+            events: LocalAudit {
+                state_dir: state_dir.to_owned(),
+            },
+        })
+    }
+
+    pub fn connections(&self) -> Connections<'_> {
+        Connections {
+            catalog: &self.catalog,
+            apps: &self.apps,
+            tokens: &self.tokens,
+            events: &self.events,
+            clock: now,
+        }
+    }
 }
 
 /// Unix seconds now.
@@ -167,25 +223,260 @@ pub enum ConnectionState {
     NeedsReconnect,
 }
 
+/// Seconds before expiry when a token is renewed: [`REFRESH_MARGIN_SECS`],
+/// capped at half of the token's lifetime.
+fn refresh_margin(record: &TokenRecord) -> i64 {
+    match record.expires_at {
+        Some(expires) => REFRESH_MARGIN_SECS.min((expires - record.issued_at).max(0) / 2),
+        None => 0,
+    }
+}
+
 /// The state of `record` at `now`.
 pub fn state_of(record: &TokenRecord, now: i64) -> ConnectionState {
-    let _ = (record, now);
-    ConnectionState::Active
+    if record.status == TokenStatus::NeedsReconnect {
+        return ConnectionState::NeedsReconnect;
+    }
+    match record.expires_at {
+        None => ConnectionState::Active,
+        Some(_) if record.refresh_token.is_some() => ConnectionState::Active,
+        Some(expires) if now >= expires => ConnectionState::NeedsReconnect,
+        Some(expires) if expires - now < 86_400 => ConnectionState::Expiring,
+        Some(_) => ConnectionState::Active,
+    }
+}
+
+/// The command a person runs to connect `id` again.
+pub fn reconnect_command(service: &str, id: &str) -> String {
+    if service == id {
+        format!("muster connection add {service}")
+    } else {
+        format!("muster connection add {service} --id {id}")
+    }
+}
+
+/// Explanation of why `record` is unusable, for humans and agents.
+pub fn reconnect_message(record: &TokenRecord, now: i64) -> Option<String> {
+    if state_of(record, now) != ConnectionState::NeedsReconnect {
+        return None;
+    }
+    let why = match (&record.last_error, record.status) {
+        (Some(error), TokenStatus::NeedsReconnect) => error.clone(),
+        _ => "the access token expired and the provider gave no refresh token".to_owned(),
+    };
+    Some(format!(
+        "{} must be connected again: {why}. A person must run `{}` (or press Connect in \
+         `muster ui`); an agent cannot fix this by retrying",
+        reference(&record.id),
+        reconnect_command(&record.service, &record.id)
+    ))
+}
+
+fn needs_reconnect(record: &TokenRecord, now: i64) -> MusterError {
+    let message = reconnect_message(record, now)
+        .unwrap_or_else(|| format!("{} must be connected again", reference(&record.id)));
+    MusterError::Operational(message).with_diagnostic(
+        "connection_needs_reconnect",
+        Some(reconnect_command(&record.service, &record.id)),
+    )
+}
+
+fn not_connected(id: &str) -> MusterError {
+    MusterError::Operational(format!(
+        "{} is not connected on this machine (its tokens live only on the machine that \
+         connected it); run `muster connection add <service> --id {id}` here",
+        reference(id)
+    ))
+    .with_diagnostic(
+        "connection_not_connected",
+        Some("muster connection list".into()),
+    )
+}
+
+/// `Ok(Some(token))`: usable now without a refresh. `Ok(None)`: refresh first.
+fn usable(record: &TokenRecord, now: i64) -> Result<Option<SecretValue>, MusterError> {
+    if record.status == TokenStatus::NeedsReconnect {
+        return Err(needs_reconnect(record, now));
+    }
+    let Some(expires) = record.expires_at else {
+        return Ok(Some(record.access_token.clone()));
+    };
+    if now < expires - refresh_margin(record) {
+        return Ok(Some(record.access_token.clone()));
+    }
+    if record.refresh_token.is_none() {
+        return if now < expires {
+            Ok(Some(record.access_token.clone()))
+        } else {
+            Err(needs_reconnect(record, now))
+        };
+    }
+    Ok(None)
 }
 
 /// A valid access token for `reference`, refreshed first when it is about to
 /// expire. `Ok(None)`: `reference` is not a connection.
+///
+/// One refresh at a time per connection: callers wait on the store's lock
+/// and then reuse the token the first caller obtained. Each call makes at
+/// most one request to the provider; a dead grant is recorded and never
+/// retried, and a temporary failure is not retried for
+/// [`FAILURE_COOLDOWN_SECS`].
 pub fn credential_for(
     connections: &Connections<'_>,
     reference: &str,
 ) -> Result<Option<SecretValue>, MusterError> {
-    let _ = (connections, reference);
-    Err(MusterError::Operational("not implemented".into()))
+    let Some(id) = connection_id(reference) else {
+        return Ok(None);
+    };
+    let before = connections
+        .tokens
+        .load(id)?
+        .ok_or_else(|| not_connected(id))?;
+    if let Some(token) = usable(&before, (connections.clock)())? {
+        return Ok(Some(token));
+    }
+    let _guard = connections.tokens.lock(id)?;
+    let mut record = connections
+        .tokens
+        .load(id)?
+        .ok_or_else(|| not_connected(id))?;
+    let now = (connections.clock)();
+    // Another caller refreshed while this one waited: its token is as fresh
+    // as the provider makes them, so a second refresh would gain nothing.
+    let refreshed_meanwhile = record.access_token.expose() != before.access_token.expose();
+    if refreshed_meanwhile && record.status == TokenStatus::Active {
+        return Ok(Some(record.access_token));
+    }
+    if let Some(token) = usable(&record, now)? {
+        return Ok(Some(token));
+    }
+    let still_valid = record.expires_at.is_some_and(|e| now < e);
+    if let Some(failed) = record.last_failure_at {
+        if now - failed < FAILURE_COOLDOWN_SECS {
+            return if still_valid {
+                Ok(Some(record.access_token.clone()))
+            } else {
+                Err(refresh_failed(
+                    &record,
+                    FAILURE_COOLDOWN_SECS - (now - failed),
+                ))
+            };
+        }
+    }
+    let spec = connections.catalog.require(&record.service)?;
+    let app = connections.apps.app(&record.service)?;
+    let refresh_token = record
+        .refresh_token
+        .clone()
+        .expect("usable() returns a token when there is no refresh token");
+    match oauth::refresh(spec, &app, &refresh_token) {
+        Ok(response) => {
+            record.access_token = response.access_token;
+            if let Some(rotated) = response.refresh_token {
+                record.refresh_token = Some(rotated);
+            }
+            record.token_type = response.token_type;
+            record.expires_at = response.expires_in.map(|s| now.saturating_add(s));
+            record.issued_at = now;
+            if let Some(scopes) = response.scopes {
+                record.scopes = scopes;
+            }
+            record.refreshed_at = Some(now);
+            record.status = TokenStatus::Active;
+            record.last_error = None;
+            record.last_failure_at = None;
+            connections.tokens.save(&record)?;
+            connections.events.record("connection.refresh", reference)?;
+            Ok(Some(record.access_token))
+        }
+        Err(OAuthError::InvalidGrant(why)) => {
+            record.status = TokenStatus::NeedsReconnect;
+            record.last_error = Some(why);
+            connections.tokens.save(&record)?;
+            connections
+                .events
+                .record("connection.refresh_failed", reference)?;
+            Err(needs_reconnect(&record, now))
+        }
+        Err(other) => {
+            record.last_error = Some(other.to_string());
+            record.last_failure_at = Some(now);
+            connections.tokens.save(&record)?;
+            connections
+                .events
+                .record("connection.refresh_failed", reference)?;
+            if still_valid {
+                Ok(Some(record.access_token))
+            } else {
+                Err(refresh_failed(&record, FAILURE_COOLDOWN_SECS))
+            }
+        }
+    }
+}
+
+fn refresh_failed(record: &TokenRecord, retry_in: i64) -> MusterError {
+    MusterError::Unavailable(format!(
+        "cannot renew the access token of {}: {}. Muster tries again on a use after {retry_in}s; \
+         if it keeps failing, check the OAuth app with `muster connection providers`",
+        reference(&record.id),
+        record.last_error.as_deref().unwrap_or("unknown error"),
+    ))
+    .with_diagnostic("connection_refresh_failed", None)
+}
+
+/// The result of [`disconnect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disconnected {
+    /// Whether tokens were stored for the connection.
+    pub had_tokens: bool,
+    /// Whether the provider confirmed the revocation.
+    pub revoked: bool,
+    /// Why revocation did not happen or failed (the tokens are deleted anyway).
+    pub revoke_note: Option<String>,
 }
 
 /// Revoke the grant at the provider (when it has an endpoint) and delete the
-/// tokens. Returns whether the provider confirmed a revocation.
-pub fn disconnect(connections: &Connections<'_>, id: &str) -> Result<bool, MusterError> {
-    let _ = (connections, id);
-    Err(MusterError::Operational("not implemented".into()))
+/// tokens. The tokens are deleted even when revocation fails; the result
+/// says so, so the person can revoke the grant in the provider's settings.
+pub fn disconnect(connections: &Connections<'_>, id: &str) -> Result<Disconnected, MusterError> {
+    let _guard = connections.tokens.lock(id)?;
+    let Some(record) = connections.tokens.load(id)? else {
+        return Ok(Disconnected {
+            had_tokens: false,
+            revoked: false,
+            revoke_note: None,
+        });
+    };
+    let outcome = connections
+        .catalog
+        .require(&record.service)
+        .and_then(|spec| Ok((spec, connections.apps.app(&record.service)?)));
+    let (revoked, revoke_note) = match outcome {
+        Ok((spec, app)) => match oauth::revoke(spec, &app, &record) {
+            Ok(true) => (true, None),
+            Ok(false) => (
+                false,
+                Some(format!(
+                    "{} has no revocation endpoint; remove the app's access in its settings{}",
+                    spec.display_name,
+                    spec.setup_url
+                        .as_deref()
+                        .map(|u| format!(" ({u})"))
+                        .unwrap_or_default()
+                )),
+            ),
+            Err(e) => (false, Some(format!("revocation failed: {e}"))),
+        },
+        Err(e) => (false, Some(format!("cannot revoke: {e}"))),
+    };
+    connections.tokens.delete(id)?;
+    connections
+        .events
+        .record("connection.disconnect", &reference(id))?;
+    Ok(Disconnected {
+        had_tokens: true,
+        revoked,
+        revoke_note,
+    })
 }

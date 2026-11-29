@@ -293,6 +293,10 @@ pub struct SecretPolicy {
     #[serde(default)]
     pub approval: SecretApproval,
     pub approval_ttl: Option<String>,
+    /// Known service the secret is for (`github`, `google`, ...). Required
+    /// for a connection (`oauth://<id>`), where it names the OAuth provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -606,6 +610,17 @@ impl Manifest {
             }
             crate::secrets::SecretRef::parse(reference)
                 .map_err(|e| invalid(format!("secrets: {e}")))?;
+            if let Some(service) = &policy.service {
+                if !crate::secrets::is_name(service) {
+                    return Err(invalid(format!(
+                        "secrets.\"{reference}\".service: invalid service id `{service}`"
+                    )));
+                }
+            } else if crate::connections::connection_id(reference).is_some() {
+                return Err(invalid(format!(
+                    "secrets.\"{reference}\": a connection needs `service = \"<provider id>\"`"
+                )));
+            }
             for entry in policy.allow_list() {
                 validate_allow_entry(entry)
                     .map_err(|e| invalid(format!("secrets.\"{reference}\".allow: {e}")))?;

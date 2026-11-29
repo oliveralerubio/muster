@@ -336,6 +336,7 @@ fn connect_uses_pkce_and_state_and_keeps_tokens_encrypted() {
         connected.stderr
     );
     assert_eq!(connected.callback.0, 200, "{}", connected.callback.1);
+    assert!(!connected.authorize_url.contains(CLIENT_SECRET));
 
     let state = s.fake.state();
     let query = &state.authorize_queries[0];

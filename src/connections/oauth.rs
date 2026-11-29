@@ -2,10 +2,19 @@
 //! refresh, and revocation (RFC 7009), over the repo's blocking HTTP client.
 //! Nothing here touches files: Cloud reuses it with its own redirect URI.
 
-use crate::connections::providers::ProviderSpec;
+use std::time::Duration;
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::connections::providers::{BodyFormat, ClientAuth, ProviderSpec, Revocation};
 use crate::connections::store::TokenRecord;
 use crate::errors::MusterError;
 use crate::secrets::SecretValue;
+
+/// Largest token endpoint answer Muster reads.
+const MAX_BODY: u64 = 256 * 1024;
 
 /// The client credentials of the OAuth app registered at a provider.
 #[derive(Clone, Debug)]
@@ -36,7 +45,8 @@ pub struct TokenResponse {
     pub scopes: Option<Vec<String>>,
 }
 
-/// A failed token, refresh or revocation request.
+/// A failed token, refresh or revocation request. Messages never contain
+/// token values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OAuthError {
     /// The grant is dead (`invalid_grant` or the provider's equivalent):
@@ -44,7 +54,8 @@ pub enum OAuthError {
     InvalidGrant(String),
     /// The provider answered with another error.
     Rejected(String),
-    /// No usable answer (network, timeout, malformed body).
+    /// No usable answer (network, timeout, 5xx, malformed body). May be
+    /// temporary.
     Transport(String),
 }
 
@@ -58,10 +69,66 @@ impl std::fmt::Display for OAuthError {
     }
 }
 
+/// Base64url without padding (RFC 4648 section 5).
+pub fn base64url(bytes: &[u8]) -> String {
+    encode_base64(
+        bytes,
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+        false,
+    )
+}
+
+fn base64_standard(bytes: &[u8]) -> String {
+    encode_base64(
+        bytes,
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        true,
+    )
+}
+
+fn encode_base64(bytes: &[u8], alphabet: &[u8; 64], pad: bool) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for i in 0..=chunk.len() {
+            out.push(alphabet[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+        if pad {
+            for _ in chunk.len()..3 {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `application/x-www-form-urlencoded` / RFC 3986 unreserved encoding.
+pub fn form_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 32 random bytes, base64url (43 characters).
+fn random_token() -> Result<SecretValue, MusterError> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(bytes.as_mut())
+        .map_err(|e| MusterError::Operational(format!("no randomness for OAuth: {e}")))?;
+    Ok(SecretValue::new(base64url(bytes.as_ref())))
+}
+
 /// `BASE64URL(SHA256(verifier))`, the S256 code challenge.
 pub fn pkce_challenge(verifier: &str) -> String {
-    let _ = verifier;
-    String::new()
+    base64url(&Sha256::digest(verifier.as_bytes()))
 }
 
 /// A fresh `state`, PKCE verifier and the authorization URL for them.
@@ -71,8 +138,228 @@ pub fn authorization_request(
     redirect_uri: &str,
     scopes: &[String],
 ) -> Result<AuthorizationRequest, MusterError> {
-    let _ = (spec, app, redirect_uri, scopes);
-    Err(MusterError::Operational("not implemented".into()))
+    let state = random_token()?;
+    let verifier = random_token()?;
+    let mut params: Vec<(String, String)> = vec![
+        ("response_type".into(), "code".into()),
+        ("client_id".into(), app.client_id.expose().to_owned()),
+        ("redirect_uri".into(), redirect_uri.to_owned()),
+    ];
+    if !scopes.is_empty() {
+        params.push((spec.scope_param.clone(), scopes.join(&spec.scope_separator)));
+    }
+    params.push(("state".into(), state.expose().to_owned()));
+    params.push(("code_challenge".into(), pkce_challenge(verifier.expose())));
+    params.push(("code_challenge_method".into(), "S256".into()));
+    for (key, value) in &spec.authorization_params {
+        if !params.iter().any(|(k, _)| k == key) {
+            params.push((key.clone(), value.clone()));
+        }
+    }
+    let query: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+        .collect();
+    let joiner = if spec.authorization_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    Ok(AuthorizationRequest {
+        url: format!("{}{joiner}{}", spec.authorization_url, query.join("&")),
+        state,
+        verifier,
+        redirect_uri: redirect_uri.to_owned(),
+    })
+}
+
+fn agent() -> ureq::Agent {
+    ureq::config::Config::builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .user_agent(concat!("muster/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
+/// Request parameters with the client authentication the provider expects.
+struct TokenRequest<'a> {
+    spec: &'a ProviderSpec,
+    app: &'a OAuthApp,
+    fields: Vec<(&'static str, Zeroizing<String>)>,
+}
+
+impl<'a> TokenRequest<'a> {
+    fn new(spec: &'a ProviderSpec, app: &'a OAuthApp) -> Self {
+        Self {
+            spec,
+            app,
+            fields: Vec::new(),
+        }
+    }
+
+    fn field(mut self, name: &'static str, value: &str) -> Self {
+        self.fields.push((name, Zeroizing::new(value.to_owned())));
+        self
+    }
+
+    fn basic_header(&self) -> Zeroizing<String> {
+        let secret = self
+            .app
+            .client_secret
+            .as_ref()
+            .map(|s| form_encode(s.expose()))
+            .unwrap_or_default();
+        let pair = Zeroizing::new(format!(
+            "{}:{secret}",
+            form_encode(self.app.client_id.expose())
+        ));
+        Zeroizing::new(format!("Basic {}", base64_standard(pair.as_bytes())))
+    }
+
+    /// POST to `url` and return `(status, body)`.
+    fn post(mut self, url: &str) -> Result<(u16, Zeroizing<String>), OAuthError> {
+        let basic = self.spec.client_auth == ClientAuth::Basic;
+        if !basic {
+            let id = self.app.client_id.expose().to_owned();
+            self.fields.push(("client_id", Zeroizing::new(id)));
+            if let Some(secret) = &self.app.client_secret {
+                let secret = secret.expose().to_owned();
+                self.fields.push(("client_secret", Zeroizing::new(secret)));
+            }
+        }
+        let mut request = agent().post(url).header("Accept", "application/json");
+        let header;
+        if basic {
+            header = self.basic_header();
+            request = request.header("Authorization", header.as_str());
+        }
+        let result = match self.spec.body_format {
+            BodyFormat::Form => request.send_form(
+                self.fields
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect::<Vec<_>>(),
+            ),
+            BodyFormat::Json => {
+                let body: serde_json::Map<String, Value> = self
+                    .fields
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), Value::String(v.to_string())))
+                    .collect();
+                request.send_json(Value::Object(body))
+            }
+        };
+        read_response(self.spec, result)
+    }
+}
+
+fn read_response(
+    spec: &ProviderSpec,
+    result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(u16, Zeroizing<String>), OAuthError> {
+    let mut response = result
+        .map_err(|e| OAuthError::Transport(format!("cannot reach {}: {e}", spec.display_name)))?;
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY)
+        .read_to_string()
+        .map_err(|e| {
+            OAuthError::Transport(format!("unreadable answer from {}: {e}", spec.display_name))
+        })?;
+    Ok((status, Zeroizing::new(body)))
+}
+
+/// Provider text shown to humans: bounded, single line, no control characters.
+fn clean(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    cleaned.trim().to_owned()
+}
+
+fn provider_error(spec: &ProviderSpec, status: u16, json: Option<&Value>) -> OAuthError {
+    let error = json
+        .and_then(|j| j.get("error"))
+        .and_then(Value::as_str)
+        .map(clean);
+    let description = json
+        .and_then(|j| j.get("error_description").or_else(|| j.get("message")))
+        .and_then(Value::as_str)
+        .map(clean);
+    let detail = match (&error, &description) {
+        (Some(e), Some(d)) => format!("{e}: {d}"),
+        (Some(e), None) => e.clone(),
+        (None, Some(d)) => format!("HTTP {status}: {d}"),
+        (None, None) => format!("HTTP {status}"),
+    };
+    let message = format!("{} rejected the request ({detail})", spec.display_name);
+    match error {
+        Some(code) if spec.is_invalid_grant(&code) => OAuthError::InvalidGrant(message),
+        Some(_) => OAuthError::Rejected(message),
+        None if status >= 500 || status == 429 => OAuthError::Transport(message),
+        None => OAuthError::Rejected(message),
+    }
+}
+
+fn parse_token_response(
+    spec: &ProviderSpec,
+    status: u16,
+    body: &str,
+) -> Result<TokenResponse, OAuthError> {
+    let json: Option<Value> = serde_json::from_str(body).ok();
+    let has_error = json
+        .as_ref()
+        .and_then(|j| j.get("error"))
+        .is_some_and(|e| !e.is_null() && e != false);
+    if has_error || !(200..300).contains(&status) {
+        return Err(provider_error(spec, status, json.as_ref()));
+    }
+    let Some(json) = json else {
+        return Err(OAuthError::Transport(format!(
+            "{} answered with a body that is not JSON",
+            spec.display_name
+        )));
+    };
+    let object = if spec.token_response_path.is_empty() {
+        &json
+    } else {
+        json.get(&spec.token_response_path).unwrap_or(&Value::Null)
+    };
+    let text = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
+    let access_token = text("access_token")
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            OAuthError::Transport(format!(
+                "{} answered without an access token",
+                spec.display_name
+            ))
+        })?;
+    let expires_in = match object.get("expires_in") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    };
+    let scopes = text("scope").map(|s| {
+        s.split([' ', ','])
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    Ok(TokenResponse {
+        access_token: SecretValue::new(access_token),
+        refresh_token: text("refresh_token")
+            .filter(|t| !t.is_empty())
+            .map(SecretValue::new),
+        token_type: text("token_type").unwrap_or_else(|| "bearer".into()),
+        expires_in,
+        scopes,
+    })
 }
 
 /// Redeem an authorization code (with its PKCE verifier) for tokens.
@@ -83,8 +370,13 @@ pub fn exchange_code(
     verifier: &SecretValue,
     redirect_uri: &str,
 ) -> Result<TokenResponse, OAuthError> {
-    let _ = (spec, app, code, verifier, redirect_uri);
-    Err(OAuthError::Transport("not implemented".into()))
+    let (status, body) = TokenRequest::new(spec, app)
+        .field("grant_type", "authorization_code")
+        .field("code", code)
+        .field("redirect_uri", redirect_uri)
+        .field("code_verifier", verifier.expose())
+        .post(&spec.token_url)?;
+    parse_token_response(spec, status, &body)
 }
 
 /// Trade a refresh token for a new access token (and maybe a new refresh token).
@@ -93,8 +385,11 @@ pub fn refresh(
     app: &OAuthApp,
     refresh_token: &SecretValue,
 ) -> Result<TokenResponse, OAuthError> {
-    let _ = (spec, app, refresh_token);
-    Err(OAuthError::Transport("not implemented".into()))
+    let (status, body) = TokenRequest::new(spec, app)
+        .field("grant_type", "refresh_token")
+        .field("refresh_token", refresh_token.expose())
+        .post(&spec.token_url)?;
+    parse_token_response(spec, status, &body)
 }
 
 /// Revoke the grant behind `record` at the provider. `Ok(false)`: the
@@ -104,6 +399,143 @@ pub fn revoke(
     app: &OAuthApp,
     record: &TokenRecord,
 ) -> Result<bool, OAuthError> {
-    let _ = (spec, app, record);
-    Err(OAuthError::Transport("not implemented".into()))
+    let Some(url) = &spec.revocation_url else {
+        return Ok(false);
+    };
+    let (status, body) = match spec.revocation {
+        Revocation::None => return Ok(false),
+        Revocation::Rfc7009 => {
+            // Revoking the refresh token revokes the grant (RFC 7009 section 2.1).
+            let (token, hint) = match &record.refresh_token {
+                Some(refresh) => (refresh.expose(), "refresh_token"),
+                None => (record.access_token.expose(), "access_token"),
+            };
+            TokenRequest::new(spec, app)
+                .field("token", token)
+                .field("token_type_hint", hint)
+                .post(url)?
+        }
+        Revocation::Bearer => {
+            let bearer = Zeroizing::new(format!("Bearer {}", record.access_token.expose()));
+            let result = agent()
+                .post(url)
+                .header("Accept", "application/json")
+                .header("Authorization", bearer.as_str())
+                .send_form(Vec::<(&str, &str)>::new());
+            read_response(spec, result)?
+        }
+        Revocation::GithubGrant => {
+            let url = url.replace("{client_id}", &form_encode(app.client_id.expose()));
+            let basic = TokenRequest::new(spec, app).basic_header();
+            let body = serde_json::json!({ "access_token": record.access_token.expose() });
+            let result = agent()
+                .delete(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("Authorization", basic.as_str())
+                .force_send_body()
+                .send_json(body);
+            read_response(spec, result)?
+        }
+    };
+    let json: Option<Value> = serde_json::from_str(&body).ok();
+    let error = json
+        .as_ref()
+        .and_then(|j| j.get("error"))
+        .is_some_and(|e| !e.is_null() && e != false);
+    if (200..300).contains(&status) && !error {
+        Ok(true)
+    } else {
+        Err(provider_error(spec, status, json.as_ref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s256_challenge_matches_rfc_7636_appendix_b() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn base64_encodings() {
+        assert_eq!(
+            base64_standard(b"Aladdin:open sesame"),
+            "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+        assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+    }
+
+    fn spec() -> ProviderSpec {
+        crate::connections::Catalog::builtin()
+            .get("slack")
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn token_responses_errors_and_nested_user_tokens() {
+        let slack = spec();
+        let ok = r#"{"ok":true,"authed_user":{"access_token":"xoxp-1","refresh_token":"xoxe-1","expires_in":"43200","scope":"chat:write,users:read","token_type":"user"}}"#;
+        let parsed = parse_token_response(&slack, 200, ok).unwrap();
+        assert_eq!(parsed.access_token.expose(), "xoxp-1");
+        assert_eq!(parsed.expires_in, Some(43200));
+        assert_eq!(
+            parsed.scopes.unwrap(),
+            vec!["chat:write".to_owned(), "users:read".to_owned()]
+        );
+        // Slack and GitHub report errors with HTTP 200.
+        let dead = r#"{"ok":false,"error":"invalid_refresh_token"}"#;
+        assert!(matches!(
+            parse_token_response(&slack, 200, dead),
+            Err(OAuthError::InvalidGrant(_))
+        ));
+        let other = r#"{"error":"invalid_client"}"#;
+        assert!(matches!(
+            parse_token_response(&slack, 401, other),
+            Err(OAuthError::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_token_response(&slack, 503, "down"),
+            Err(OAuthError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn authorization_url_carries_pkce_state_and_provider_params() {
+        let google = crate::connections::Catalog::builtin()
+            .get("google")
+            .unwrap()
+            .clone();
+        let app = OAuthApp {
+            client_id: SecretValue::new("id.apps".into()),
+            client_secret: Some(SecretValue::new("never-in-url".into())),
+        };
+        let request = authorization_request(
+            &google,
+            &app,
+            "http://127.0.0.1:1/callback",
+            &["openid".into(), "email".into()],
+        )
+        .unwrap();
+        assert!(request
+            .url
+            .starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+        assert!(request.url.contains("scope=openid%20email"));
+        assert!(request.url.contains("code_challenge_method=S256"));
+        assert!(request.url.contains(&format!(
+            "code_challenge={}",
+            pkce_challenge(request.verifier.expose())
+        )));
+        assert!(request
+            .url
+            .contains(&format!("state={}", request.state.expose())));
+        assert!(request.url.contains("access_type=offline"));
+        assert!(!request.url.contains("never-in-url"));
+        assert_eq!(request.verifier.expose().len(), 43);
+    }
 }

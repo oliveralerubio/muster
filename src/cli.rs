@@ -186,11 +186,15 @@ pub(crate) fn execute_with(
             // init never creates `state_dir` or `mutation.lock`.
             // `self update` changes no state under `state_dir`: it serializes
             // on a lock next to the executable instead (`self_update.rs`).
+            // `connection.add` takes it only to store the result, never while
+            // the person is in the browser (see `connection::finish`).
+            let deferred = spec.name == crate::commands::connection::ADD.name;
             let lock = if mutating
                 && !read_only
                 && !ctx.dry_run
                 && spec.name != "init"
                 && spec.name != crate::commands::self_update::UPDATE.name
+                && !deferred
             {
                 let wait = if spec.name == "sync" {
                     std::time::Duration::ZERO
@@ -221,7 +225,7 @@ pub(crate) fn execute_with(
                     } else {
                         match spec.scope() {
                             registry::CommandScope::Fleet => {
-                                crate::trust::guard(&mut ctx, spec.name, mutating)
+                                crate::trust::guard(&mut ctx, spec.name, mutating && !deferred)
                             }
                             registry::CommandScope::LocalAccount => Ok(()),
                         }
@@ -325,6 +329,10 @@ pub fn command() -> Command {
 /// Help text of each command group that has no spec of its own, by dotted
 /// path. `tests/test_cli_base.rs` checks every group has one.
 const GROUPS: &[(&str, &str)] = &[
+    (
+        "connection",
+        "Connect accounts through OAuth so agents use them without copying API keys",
+    ),
     (
         "cloud",
         "Link this fleet to Muster Cloud and manage the link",
