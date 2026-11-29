@@ -242,7 +242,9 @@ impl<'a> TokenRequest<'a> {
         self
     }
 
-    fn basic_header(&self) -> Zeroizing<String> {
+    /// The `Authorization: Basic` value. Its encoded client id and secret
+    /// pair becomes a value to redact too.
+    fn basic_header(&mut self) -> Zeroizing<String> {
         let secret = self
             .app
             .client_secret
@@ -253,7 +255,10 @@ impl<'a> TokenRequest<'a> {
             "{}:{secret}",
             form_encode(self.app.client_id.expose())
         ));
-        Zeroizing::new(format!("Basic {}", base64_standard(pair.as_bytes())))
+        let encoded = Zeroizing::new(base64_standard(pair.as_bytes()));
+        let header = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+        self.sensitive.push(encoded);
+        header
     }
 
     /// POST to `url` and return the provider's answer.
@@ -316,7 +321,7 @@ fn read_response(
 /// characters.
 fn clean(text: &str, sensitive: &[Zeroizing<String>]) -> String {
     let mut text = text.to_owned();
-    for value in sensitive.iter().filter(|v| v.len() >= 8) {
+    for value in sensitive.iter().filter(|v| !v.is_empty()) {
         for form in crate::commands::secret::secret_redaction_forms(value) {
             text = text.replace(&form, "<redacted>");
         }
@@ -333,10 +338,9 @@ fn provider_error(spec: &ProviderSpec, answer: &Answer) -> OAuthError {
     let status = answer.status;
     let json = answer.json();
     let json = json.as_ref();
-    let error = json
-        .and_then(|j| j.get("error"))
-        .and_then(Value::as_str)
-        .map(|t| clean(t, &answer.sensitive));
+    // Classified on the provider's own code, shown only redacted.
+    let code = json.and_then(|j| j.get("error")).and_then(Value::as_str);
+    let error = code.map(|t| clean(t, &answer.sensitive));
     let description = json
         .and_then(|j| j.get("error_description").or_else(|| j.get("message")))
         .and_then(Value::as_str)
@@ -348,8 +352,8 @@ fn provider_error(spec: &ProviderSpec, answer: &Answer) -> OAuthError {
         (None, None) => format!("HTTP {status}"),
     };
     let message = format!("{} rejected the request ({detail})", spec.display_name);
-    match error {
-        Some(code) if spec.is_invalid_grant(&code) => OAuthError::InvalidGrant(message),
+    match code {
+        Some(code) if spec.is_invalid_grant(code) => OAuthError::InvalidGrant(message),
         Some(_) => OAuthError::Rejected(message),
         None if status >= 500 || status == 429 => OAuthError::Transport(message),
         None => OAuthError::Rejected(message),
@@ -473,7 +477,7 @@ pub fn revoke(
         }
         Revocation::GithubGrant => {
             let url = url.replace("{client_id}", &form_encode(app.client_id.expose()));
-            let request =
+            let mut request =
                 TokenRequest::new(spec, app).secret("token", record.access_token.expose());
             let basic = request.basic_header();
             let body = serde_json::json!({ "access_token": record.access_token.expose() });
@@ -557,6 +561,50 @@ mod tests {
             "{message}"
         );
         assert_eq!(message.matches("<redacted>").count(), 3, "{message}");
+    }
+
+    #[test]
+    fn short_secrets_the_basic_pair_and_a_secret_named_like_an_error_code() {
+        let slack = spec();
+        // Short credentials are redacted too.
+        let body = r#"{"error":"invalid_client","error_description":"secret s3cr3t refused"}"#;
+        let Err(OAuthError::Rejected(message)) =
+            parse_token_response(&slack, &answer(401, body, &["s3cr3t"]))
+        else {
+            panic!("expected a rejection");
+        };
+        assert!(!message.contains("s3cr3t"), "{message}");
+        // The encoded client id and secret pair of Basic authentication.
+        let app = OAuthApp {
+            client_id: SecretValue::new("client-1".to_owned()),
+            client_secret: Some(SecretValue::new("s3cr3t".to_owned())),
+        };
+        let mut request = TokenRequest::new(&slack, &app);
+        let header = request.basic_header();
+        let pair = header.trim_start_matches("Basic ").to_owned();
+        let body = format!(
+            r#"{{"error":"invalid_client","message":"got {}"}}"#,
+            header.as_str()
+        );
+        let answer = Answer {
+            status: 401,
+            body: Zeroizing::new(body),
+            sensitive: request.sensitive,
+        };
+        let Err(OAuthError::Rejected(message)) = parse_token_response(&slack, &answer) else {
+            panic!("expected a rejection");
+        };
+        assert!(!message.contains(&pair), "{message}");
+        // The error code is classified before redaction.
+        let dead = r#"{"error":"invalid_grant"}"#;
+        assert!(matches!(
+            parse_token_response(&slack, &answer_with(400, dead, "invalid_grant")),
+            Err(OAuthError::InvalidGrant(_))
+        ));
+    }
+
+    fn answer_with(status: u16, body: &str, secret: &str) -> Answer {
+        answer(status, body, &[secret])
     }
 
     #[test]

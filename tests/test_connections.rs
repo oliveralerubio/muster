@@ -806,7 +806,7 @@ fn overlapping_attempts_cannot_swap_a_connections_provider() {
         .assert()
         .success();
 
-    let start = |service: &str, extra: &[&str]| {
+    let start = |service: &str, id: &str, extra: &[&str]| {
         let mut args = vec![
             "--format",
             "json",
@@ -814,7 +814,7 @@ fn overlapping_attempts_cannot_swap_a_connections_provider() {
             "add",
             service,
             "--id",
-            "shared",
+            id,
             "--no-browser",
             "--timeout",
             "30",
@@ -825,8 +825,8 @@ fn overlapping_attempts_cannot_swap_a_connections_provider() {
         let url = wait_for_url(&lines, &s.fake.base());
         (child, stderr, url)
     };
-    let (first, first_err, first_url) = start("fake", &["--allow", "claude"]);
-    let (second, second_err, second_url) = start("other", &[]);
+    let (first, first_err, first_url) = start("fake", "shared", &["--allow", "claude"]);
+    let (second, second_err, second_url) = start("other", "shared", &[]);
     let callback = browse(&first_url);
     let first = finish(first, first_err, first_url, callback);
     assert!(first.ok(), "{}", first.envelope);
@@ -847,9 +847,41 @@ fn overlapping_attempts_cannot_swap_a_connections_provider() {
     assert_eq!(listed[0]["service"], "fake", "{listed}");
     assert_eq!(listed[0]["state"], "active", "{listed}");
     // The losing attempt's grant is revoked, the first one's tokens still work.
-    let state = s.fake.state();
-    assert!(state.revoked.contains(&state.issued_refresh[1]));
-    assert!(!state.revoked.contains(&state.issued_refresh[0]));
+    {
+        let state = s.fake.state();
+        assert!(state.revoked.contains(&state.issued_refresh[1]));
+        assert!(!state.revoked.contains(&state.issued_refresh[0]));
+    }
+
+    // Same race, but the declaration is changed to the second provider while
+    // its attempt waits: the stored tokens still belong to the first one, so
+    // the second attempt is refused too.
+    let (pending, pending_err, pending_url) = start("other", "swap", &[]);
+    assert!(s.connect(&["--id", "swap", "--allow", "claude"]).ok());
+    let path = s.env.config_dir().join("muster.toml");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    let at = manifest.find("\"oauth://swap\"").unwrap();
+    let (head, tail) = manifest.split_at(at);
+    let tail = tail.replacen("service = \"fake\"", "service = \"other\"", 1);
+    std::fs::write(&path, format!("{head}{tail}")).unwrap();
+    s.ok(&["trust", "resign", "--yes"]);
+    let callback = browse(&pending_url);
+    let pending = finish(pending, pending_err, pending_url, callback);
+    assert!(!pending.ok(), "{}", pending.envelope);
+    assert_eq!(
+        pending.error().0,
+        "connection_service_conflict",
+        "{}",
+        pending.envelope
+    );
+    let listed = s.ok(&["connection", "list"]);
+    let swap = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "swap")
+        .unwrap();
+    assert_eq!(swap["service"], "fake", "{listed}");
 }
 
 // 11. The renewal logic runs against an in-memory token store with no files,

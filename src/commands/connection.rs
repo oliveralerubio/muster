@@ -529,11 +529,16 @@ pub(crate) fn finish(
     let previous = local.tokens.load(&record.id).ok().flatten();
     // Checked again under the lock: another attempt for the same id may have
     // finished while this one waited for the browser.
-    let existing = current
-        .as_ref()
-        .and_then(|p| p.service.clone())
-        .or_else(|| previous.as_ref().map(|p| p.service.clone()));
-    if let Some(existing) = existing.filter(|s| *s != record.service) {
+    // Both the declaration and the stored tokens must name this provider.
+    let existing = [
+        current.as_ref().and_then(|p| p.service.clone()),
+        previous.as_ref().map(|p| p.service.clone()),
+    ];
+    if let Some(existing) = existing
+        .into_iter()
+        .flatten()
+        .find(|s| *s != record.service)
+    {
         let _ = oauth::revoke(spec, app, &record);
         return Err(service_conflict(&reference, &record.id, &existing));
     }
