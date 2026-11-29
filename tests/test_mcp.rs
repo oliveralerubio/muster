@@ -1102,3 +1102,48 @@ fn secret_reveal_recognizes_real_client_names_and_reports_unknown_names() {
         );
     }
 }
+
+#[test]
+fn reveal_command_preserves_fleet_signature_and_controls_the_mcp_grant() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/token", "dummy-not-a-secret");
+    let reference = "native://ci/token";
+    env.run(&["secret", "allow", reference, "--entry", "codex", "--yes"])
+        .assert()
+        .success();
+    env.run(&["mcp-server", "reveal", "invalid", "--yes"])
+        .assert()
+        .code(2);
+    let original = manifest_text(&env);
+    env.run(&["mcp-server", "reveal", reference, "--dry-run"])
+        .assert()
+        .success();
+    assert_eq!(manifest_text(&env), original);
+
+    let mut server = McpServer::spawn(&env);
+    server.initialize();
+    let result = server.call_tool(
+        2,
+        "propose_change",
+        json!({"path": "muster.toml", "contents": manifest_with_reveal(&env, reference)}),
+    );
+    server.shutdown();
+    let envelope = envelope_of(&result);
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let message = envelope["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(message.contains("muster mcp-server reveal"), "{message}");
+    for (flags, allowed) in [(&[][..], true), (&["--remove"][..], false)] {
+        let mut args = vec!["mcp-server", "reveal", reference, "--yes"];
+        args.extend(flags);
+        env.run(&args).assert().success();
+        env.run(&["status", "--format", "json"]).assert().success();
+
+        let mut server = McpServer::spawn_with(&env, &["--agent", "codex"]);
+        server.initialize();
+        let response = server.call_tool(2, "secret_reveal", json!({"reference": reference}));
+        server.shutdown();
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["ok"], allowed, "{envelope}");
+    }
+}

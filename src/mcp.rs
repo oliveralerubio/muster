@@ -409,7 +409,7 @@ impl Server {
         });
         if !listed {
             return Err(MusterError::Security(format!(
-                "{reference} may not be revealed over MCP; list it in muster.toml [mcp_server] reveal to allow it"
+                "{reference} may not be revealed over MCP. An admin can add it with `muster mcp-server reveal {reference}`"
             )));
         }
         let Some(agent) = *self.agent.borrow() else {

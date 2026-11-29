@@ -209,9 +209,12 @@ fn ensure_no_governance_change(ctx: &Context, proposed: &Manifest) -> Result<(),
         != crate::fleet_state::governance_digest(proposed)?
     {
         return Err(MusterError::Security(
-            "a proposal may not change governance fields of muster.toml (machines, members, \
-             groups, secret policies, providers, MCP reveal, recovery); edit them with an admin \
-             command or `muster trust resign`"
+            "a proposal may not change governance fields of muster.toml. Use `muster approve` \
+             or `muster revoke` for machines, `muster member add` or `muster member role` for \
+             members, `muster group create`, `muster group grant` or `muster group revoke` for \
+             groups, `muster secret allow` for secret access, `muster provider add` or \
+             `muster provider rm` for providers, and `muster mcp-server reveal` for MCP reveal \
+             grants. For manual governance edits such as recovery settings, run `muster trust resign`"
                 .into(),
         ));
     }
