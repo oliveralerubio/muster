@@ -130,7 +130,10 @@ pub(super) fn plan(
             // a missing source and therefore has no entry in this plan.
             Ok(path)
                 if !entries.contains_key(&path)
-                    && !ours(&path).is_some_and(|r| r.agent != OWNER) =>
+                    // Compare paths, not strings: `a//b` is the file `a/b`.
+                    && !records.iter().any(|(owned, r)| {
+                        r.target == key && r.agent != OWNER && Path::new(owned) == path
+                    }) =>
             {
                 path
             }

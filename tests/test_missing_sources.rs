@@ -663,3 +663,61 @@ fn a_pin_for_a_skill_never_installed_here_does_not_hide_a_built_in() {
     assert!(output.contains("skills_missing"), "{output}");
     assert!(env.path().join(".claude/skills/muster/SKILL.md").exists());
 }
+
+#[test]
+fn a_dotfile_path_with_a_double_slash_still_conflicts_with_a_kept_file() {
+    let (env, targets) = installed();
+    let dir = env.config_dir();
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    std::fs::write(dir.join("files/payload"), "dotfile body\n").unwrap();
+    rename(&env, "skills", &moved("skills"));
+    std::fs::write(
+        dir.join("muster.toml"),
+        format!(
+            "{MANIFEST}\n[files.\".claude/skills//review/SKILL.md\"]\nsource = \"files/payload\"\n"
+        ),
+    )
+    .unwrap();
+    let output = env.run(&["sync", "--yes"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stderr).to_string()
+        + &String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("dotfile_conflict"), "{text}");
+    assert_eq!(read(&targets.skill), SKILL);
+}
+
+#[test]
+fn an_installed_built_in_copy_is_not_taken_for_a_pinned_own_skill() {
+    let (env, _) = installed();
+    let dir = env.config_dir();
+    let builtin = env.path().join(".claude/skills/muster/SKILL.md");
+    let builtin_bytes = std::fs::read(&builtin).unwrap();
+    // Pinned but never synced: the installed copy is still the built-in.
+    std::fs::create_dir_all(dir.join("skills/muster")).unwrap();
+    std::fs::write(
+        dir.join("skills/muster/SKILL.md"),
+        "---\nname: muster\ndescription: Mine\n---\nMine.\n",
+    )
+    .unwrap();
+    ok(&env, &["skill", "pin", "muster", "--yes"]);
+    rename(&env, "skills", &moved("skills"));
+    std::fs::write(
+        dir.join("muster.toml"),
+        MANIFEST.replace(
+            "enabled = [\"claude\"]",
+            "enabled = [\"claude\", \"codex\"]",
+        ),
+    )
+    .unwrap();
+    ok(&env, &["sync", "--yes"]);
+    assert_eq!(std::fs::read(&builtin).unwrap(), builtin_bytes);
+    assert_eq!(
+        std::fs::read(env.path().join(".agents/skills/muster/SKILL.md")).unwrap(),
+        builtin_bytes,
+        "Codex gets the built-in"
+    );
+    // The kept own skill `review` still reaches neither agent as a removal.
+    assert_eq!(
+        read(&env.path().join(".claude/skills/review/SKILL.md")),
+        SKILL
+    );
+}

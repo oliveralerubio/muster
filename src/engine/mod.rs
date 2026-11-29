@@ -1830,7 +1830,22 @@ fn installed_items(
         };
         let parts: Vec<_> = relative.components().collect();
         let name = match (kind, parts.as_slice()) {
-            (Kind::Skill, [name, _, ..]) => name.as_os_str().to_str(),
+            (Kind::Skill, [name, rest @ ..]) if !rest.is_empty() => {
+                let name = name.as_os_str().to_str();
+                // A built-in's own copy is not an installed own skill.
+                let file = rest
+                    .iter()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let builtin = name.is_some_and(|name| {
+                    crate::skills::builtin::builtin_skills()
+                        .get(name)
+                        .and_then(|files| files.get(&file))
+                        == Some(&record.contents)
+                });
+                name.filter(|_| !builtin)
+            }
             (Kind::Subagent, [_]) => relative.file_stem().and_then(|s| s.to_str()),
             _ => None,
         };
