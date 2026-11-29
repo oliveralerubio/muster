@@ -58,6 +58,22 @@ approval. Stored locally with the reference and agent, never the value.
 A local human approval for one secret reference and agent, reusable until its
 expiry or revocation. It does not invalidate credentials already delivered.
 
+**Remote agent identity**:
+An agent that reaches Muster over HTTPS instead of running on the machine, such as Claude web, Hermes or OpenClaw. It has a kebab-case id declared in `remote_agents` in `muster.toml`, a label, creation and last-use times and an active or revoked status. The id goes in `allow` like an adapter id. In self-host its credential is an opaque bearer token shown once; only its hash is kept in the local state of the machine that runs `muster mcp --http`.
+_Avoid_: API user, client, bot account
+
+**Usage rule**:
+Where a secret may be sent by `secret_fetch`: hosts, methods, paths and how the credential is attached. Written as `service = "<id>"` under `[secrets."<reference>"]`, or by hand under `[secrets."<reference>".fetch]`. A secret with no usage rule is never sent anywhere.
+_Avoid_: scope, permission
+
+**Service catalog**:
+The services Muster knows (`muster secret services`), each with a stable id and its hosts, paths and credential placement, so `service = "github"` needs no domains. The same id names the OAuth connection for that service.
+_Avoid_: integrations, plugins
+
+**`secret_fetch`**:
+The MCP tool of `muster mcp --http` (and the CLI `muster secret fetch`) that makes an HTTP request for the agent with the credential attached by Muster. The agent names the secret and the request; the response comes back with every form of the value removed.
+_Avoid_: proxy, passthrough
+
 ### Agents and skills
 
 **Effective configuration**:

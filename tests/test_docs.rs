@@ -35,6 +35,7 @@ const LLMS_FULL_SOURCES: &[&str] = &[
     "docs/agents/muster-for-agents.md",
     "docs/guides/team-mode.md",
     "docs/guides/cloud.md",
+    "docs/guides/remote-agents.md",
     "docs/security/verification.md",
     "docs/security/network.md",
     "docs/security/session-usage.md",
@@ -50,6 +51,7 @@ const LLMS_TXT_EXEMPT: &[&str] = &[
     "docs/agents/issue-tracker.md",
     "docs/agents/triage-labels.md",
     "docs/research/session-transcripts.md",
+    "docs/research/agent-credential-brokers.md",
 ];
 
 static BLESSED: OnceLock<()> = OnceLock::new();

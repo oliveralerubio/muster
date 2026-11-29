@@ -415,13 +415,17 @@ Changes state: yes.
 
 ### `muster mcp`
 
-Run the Muster MCP server over stdio.
+Run the Muster MCP server over stdio, or over Streamable HTTP with --http.
 
 Changes state: no.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `--agent` | `string` | no | Pin client agent identity (e.g. claude, codex) |
+| `--agent` | `string` | no | Pin client agent identity (e.g. claude, codex); stdio only |
+| `--http` | `string` | no | Serve remote agents over Streamable HTTP at &lt;addr&gt;/mcp, e.g. 127.0.0.1:8765 behind a TLS proxy |
+| `--allow-origin` | `list` | no | Browser Origin allowed to call the HTTP server (repeatable; default none) |
+| `--fetch-timeout` | `int` | no | Seconds a secret_fetch call may take (default 30, at most 300) |
+| `--max-response-bytes` | `int` | no | Largest upstream response secret_fetch accepts (default 1048576) |
 
 ## `mcp-server`
 
@@ -720,6 +724,38 @@ Changes state: yes.
 |---|---|---|---|
 | `<name>` | `string` | yes | Name of the machine whose request to reject |
 
+## `remote-agent`
+
+### `muster remote-agent add`
+
+Create a remote agent identity and print its bearer token once.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<id>` | `string` | yes | Identity id in kebab-case, e.g. claude-web |
+| `--label` | `string` | no | Human-readable label, e.g. "Claude web (sales)" |
+| `--rotate` | `bool` | no | Replace the token of an active identity (the old one stops working) |
+
+### `muster remote-agent list`
+
+List remote agent identities (never their tokens).
+
+Changes state: no.
+
+Parameters: none.
+
+### `muster remote-agent revoke`
+
+Revoke a remote agent identity; its next request is refused.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<id>` | `string` | yes | Identity id in kebab-case, e.g. claude-web |
+
 ## `revoke`
 
 ### `muster revoke`
@@ -863,6 +899,23 @@ Changes state: no.
 | `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
 
+### `muster secret fetch`
+
+Make an HTTP request with a secret attached by Muster; the response never contains the value.
+
+Changes state: no.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<reference>` | `string` | yes | Secret reference, e.g. native://app/github |
+| `--url` | `string` | yes | Absolute https:// URL allowed by the secret's usage rule |
+| `--method` | `string` | no | HTTP method (default GET) |
+| `--header` | `list` | no | Extra request header as "Name: value" (repeatable; never the credential header) |
+| `--body` | `string` | no | Request body text |
+| `--agent` | `string` | no | Agent identity the policy is checked for (adapter id or declared remote agent) |
+| `--timeout` | `int` | no | Seconds before the request is abandoned (default 30, at most 300) |
+| `--max-response-bytes` | `int` | no | Largest response body accepted (default 1048576) |
+
 ### `muster secret get`
 
 Resolve a secret reference; values require --reveal.
@@ -959,6 +1012,14 @@ Changes state: no.
 | `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `--stdin` | `string` | no | Secret reference to pipe to the command's stdin (e.g. native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
+
+### `muster secret services`
+
+List the known services a secret can name with `service = "<id>"`.
+
+Changes state: no.
+
+Parameters: none.
 
 ## `self`
 
