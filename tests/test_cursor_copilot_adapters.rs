@@ -226,6 +226,43 @@ fn user_apply_preserves_native_content_and_is_idempotent() {
 }
 
 #[test]
+fn cursor_removes_only_its_generated_rule_when_instructions_are_disabled() {
+    let enabled = "version = 1\n[agents]\nenabled = ['cursor']\n";
+    for disabled in [
+        format!("{enabled}skip_instructions = ['cursor']\n"),
+        "version = 1\n[agents]\nenabled = []\n".to_owned(),
+    ] {
+        let env = MusterEnv::new();
+        let config = env.config_dir();
+        let home = env.path();
+        let rule = USER_PATHS[0].0;
+        write(&config, "muster.toml", enabled);
+        write(&config, "AGENTS.md", "Shared instructions.\n");
+        apply(&env);
+        assert!(read(&home, rule).starts_with(CURSOR_HEADER));
+
+        write(&config, "muster.toml", &disabled);
+        apply(&env);
+        assert!(!home.join(rule).exists(), "{disabled}");
+
+        write(&config, "muster.toml", enabled);
+        apply(&env);
+        let edited = read(&home, rule).replacen(CURSOR_HEADER, CUSTOM_CURSOR_HEADER, 1);
+        write(&home, rule, &edited);
+        write(&config, "muster.toml", &disabled);
+        apply(&env);
+        assert_eq!(read(&home, rule), CUSTOM_CURSOR_HEADER);
+
+        write(&home, rule, CURSOR_HEADER);
+        write(&config, "muster.toml", enabled);
+        apply(&env);
+        write(&config, "muster.toml", &disabled);
+        apply(&env);
+        assert_eq!(read(&home, rule), CURSOR_HEADER);
+    }
+}
+
+#[test]
 fn project_sync_shares_files_and_applies_the_copilot_overlay() {
     let env = MusterEnv::new();
     let cfg = env.config_dir();
@@ -308,6 +345,25 @@ fn project_sync_shares_files_and_applies_the_copilot_overlay() {
         "mcp-example"
     );
     assert_eq!(sync(&env, &project).result()["changes"], 0);
+    let effective = run(
+        &env,
+        &[
+            "effective",
+            "--project",
+            project.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+    );
+    let foo = effective.result()["mcp"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "foo" && item["layer"] == "project")
+        .unwrap();
+    assert_eq!(foo["adapters"]["claude"]["state"], "disabled");
+    assert_eq!(foo["adapters"]["copilot"]["state"], "disabled");
+    assert_eq!(foo["adapters"]["cursor"]["state"], "in_sync");
 }
 
 #[test]

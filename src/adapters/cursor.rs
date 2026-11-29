@@ -1,5 +1,7 @@
 //! Cursor adapter for user rules, project instructions, MCP, skills and subagents.
 
+use std::path::Path;
+
 use super::{
     markdown_block, push_skills, push_subagents_raw, render_json_mcp, Adapter, Base, Capability,
     Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope,
@@ -27,6 +29,10 @@ const INSTRUCTIONS: ManagedFile = ManagedFile {
 const SKILLS_DIR: &str = ".cursor/skills";
 const AGENTS_DIR: &str = ".cursor/agents";
 const FRONTMATTER: &str = "---\nalwaysApply: true\n---\n";
+
+pub(crate) fn is_generated_rule_header(path: &Path, contents: &str) -> bool {
+    path.ends_with(INSTRUCTIONS.path) && contents == FRONTMATTER
+}
 
 pub static ADAPTER: Adapter = Adapter {
     id: "cursor",

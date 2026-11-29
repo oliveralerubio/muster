@@ -857,7 +857,9 @@ fn plan_adapter(
             Some(out) => (Some(out.contents.clone()), true),
             None if record.is_none() => continue,
             None => match pruned {
-                Some(text) if created && ownership::is_empty(file.format, &text) => (None, false),
+                Some(text) if created && is_empty_created_file(file.format, &path, &text) => {
+                    (None, false)
+                }
                 other => (other, false),
             },
         };
@@ -912,6 +914,12 @@ fn plan_adapter(
     Ok((entries, rendered.diagnostics))
 }
 
+fn is_empty_created_file(format: FileFormat, path: &Path, contents: &str) -> bool {
+    ownership::is_empty(format, contents)
+        || (format == FileFormat::Markdown
+            && adapters::cursor::is_generated_rule_header(path, contents))
+}
+
 /// Entry for a file whose adapter is no longer enabled: drop its owned keys.
 /// If a text file (like a skill) was created by Muster but modified by the user
 /// outside Muster, keep it as unmanaged rather than deleting it.
@@ -927,7 +935,7 @@ fn unmanaged_entry(
     let drift = before.as_deref() != Some(record.contents.as_str());
     let pruned = ownership::prune(record.format, text, &record.owned);
     let mut diag = None;
-    let after = if record.created && ownership::is_empty(record.format, &pruned) {
+    let after = if record.created && is_empty_created_file(record.format, path, &pruned) {
         if record.format == FileFormat::Text && drift {
             diag = Some(
                 Diagnostic::new(
