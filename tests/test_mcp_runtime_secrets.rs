@@ -181,7 +181,7 @@ fn wrapper_command(env: &MusterEnv, server: &Value) -> Command {
     let binary = Path::new(env!("CARGO_BIN_EXE_muster"));
     let link = env.bin.join("muster");
     if !link.exists() {
-        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        std::os::unix::fs::symlink(binary, &link).unwrap();
     }
 
     let mut command = Command::new(env.bin.join(server["command"].as_str().unwrap()));
