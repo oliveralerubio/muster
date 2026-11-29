@@ -48,10 +48,11 @@ env:
 jobs:
   plan:
     name: plan
-    # Same fork guard as ci.yml: this repository is public.
+    # Same fork guard as ci.yml: this repository is public. A workflow_run
+    # whose CI failed still runs plan: plan checks CI on the tip of main
+    # itself, so a failed run that replaced a queued one cannot drop a release.
     if: >-
       (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.head_repository.full_name == github.repository) ||
@@ -60,6 +61,9 @@ jobs:
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # gh run list: has CI passed on the tip of main?
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
       version: ${{ steps.plan.outputs.version }}
@@ -69,10 +73,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
 
-      - name: Pick the version
+      - name: Pick the commit and the version
         id: plan
         env:
           EVENT: ${{ github.event_name }}
@@ -82,53 +85,63 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          sha="$(git rev-parse HEAD)"
-          # Compare against the latest promoted release, not the newest tag:
-          # a release that failed verify must not block the next one. Empty
-          # means none was ever promoted. An API error fails this step.
-          NEXT_VERSION_SINCE="$(gh release list --exclude-drafts --exclude-pre-releases \
-            --limit 1 --json tagName --jq '.[0].tagName // ""')"
+          # Compare against the release installers receive (releases/latest),
+          # not the newest tag: a release that failed verify must not block
+          # the next one. Empty means none exists yet. Other API errors fail.
+          if NEXT_VERSION_SINCE="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>"$RUNNER_TEMP/latest.err")"; then
+            :
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/latest.err"; then
+            NEXT_VERSION_SINCE=""
+          else
+            cat "$RUNNER_TEMP/latest.err" >&2
+            exit 1
+          fi
           export NEXT_VERSION_SINCE
-          echo "Latest promoted release: ${NEXT_VERSION_SINCE:-none}"
+          echo "Latest release: ${NEXT_VERSION_SINCE:-none}"
+          cargo_version() {
+            awk '/^\[/ { p = ($0 == "[package]") } p && /^version =/ { gsub(/"/, "", $3); print $3; exit }' Cargo.toml
+          }
+          sha="$(git rev-parse HEAD)"
+          version=""
           release=true
           publish=false
-          case "$EVENT" in
-            push)
-              # Manual override: the version comes from the pushed tag.
-              [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-                { echo "::error::tag $REF_NAME is not vMAJOR.MINOR.PATCH"; exit 1; }
-              version="${REF_NAME#v}"
-              publish=true
-              ;;
-            pull_request)
-              # Dry run: build what the next release would be, even when the
-              # change alone would not trigger one.
+          if [ "$EVENT" = push ]; then
+            # Manual override: the version and commit come from the pushed tag.
+            [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+              { echo "::error::tag $REF_NAME is not vMAJOR.MINOR.PATCH"; exit 1; }
+            version="${REF_NAME#v}"
+            publish=true
+          elif [ "$EVENT" = pull_request ] || [ "$REF" != refs/heads/main ]; then
+            # Dry run (a pull request, or a dispatch from another branch):
+            # build what the next release would be, even when the change
+            # alone would not trigger one.
+            version="$(scripts/release/next-version.sh)"
+            [ -n "$version" ] || version="$(cargo_version)"
+            echo "::notice::Dry run: nothing is published."
+          else
+            # CI finished on main, or a dispatch on main. Whichever run gets
+            # here releases the current tip of main, and only once CI passed
+            # on it. A rerun of CI on an older commit, or a run that replaced
+            # another in the queue, therefore never publishes old code and
+            # never drops the tip: the tip's own CI run triggers a release.
+            git fetch -q origin refs/heads/main
+            sha="$(git rev-parse FETCH_HEAD)"
+            ci="$(gh run list --workflow ci.yml --commit "$sha" --event push --limit 1 \
+              --json conclusion --jq '.[0].conclusion // ""')"
+            if [ "$ci" != success ]; then
+              echo "::notice::No release: CI on the tip of main ($sha) is '${ci:-not finished}'. The run started when it passes releases it."
+              release=false
+            else
+              git checkout -q --detach "$sha"
               version="$(scripts/release/next-version.sh)"
               if [ -z "$version" ]; then
-                version="$(awk '/^\[/ { p = ($0 == "[package]") } p && /^version =/ { gsub(/"/, "", $3); print $3; exit }' Cargo.toml)"
-              fi
-              ;;
-            *)
-              version="$(scripts/release/next-version.sh)"
-              # Only the newest commit on main is released. A rerun of CI on
-              # an older commit, or a run that a newer merge overtook, skips:
-              # the newer commit's own run releases everything up to it.
-              main_tip="$(git ls-remote origin refs/heads/main | cut -f1)"
-              if [ -z "$version" ]; then
-                echo "::notice::No release: nothing that ships changed since the last release."
+                echo "::notice::No release: nothing that ships changed since ${NEXT_VERSION_SINCE:-the last release}."
                 release=false
-              elif [ "$REF" = refs/heads/main ] || [ "$EVENT" = workflow_run ]; then
-                if [ "$sha" != "$main_tip" ]; then
-                  echo "::notice::No release: $sha is not the newest commit on main ($main_tip)."
-                  release=false
-                else
-                  publish=true
-                fi
               else
-                echo "::notice::Dispatched from $REF, not main: dry run only."
+                publish=true
               fi
-              ;;
-          esac
+            fi
+          fi
           {
             echo "sha=$sha"
             echo "version=$version"

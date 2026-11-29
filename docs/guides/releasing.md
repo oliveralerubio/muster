@@ -8,12 +8,14 @@ after the release has been installed and run on Linux and macOS.
 
 `.github/workflows/release.yml` runs these jobs in order:
 
-1. **plan.** CI passed on a push to `main`, so the release workflow starts.
+1. **plan.** CI finished on a push to `main`, so the release workflow starts.
+   It takes the current tip of `main` and goes on only if CI passed there.
    `scripts/release/next-version.sh` picks the version. It skips the release
    when nothing under `src/`, `assets/` (embedded in the binary),
    `Cargo.toml`, `Cargo.lock`, `build.rs` or `install.sh` changed since the latest release, so a docs-only merge
-   publishes nothing. "Latest release" means the last one that passed verify
-   (see [the prerelease gate](#the-prerelease-gate)).
+   publishes nothing. "Latest release" means the one GitHub marks as latest,
+   which is the one the installer serves (see
+   [the prerelease gate](#the-prerelease-gate)).
 2. **build.** Each target is built with that version. Before building,
    `scripts/release/set-version.sh` writes the version into `Cargo.toml` and
    `Cargo.lock` in the runner's copy only. Nothing is committed.
@@ -31,10 +33,11 @@ after the release has been installed and run on Linux and macOS.
    `install.sh` without `MUSTER_VERSION` installs it.
 
 Two releases never run at the same time, and a running release is never
-cancelled. Only the newest commit on `main` is released: when several merges
-land close together, or CI is rerun on an older commit, the older runs skip
-and the newest commit's run releases everything up to it. If CI fails on the
-newest commit, nothing is released until a later merge passes CI.
+cancelled. Every run releases the current tip of `main`, and only once CI has
+passed on that commit. When several merges land close together, or CI is
+rerun on an older commit, whichever run starts releases the tip, so old code
+is never published and the newest commit is never dropped. If CI fails on the
+tip, nothing is released until a later merge passes CI.
 
 ### Version numbers
 
@@ -86,8 +89,8 @@ A release stays a prerelease until the verify job installs it. GitHub's
 prereleases. If verify fails, users keep getting the previous good release.
 The failed version keeps its tag and stays a prerelease. The next merge to
 `main` tries again with the next patch number: the skip rule compares against
-the last release that passed verify, so a fix that only touches the workflow
-still produces a release. Anyone can still install a prerelease on purpose
+the latest release, not the failed one, so a fix that only touches the
+workflow still produces a release. Anyone can still install a prerelease on purpose
 with `MUSTER_VERSION=v<version>`.
 
 ## Where failures show up
