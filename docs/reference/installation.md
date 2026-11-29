@@ -1,0 +1,40 @@
+# Installation and pinned agent CLIs
+
+## Install script options
+
+The POSIX shell installer ([`install.sh`](../../install.sh)) is tested in CI. It detects your OS and architecture (Linux and macOS, `x86_64` and `aarch64`), downloads the release tarball, verifies the tarball's SHA-256 checksum against `SHA256SUMS`, and installs the binary to `~/.local/bin`, telling you how to extend your `PATH` if the directory is not on it.
+
+Override defaults with optional environment variables:
+
+- `MUSTER_VERSION`: release tag to install, e.g. `v0.1.0` or `0.1.0` (default: latest published release).
+- `MUSTER_INSTALL_DIR`: directory where the executable will be placed (default: `~/.local/bin`).
+- `MUSTER_REPO`: GitHub repository to download from (default: `oliveralerubio/muster`).
+
+## Build from source with Cargo
+
+```sh
+git clone https://github.com/oliveralerubio/muster
+cd muster
+cargo install --path .
+```
+
+Requires a Rust toolchain and Git. You get a single executable, with no interpreter or runtime to install, dynamically linked against your system libraries (glibc on GNU/Linux), like any standard Rust build.
+
+## Pinned agent CLIs
+
+After enrollment is approved, `muster sync --yes` installs agent CLIs pinned in `muster.lock` into `~/.local/bin`, alongside configuration, secrets and verified skills. Make sure that directory is on `PATH`. Preview with `muster plan` or `muster sync --dry-run`; neither downloads artifacts. Pins are written by a person, not resolved automatically from release feeds:
+
+```toml
+[agents.claude]
+version = "1.2.3"
+
+[agents.claude.artifacts.linux-x86_64]
+url = "https://example.com/claude-1.2.3-linux-x86_64"
+sha256 = "<64 hexadecimal characters from the trusted release>"
+```
+
+Artifact keys follow the machine platform reported by Muster (for example, `linux-x86_64` or `macos-aarch64`). Legacy pins with `url` and `sha256` directly under `[agents.claude]` still work. No artifact for this platform means a warning, not an attempted install. You can also use `muster agents install [--agent claude]` without applying configuration.
+
+Interactive sync asks before installing a new pinned version and shows the old and new versions, URL and checksum. Without a terminal and without `--yes`, sync never changes agent binaries, even previously approved ones: it applies the rest and records approval needed. New hooks or MCP servers still refuse unattended sync as before. A failed download or checksum keeps the previous binary, lets the rest of sync continue and returns a partial-failure exit code (1). Check `muster status` for versions, skipped skills and pending approvals. Rollback restores managed files only; it never downgrades agent binaries.
+
+Agent installs keep an installed CLI newer than its `muster.lock` pin and warn `agent_newer_than_pin`; bump the pin to match. Status reports `kept_newer` and a note, and treats that agent as converged when its platform artifact is available.
