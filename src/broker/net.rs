@@ -205,12 +205,31 @@ pub fn checked_addresses(request: &Outbound) -> Result<Vec<SocketAddr>, Transpor
 
 impl Transport for HttpTransport {
     fn send(&self, request: &Outbound, limits: &Limits) -> Result<Inbound, TransportError> {
-        let addresses = checked_addresses(request)?;
+        let started = std::time::Instant::now();
+        // The system resolver has no timeout of its own: resolve on a
+        // thread and give up when the call's time is spent. The copy holds
+        // only the destination, never the credential.
+        let lookup = Outbound {
+            headers: Vec::new(),
+            body: None,
+            ..request.clone()
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(checked_addresses(&lookup));
+        });
+        let addresses = receiver
+            .recv_timeout(limits.timeout)
+            .map_err(|_| timeout())??;
+        let remaining = limits.timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(timeout());
+        }
         let config = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_global(Some(limits.timeout))
+            .timeout_global(Some(remaining))
             .max_response_header_size(64 * 1024)
             .user_agent(concat!("muster/", env!("CARGO_PKG_VERSION")))
             .build();

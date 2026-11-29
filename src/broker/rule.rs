@@ -340,6 +340,14 @@ pub fn parse_url(url: &str) -> Result<Target, BrokerError> {
 
 /// Resolve a `Location` value against the current target.
 pub fn join(base: &Target, location: &str) -> Result<Target, BrokerError> {
+    let location = location.split('#').next().unwrap_or("");
+    if location.is_empty() {
+        return parse_url(&base.url());
+    }
+    if location.starts_with('?') {
+        // A query-only reference keeps the base path (RFC 3986 5.2.2).
+        return parse_url(&format!("{}{}{location}", base.origin(), base.path));
+    }
     if location.contains("://") {
         return parse_url(location);
     }
@@ -415,8 +423,10 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 }
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    (text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .then(|| &text[prefix.len()..])
+    // `get` instead of slicing: `text` may have a multibyte character there.
+    text.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &text[prefix.len()..])
 }
 
 /// `host`, `[v6]`, with an optional `:port`.
@@ -491,6 +501,24 @@ mod tests {
 
     fn target(url: &str) -> Target {
         parse_url(url).unwrap()
+    }
+
+    #[test]
+    fn a_multibyte_character_at_the_scheme_offset_is_an_error_not_a_panic() {
+        for url in ["abcdefg\u{20ac}x", "http\u{e9}://x", "\u{1f600}\u{1f600}"] {
+            assert!(parse_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_query_only_location_keeps_the_path() {
+        let base = target("https://api.example.com/v1/items?page=1");
+        let next = join(&base, "?page=2").unwrap();
+        assert_eq!(next.path, "/v1/items");
+        assert_eq!(next.query.as_deref(), Some("page=2"));
+        let same = join(&base, "#top").unwrap();
+        assert_eq!(same.path, "/v1/items");
+        assert_eq!(join(&base, "other").unwrap().path, "/v1/other");
     }
 
     #[test]

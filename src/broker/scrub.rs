@@ -50,6 +50,9 @@ fn extra_forms(material: &str) -> Vec<String> {
         base64(bytes, STD, false),
         base64(bytes, URL, true),
         base64(bytes, URL, false),
+        // `scrub_secrets` covers percent-encoding with uppercase hex; an
+        // upstream may echo it with lowercase hex, which decodes the same.
+        percent_lower(bytes),
     ];
     // Inside a longer base64 blob the material can start at any of three
     // byte offsets; the characters that depend only on it are stable.
@@ -67,6 +70,18 @@ fn extra_forms(material: &str) -> Vec<String> {
     }
     forms.retain(|f| f.len() >= 4);
     forms
+}
+
+fn percent_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
 }
 
 /// Scrubs text and bytes for one fetch.
@@ -156,5 +171,16 @@ mod tests {
         }
         let (out, _) = scrub.bytes(b"\xff\xfetok_FAKE_0123456789abcdef\x00");
         assert!(!String::from_utf8_lossy(&out).contains("tok_FAKE"));
+    }
+
+    #[test]
+    fn removes_percent_encoding_in_either_hex_case() {
+        let value = SecretValue::new("demo/key+FAKE=".into());
+        let scrub = Scrubber::new("native://a/b", &value, &[]);
+        for echoed in ["demo%2Fkey%2BFAKE%3D", "demo%2fkey%2bFAKE%3d"] {
+            let (out, redacted) = scrub.text(&format!("q={echoed}&x=1"));
+            assert!(redacted, "{echoed}: {out}");
+            assert_eq!(out, "q=<redacted:native://a/b>&x=1");
+        }
     }
 }

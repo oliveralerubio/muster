@@ -1333,3 +1333,137 @@ fn allow_accepts_declared_identities_and_suggests_on_a_typo() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("did you mean `claude-web`"), "{stdout}");
 }
+
+// ---------------------------------------------------------------------------
+// Review fixes: browsers, malformed input, audit of refused CLI calls
+// ---------------------------------------------------------------------------
+
+fn options(url: &str, origin: &str) -> (u16, BTreeMap<String, String>) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let request = ureq::http::Request::builder()
+        .method("OPTIONS")
+        .uri(url)
+        .header("Origin", origin)
+        .header("Access-Control-Request-Method", "POST")
+        .header(
+            "Access-Control-Request-Headers",
+            "authorization, content-type",
+        )
+        .body(())
+        .unwrap();
+    let response = agent.run(request).expect("OPTIONS");
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    (response.status().as_u16(), headers)
+}
+
+#[test]
+fn an_allowed_browser_origin_passes_the_cors_preflight() {
+    let f = fixture("");
+    let server = Server::start(&f.env, &["--allow-origin", "https://app.example"]);
+    let (status, headers) = options(&server.base, "https://app.example");
+    assert_eq!(status, 204, "{headers:?}");
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("https://app.example")
+    );
+    let allowed = headers
+        .get("access-control-allow-headers")
+        .cloned()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    for name in ["authorization", "content-type", "mcp-protocol-version"] {
+        assert!(allowed.contains(name), "{allowed}");
+    }
+
+    // The real request carries the CORS headers too.
+    let reply = post(
+        &server.base,
+        &[
+            ("Origin", "https://app.example".to_owned()),
+            ("Authorization", format!("Bearer {}", f.web)),
+            ("MCP-Protocol-Version", MODERN.to_owned()),
+            ("Mcp-Method", "ping".to_owned()),
+        ],
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": MODERN,
+            "io.modelcontextprotocol/clientInfo": {"name": "browser", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}}}}),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.raw);
+    assert_eq!(
+        reply
+            .headers
+            .get("access-control-allow-origin")
+            .map(String::as_str),
+        Some("https://app.example")
+    );
+
+    // Any other origin is still refused, preflight included.
+    let (status, headers) = options(&server.base, "https://evil.example");
+    assert_eq!(status, 403);
+    assert!(!headers.contains_key("access-control-allow-origin"));
+}
+
+#[test]
+fn a_url_with_a_multibyte_character_is_refused_and_the_server_keeps_serving() {
+    let f = fixture("");
+    let server = Server::start(&f.env, &[]);
+    let web = Modern {
+        url: &server.base,
+        token: Some(&f.web),
+    };
+    // More requests than workers: a panicking worker would leave none.
+    for _ in 0..10 {
+        let (is_error, _, text) = web.fetch(json!({
+            "reference": "native://app/upstream", "url": "abcdefg\u{20ac}x"}));
+        assert!(is_error, "{text}");
+    }
+    let (is_error, _, text) = web.fetch(json!({
+        "reference": "native://app/upstream", "url": f.upstream.url("/echo")}));
+    assert!(!is_error, "{text}");
+}
+
+#[test]
+fn a_malformed_header_from_the_cli_is_refused_and_audited() {
+    let f = fixture("");
+    let url = f.upstream.url("/echo");
+    let (out, envelope) = f.env.run_json(&[
+        "--format",
+        "json",
+        "secret",
+        "fetch",
+        "native://app/upstream",
+        "--agent",
+        "claude-web",
+        "--url",
+        &url,
+        "--header",
+        "NoColonHere",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", envelope.raw);
+    assert!(
+        envelope.raw.to_string().contains("fetch_invalid_header"),
+        "{}",
+        envelope.raw
+    );
+    assert!(f.upstream.seen().is_empty(), "nothing was sent");
+    let events = audit_events(&f.env);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["outcome"], "denied");
+    assert_eq!(events[0]["reason"], "fetch_invalid_header");
+    assert_eq!(events[0]["actor"], "claude-web");
+}

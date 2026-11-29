@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::broker::local::{
     LocalApprovals, LocalAudit, LocalIdentities, ManifestPolicies, ProviderCredentials,
 };
-use crate::broker::{self, Broker, FetchRequest, Limits};
+use crate::broker::{self, AuditSink, Broker, FetchEvent, FetchRequest, Limits, Outcome};
 use crate::context::Context;
 use crate::errors::MusterError;
 use crate::manifest::Manifest;
@@ -152,11 +152,33 @@ fn fetch(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let agent = agent(ctx, params, &reference)?;
     let mut headers = Vec::new();
     for entry in params.get_list("header") {
-        let (name, value) = entry.split_once(':').ok_or_else(|| {
-            MusterError::Usage(format!(
+        let Some((name, value)) = entry.split_once(':') else {
+            // Refused before the broker runs, so record it here: every
+            // fetch attempt leaves an audit event.
+            if !ctx.dry_run {
+                let target = crate::broker::rule::parse_url(url).ok();
+                LocalAudit {
+                    state_dir: ctx.state_dir.clone(),
+                }
+                .record(&FetchEvent {
+                    agent: agent.clone(),
+                    reference: reference.as_str().to_owned(),
+                    method: params
+                        .get_string("method")
+                        .unwrap_or("GET")
+                        .to_ascii_uppercase(),
+                    host: target.as_ref().map(|t| t.authority()).unwrap_or_default(),
+                    path: target.map(|t| t.path).unwrap_or_default(),
+                    status: None,
+                    outcome: Outcome::Denied,
+                    reason: Some("fetch_invalid_header".into()),
+                })?;
+            }
+            return Err(MusterError::Usage(format!(
                 "invalid header `{entry}`: expected \"Name: value\""
             ))
-        })?;
+            .with_diagnostic("fetch_invalid_header", None));
+        };
         headers.push((name.trim().to_owned(), value.trim().to_owned()));
     }
     let request = FetchRequest {

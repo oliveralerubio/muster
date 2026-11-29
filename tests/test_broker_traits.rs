@@ -267,3 +267,173 @@ fn secret_fetch_runs_on_in_memory_stores() {
     assert_eq!(events[3].reason.as_deref(), Some("identity_revoked"));
     assert!(format!("{events:?}").find(TOKEN).is_none());
 }
+
+/// An upstream that redirects within the same origin, echoing the
+/// credential into the new path, then answers 200. Each hop takes `delay`.
+struct EchoRedirect {
+    target: &'static str,
+    delay: std::time::Duration,
+    seen: Mutex<Vec<(String, std::time::Duration)>>,
+}
+impl Transport for EchoRedirect {
+    fn send(&self, request: &Outbound, limits: &Limits) -> Result<Inbound, TransportError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((request.url.clone(), limits.timeout));
+        std::thread::sleep(self.delay);
+        let token = request
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Authorization")
+            .map(|(_, v)| v.trim_start_matches("Bearer ").to_owned())
+            .unwrap_or_default();
+        if request.url.contains("/user") {
+            return Ok(Inbound {
+                status: 302,
+                headers: vec![("Location".into(), format!("{}{token}", self.target))],
+                body: Vec::new(),
+            });
+        }
+        Ok(Inbound {
+            status: 200,
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        })
+    }
+}
+
+fn broker_with<'a>(
+    policies: &'a Policies,
+    identities: &'a Identities,
+    approvals: &'a Approvals,
+    audit: &'a Audit,
+    transport: &'a dyn Transport,
+    limits: Limits,
+) -> Broker<'a> {
+    Broker {
+        policies,
+        identities,
+        approvals,
+        audit,
+        credentials: &[&Vault],
+        transport,
+        limits,
+    }
+}
+
+#[test]
+fn a_credential_echoed_into_a_redirect_never_reaches_the_agent() {
+    let (policies, identities, approvals, audit) = (
+        policies(),
+        identities(),
+        Approvals::default(),
+        Audit::default(),
+    );
+    // Same origin, followed: the final URL holds the echoed token.
+    let net = EchoRedirect {
+        target: "/repos/",
+        delay: std::time::Duration::ZERO,
+        seen: Mutex::default(),
+    };
+    let broker = broker_with(
+        &policies,
+        &identities,
+        &approvals,
+        &audit,
+        &net,
+        Limits::default(),
+    );
+    let response = broker
+        .fetch(
+            "claude-web",
+            request("native://app/gh", "https://api.github.com/user"),
+        )
+        .expect("followed");
+    let percent = TOKEN.replace('/', "%2F").replace('+', "%2B");
+    assert!(!response.url.contains(TOKEN), "{}", response.url);
+    assert!(!response.url.contains(&percent), "{}", response.url);
+    assert!(response.url.contains("redacted"), "{}", response.url);
+    assert!(response.redacted);
+}
+
+#[test]
+fn a_refused_redirect_does_not_quote_the_credential() {
+    let (identities, approvals, audit) = (identities(), Approvals::default(), Audit::default());
+    let manifest = Manifest::parse(
+        r#"version = 1
+remote_agents = ["claude-web"]
+
+[secrets."native://app/gh"]
+allow = ["claude-web"]
+
+[secrets."native://app/gh".fetch]
+hosts = ["api.github.com"]
+paths = ["/user"]
+"#,
+        "memory",
+    )
+    .expect("manifest");
+    let policies = Policies(manifest.secrets);
+    let net = EchoRedirect {
+        target: "/elsewhere/",
+        delay: std::time::Duration::ZERO,
+        seen: Mutex::default(),
+    };
+    let broker = broker_with(
+        &policies,
+        &identities,
+        &approvals,
+        &audit,
+        &net,
+        Limits::default(),
+    );
+    let err = broker
+        .fetch(
+            "claude-web",
+            request("native://app/gh", "https://api.github.com/user"),
+        )
+        .expect_err("path not allowed");
+    assert_eq!(err.code, "fetch_path_not_allowed");
+    assert!(!err.message.contains(TOKEN), "{}", err.message);
+    assert!(err.message.contains("redacted"), "{}", err.message);
+}
+
+#[test]
+fn the_timeout_covers_every_redirect_together() {
+    let (policies, identities, approvals, audit) = (
+        policies(),
+        identities(),
+        Approvals::default(),
+        Audit::default(),
+    );
+    // Each hop takes 600 ms; the budget is 1 s for the whole call, so the
+    // redirect is sent with what is left and the call cannot exceed it.
+    let net = EchoRedirect {
+        target: "/user/",
+        delay: std::time::Duration::from_millis(600),
+        seen: Mutex::default(),
+    };
+    let limits = Limits {
+        timeout: std::time::Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let broker = broker_with(&policies, &identities, &approvals, &audit, &net, limits);
+    let err = broker
+        .fetch(
+            "claude-web",
+            request("native://app/gh", "https://api.github.com/user"),
+        )
+        .expect_err("budget spent");
+    assert_eq!(err.code, "fetch_timeout");
+    let seen = net.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        seen[0].1 <= std::time::Duration::from_secs(1)
+            && seen[0].1 > std::time::Duration::from_millis(900)
+    );
+    assert!(
+        seen[1].1 <= std::time::Duration::from_millis(400),
+        "the second hop got a fresh budget: {seen:?}"
+    );
+}

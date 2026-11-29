@@ -159,7 +159,7 @@ pub trait Transport {
 /// Limits of one fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Total time for the whole exchange, redirects included per hop.
+    /// Total time for the whole exchange: DNS, every redirect and the body.
     pub timeout: Duration,
     pub max_response_bytes: usize,
     pub max_request_bytes: usize,
@@ -518,9 +518,25 @@ impl Broker<'_> {
         reference: &str,
     ) -> Result<FetchResponse, BrokerError> {
         let mut hops = 0;
+        let deadline = std::time::Instant::now() + self.limits.timeout;
         loop {
+            // One budget for the whole call, not a fresh one per redirect.
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(BrokerError::failed(
+                    "fetch_timeout",
+                    format!(
+                        "the request took longer than {} seconds",
+                        self.limits.timeout.as_secs()
+                    ),
+                ));
+            }
+            let limits = Limits {
+                timeout: remaining,
+                ..self.limits
+            };
             let outbound = outbound(rule, &target, &method, &headers, body.clone(), value);
-            let inbound = self.transport.send(&outbound, &self.limits).map_err(|e| {
+            let inbound = self.transport.send(&outbound, &limits).map_err(|e| {
                 let (message, _) = scrubber.text(&e.message);
                 let mut err = BrokerError::failed(e.code, message);
                 // Address refusals are policy decisions, not failures.
@@ -578,7 +594,12 @@ impl Broker<'_> {
                     method = "GET".into();
                     body = None;
                 }
-                check_destination(rule, &next, &method, reference)?;
+                // The Location came from the upstream: scrub what the
+                // refusal quotes from it.
+                check_destination(rule, &next, &method, reference).map_err(|mut err| {
+                    err.message = scrubber.text(&err.message).0;
+                    err
+                })?;
                 target = next;
                 continue;
             }
@@ -827,9 +848,13 @@ fn response(target: &Target, inbound: Inbound, scrubber: &scrub::Scrubber) -> Fe
             (scrub::base64_std(&clean), "base64")
         }
     };
+    // After a redirect the path came from the upstream, which may have
+    // echoed the credential into it.
+    let (url, hit) = scrubber.text(&format!("{}{}", target.origin(), target.path));
+    redacted |= hit;
     FetchResponse {
         status: inbound.status,
-        url: format!("{}{}", target.origin(), target.path),
+        url,
         headers,
         body,
         body_encoding,
