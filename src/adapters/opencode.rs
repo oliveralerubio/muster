@@ -17,9 +17,9 @@ use yaml_rust2::yaml::Hash;
 use yaml_rust2::{Yaml, YamlEmitter};
 
 use super::{
-    child_object, json_object, json_text, markdown_block, push_skills, resolve_mcp_map, transport,
-    untranslated_field, Adapter, Base, Capability, Current, Desired, FileFormat, ManagedFile,
-    RenderPlan, RenderedFile, Scope, Transport,
+    child_object, json_object, json_text, markdown_block, push_skills, render_stdio,
+    resolve_mcp_map, transport, untranslated_field, Adapter, Base, Capability, Current, Desired,
+    FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
 };
 use crate::errors::MusterError;
 
@@ -134,13 +134,14 @@ fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result
             let mut entry = Map::new();
             match transport(name, server)? {
                 Transport::Stdio { command } => {
+                    let super::StdioCommand { command, args, env } =
+                        render_stdio(name, server, command, desired, &ADAPTER, plan);
                     entry.insert("type".into(), "local".into());
                     let argv: Vec<Value> = std::iter::once(command)
-                        .chain(server.args.iter().map(String::as_str))
+                        .chain(args.iter().map(String::as_str))
                         .map(Value::from)
                         .collect();
                     entry.insert("command".into(), Value::Array(argv));
-                    let env = resolve_mcp_map(&server.env, desired, &ADAPTER, name, plan);
                     if !env.is_empty() {
                         entry.insert("environment".into(), string_map(env));
                     }

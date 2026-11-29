@@ -883,23 +883,53 @@ fn engine_suggestion(code: &str) -> &'static str {
         "instructions_missing" => {
             "create the instructions file or fix `[agents.instructions] source` in muster.toml"
         }
+        "mcp_runtime_secret_binding_invalid" => {
+            "use a supported environment variable name and secret reference in muster.toml"
+        }
         _ => "run `muster plan` for details",
     }
 }
 
-/// Every secret reference in MCP `env`/`headers`: one provider check per
-/// scheme, then one resolution per reference (values dropped at once).
+/// Validate references, then check providers and values for eager bindings.
 fn check_keys(ctx: &Context, manifest: &Manifest) -> Check {
     let merged = crate::engine::layer::global_merge(&ctx.config_dir, &ctx.state_dir, manifest);
+    let agents = engine::enabled_adapters(Some(&merged.agents)).unwrap_or_default();
     let mut diags = Vec::new();
     let mut by_scheme: BTreeMap<Scheme, Vec<(String, SecretRef)>> = BTreeMap::new();
     for (server, config) in &merged.mcp {
+        if config.command.is_some()
+            && config.url.is_none()
+            && !config.uses_runtime_secrets()
+            && config
+                .env
+                .values()
+                .any(|value| secrets::is_reference(value))
+            && agents.iter().any(|adapter| {
+                adapter
+                    .capabilities
+                    .contains(&adapters::Capability::McpStdio)
+                    && merged.disabled("mcp", server, adapter.id).is_none()
+            })
+        {
+            diags.push(
+                Diagnostic::new(
+                    Severity::Info,
+                    "mcp_plaintext_secret",
+                    "eager MCP secret resolution can write plaintext into agent configuration",
+                )
+                .with_path(format!("mcp.{server}"))
+                .with_suggestion(format!(
+                    "set mcp.{server}.runtime_secrets = true to inject secrets at runtime without writing them to disk"
+                )),
+            );
+        }
         for (key, value) in config.env.iter().chain(&config.headers) {
             if !secrets::is_reference(value) {
                 continue;
             }
             let at = format!("{}: mcp.{server}", manifest::FILE_NAME);
             match SecretRef::parse(value) {
+                Ok(_) if config.uses_runtime_secrets() => {}
                 Ok(reference) => by_scheme
                     .entry(reference.scheme())
                     .or_default()

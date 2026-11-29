@@ -22,8 +22,8 @@ use serde_json::{Map, Value};
 
 use super::{
     child_object, json_object, json_text, markdown_block, push_skills, push_subagents_raw,
-    resolve_mcp_map, transport, Adapter, Base, Capability, Current, Desired, FileFormat,
-    ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
+    render_stdio, resolve_mcp_map, transport, Adapter, Base, Capability, Current, Desired,
+    FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
 };
 use crate::errors::MusterError;
 
@@ -118,12 +118,13 @@ fn render_mcp(
         let mut entry = Map::new();
         match transport(name, server)? {
             Transport::Stdio { command } => {
+                let super::StdioCommand { command, args, env } =
+                    render_stdio(name, server, command, desired, &ADAPTER, plan);
                 entry.insert("command".into(), Value::String(command.to_string()));
-                if !server.args.is_empty() {
-                    let args: Vec<Value> = server.args.iter().cloned().map(Value::String).collect();
+                if !args.is_empty() {
+                    let args: Vec<Value> = args.iter().cloned().map(Value::String).collect();
                     entry.insert("args".into(), Value::Array(args));
                 }
-                let env = resolve_mcp_map(&server.env, desired, &ADAPTER, name, plan);
                 if !env.is_empty() {
                     entry.insert("env".into(), string_map(env));
                 }

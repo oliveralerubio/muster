@@ -418,6 +418,7 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
                 env: string_map(entry.get("env")),
                 url: string(entry, "url").or_else(|| string(entry, "serverUrl")),
                 headers: string_map(entry.get("headers")),
+                runtime_secrets: None,
             },
             McpFormat::Codex => {
                 if entry.get("bearer_token_env_var").is_some() {
@@ -445,6 +446,7 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
                     env: string_map(entry.get("env")),
                     url: string(entry, "url"),
                     headers,
+                    runtime_secrets: None,
                 }
             }
             McpFormat::OpenCode => {
@@ -455,6 +457,7 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
                     env: string_map(entry.get("environment")),
                     url: string(entry, "url"),
                     headers: string_map(entry.get("headers")),
+                    runtime_secrets: None,
                 }
             }
         };

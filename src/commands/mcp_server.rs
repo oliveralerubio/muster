@@ -61,7 +61,7 @@ pub const ADD: CommandSpec = CommandSpec {
         },
         ParamSpec {
             name: "args",
-            about: "Command argument (repeat, or comma-separated)",
+            about: "Command argument (repeat; use --args=-y for a flag or --args '-c,SCRIPT' for a flag with a value)",
             kind: ParamKind::List,
             required: false,
             positional: false,
@@ -70,6 +70,20 @@ pub const ADD: CommandSpec = CommandSpec {
             name: "env",
             about: "Environment entry KEY=VALUE (repeat; VALUE may be a secret reference)",
             kind: ParamKind::List,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "runtime-secrets",
+            about: "Inject stdio environment secrets when the server starts",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "no-runtime-secrets",
+            about: "Remove runtime secret injection from an existing server",
+            kind: ParamKind::Bool,
             required: false,
             positional: false,
         },
@@ -230,10 +244,26 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let name = server_name(params)?;
     let command = params.get_string("command");
     let url = params.get_string("url");
+    let mut manifest = Manifest::load(&ctx.config_dir)?;
+    let previous = manifest.mcp.get(&name);
+    let runtime_secrets = match (
+        params.get_bool("runtime-secrets"),
+        params.get_bool("no-runtime-secrets"),
+    ) {
+        (true, true) => {
+            return Err(MusterError::Usage(
+                "choose either --runtime-secrets or --no-runtime-secrets".into(),
+            ));
+        }
+        (true, false) => Some(true),
+        (false, true) => None,
+        (false, false) => previous.and_then(|server| server.runtime_secrets),
+    };
     let server = McpServer {
         command: command.map(str::to_owned),
         args: params.get_list("args"),
         env: pairs(params, "env")?,
+        runtime_secrets,
         url: url.map(str::to_owned),
         headers: pairs(params, "header")?,
     };
@@ -244,11 +274,10 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             path: Some(format!("{FILE_NAME}: mcp.{name}")),
         })?;
 
-    let mut manifest = Manifest::load(&ctx.config_dir)?;
     let actor = actor(ctx, &manifest)?;
-    let replaced = manifest.mcp.contains_key(&name);
+    let replaced = previous.is_some();
     let diff = unified(
-        &manifest.mcp.get(&name).map(server_toml).unwrap_or_default(),
+        &previous.map(server_toml).unwrap_or_default(),
         &server_toml(&server),
         &format!("/{FILE_NAME}"),
         false,

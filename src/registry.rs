@@ -181,6 +181,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::secret::RM,
     crate::commands::secret::GET,
     crate::commands::secret::RUN,
+    crate::commands::secret::EXEC,
     crate::commands::secret::CHECK,
     crate::commands::secret::REQUESTS,
     crate::commands::secret::APPROVE,

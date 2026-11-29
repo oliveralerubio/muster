@@ -436,8 +436,10 @@ Changes state: yes.
 | `<name>` | `string` | yes | Server name (lowercase letters, digits and '-') |
 | `--command` | `string` | no | Stdio command to run (e.g. `npx`; arguments via --args) |
 | `--url` | `string` | no | Remote server URL (instead of --command) |
-| `--args` | `list` | no | Command argument (repeat, or comma-separated) |
+| `--args` | `list` | no | Command argument (repeat; use --args=-y for a flag or --args '-c,SCRIPT' for a flag with a value) |
 | `--env` | `list` | no | Environment entry KEY=VALUE (repeat; VALUE may be a secret reference) |
+| `--runtime-secrets` | `bool` | no | Inject stdio environment secrets when the server starts |
+| `--no-runtime-secrets` | `bool` | no | Remove runtime secret injection from an existing server |
 | `--header` | `list` | no | Remote header KEY=VALUE (repeat; VALUE may be a secret reference) |
 
 ### `muster mcp-server builtin`
@@ -846,6 +848,19 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `<id>` | `string` | yes | Secret request id |
+
+### `muster secret exec`
+
+Inject authorized secrets into a command with inherited stdin, stdout and stderr.
+
+Changes state: no.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--agent` | `string` | no | Declared calling agent (checked against secret access policies and approval leases) |
+| `--project` | `string` | no | Project name for agent@project secret access policies |
+| `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
+| `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
 
 ### `muster secret get`
 

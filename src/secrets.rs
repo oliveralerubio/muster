@@ -5,6 +5,7 @@ use std::fmt;
 
 use secrecy::{ExposeSecret, SecretString};
 
+use crate::errors::MusterError;
 use crate::providers::{ProviderError, ProviderErrorKind};
 
 /// A plaintext secret. `Debug` and `Display` always render `<redacted>`;
@@ -175,6 +176,52 @@ impl fmt::Display for SecretRef {
     }
 }
 
+pub(crate) fn parse_env_reference(var: &str, raw: &str) -> Result<SecretRef, MusterError> {
+    validate_run_env_var(var)?;
+    SecretRef::parse(raw).map_err(|error| {
+        ProviderError::new(
+            error.kind,
+            format!("invalid secret reference for environment variable {var}"),
+        )
+        .into()
+    })
+}
+
+fn validate_run_env_var(var: &str) -> Result<(), MusterError> {
+    let mut chars = var.chars();
+    let valid_syntax = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_syntax {
+        return Err(MusterError::Usage(format!(
+            "invalid environment variable name '{var}'"
+        )));
+    }
+    let upper = var.to_ascii_uppercase();
+    let forbidden = matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "PROMPT_COMMAND"
+            | "CDPATH"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("MUSTER_");
+    if forbidden {
+        return Err(MusterError::Security(format!(
+            "refusing to override protected environment variable '{var}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `value` uses a secret-provider scheme (and so must never be written as-is).
 pub fn is_reference(value: &str) -> bool {
     value
@@ -202,6 +249,10 @@ impl SecretAccess {
             project,
             shared_mcp_readers: Vec::new(),
         }
+    }
+
+    pub(crate) fn project(&self) -> Option<&str> {
+        self.project.as_deref()
     }
 
     pub fn approval_ttl(&self, reference: &str) -> Option<i64> {

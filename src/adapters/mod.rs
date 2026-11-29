@@ -644,38 +644,119 @@ fn resolve_mcp_map(
             kept.insert(key.clone(), value.clone());
             continue;
         }
-        let (code, why) = if let Some(denied) = desired.access.mcp_denied_agent(adapter.id, value) {
-            (
-                "secret_not_allowed_for_agent",
-                format!(
-                    "{value} is not allowed for agent `{}` (allowed: {}; add it to \
-                     [secrets.\"{value}\"] allow in muster.toml)",
-                    denied,
-                    desired.access.allowed_list(value)
-                ),
-            )
-        } else if let Some(secret) = desired.secrets.get(value) {
-            kept.insert(key.clone(), secret.expose().to_owned());
+        if !mcp_secret_allowed(desired, adapter, server, key, value, plan) {
             continue;
+        }
+        if let Some(secret) = desired.secrets.get(value) {
+            kept.insert(key.clone(), secret.expose().to_owned());
         } else {
-            (
-                "secret_reference_unresolved",
-                "it references a secret that could not be resolved".to_string(),
-            )
-        };
-        plan.diagnostics.push(
-            Diagnostic::new(
-                Severity::Warning,
-                code,
-                format!(
-                    "{}: MCP server `{server}` key `{key}`: {why}, so it was not written",
-                    adapter.name
-                ),
-            )
-            .with_path(format!("mcp.{server}")),
-        );
+            plan.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "secret_reference_unresolved",
+                    format!(
+                        "{}: MCP server `{server}` key `{key}`: it references a secret that could \
+                         not be resolved, so it was not written",
+                        adapter.name
+                    ),
+                )
+                .with_path(format!("mcp.{server}")),
+            );
+        }
     }
     kept
+}
+
+fn mcp_secret_allowed(
+    desired: &Desired,
+    adapter: &Adapter,
+    server: &str,
+    key: &str,
+    reference: &str,
+    plan: &mut RenderPlan,
+) -> bool {
+    let Some(denied) = desired.access.mcp_denied_agent(adapter.id, reference) else {
+        return true;
+    };
+    plan.diagnostics.push(
+        Diagnostic::new(
+            Severity::Warning,
+            "secret_not_allowed_for_agent",
+            format!(
+                "{}: MCP server `{server}` key `{key}`: {reference} is not allowed for agent `{}` \
+                 (allowed: {}; add it to [secrets.\"{reference}\"] allow in muster.toml), \
+                 so it was not written",
+                adapter.name,
+                denied,
+                desired.access.allowed_list(reference)
+            ),
+        )
+        .with_path(format!("mcp.{server}")),
+    );
+    false
+}
+
+struct StdioCommand<'a> {
+    command: &'a str,
+    args: std::borrow::Cow<'a, [String]>,
+    env: BTreeMap<String, String>,
+}
+
+fn render_stdio<'a>(
+    name: &str,
+    server: &'a McpServer,
+    command: &'a str,
+    desired: &Desired,
+    adapter: &Adapter,
+    plan: &mut RenderPlan,
+) -> StdioCommand<'a> {
+    let mut stdio = StdioCommand {
+        command,
+        args: (&server.args[..]).into(),
+        env: BTreeMap::new(),
+    };
+    if !server.uses_runtime_secrets() {
+        stdio.env = resolve_mcp_map(&server.env, desired, adapter, name, plan);
+        return stdio;
+    }
+
+    let mut bindings = Vec::new();
+    for (key, value) in &server.env {
+        if !is_secret_reference(value) {
+            stdio.env.insert(key.clone(), value.clone());
+        } else if mcp_secret_allowed(desired, adapter, name, key, value, plan) {
+            match crate::secrets::parse_env_reference(key, value) {
+                Ok(_) => bindings.extend(["--env".into(), format!("{key}={value}")]),
+                Err(error) => plan.diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "mcp_runtime_secret_binding_invalid",
+                        format!("{}: MCP server `{name}`: {error}", adapter.name),
+                    )
+                    .with_path(format!("mcp.{name}")),
+                ),
+            }
+        }
+    }
+    if !bindings.is_empty() {
+        let mut args = vec![
+            "secret".into(),
+            "exec".into(),
+            "--config".into(),
+            desired.config_dir.to_string_lossy().into_owned(),
+            "--agent".into(),
+            adapter.id.into(),
+        ];
+        if let Some(project) = desired.access.project() {
+            args.extend(["--project".into(), project.into()]);
+        }
+        args.extend(bindings);
+        args.extend(["--".into(), command.into()]);
+        args.extend(server.args.iter().cloned());
+        stdio.command = "muster";
+        stdio.args = args.into();
+    }
+    stdio
 }
 
 fn render_json_mcp(
@@ -693,12 +774,13 @@ fn render_json_mcp(
         let mut entry = Map::new();
         match transport(name, server)? {
             Transport::Stdio { command } => {
+                let StdioCommand { command, args, env } =
+                    render_stdio(name, server, command, desired, adapter, plan);
                 entry.insert("command".into(), Value::String(command.to_string()));
-                if !server.args.is_empty() {
-                    let args: Vec<Value> = server.args.iter().cloned().map(Value::String).collect();
+                if !args.is_empty() {
+                    let args: Vec<Value> = args.iter().cloned().map(Value::String).collect();
                     entry.insert("args".into(), Value::Array(args));
                 }
-                let env = resolve_mcp_map(&server.env, desired, adapter, name, plan);
                 if !env.is_empty() {
                     let map: Map<String, Value> = env
                         .into_iter()

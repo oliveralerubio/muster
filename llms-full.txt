@@ -592,8 +592,10 @@ Changes state: yes.
 | `<name>` | `string` | yes | Server name (lowercase letters, digits and '-') |
 | `--command` | `string` | no | Stdio command to run (e.g. `npx`; arguments via --args) |
 | `--url` | `string` | no | Remote server URL (instead of --command) |
-| `--args` | `list` | no | Command argument (repeat, or comma-separated) |
+| `--args` | `list` | no | Command argument (repeat; use --args=-y for a flag or --args '-c,SCRIPT' for a flag with a value) |
 | `--env` | `list` | no | Environment entry KEY=VALUE (repeat; VALUE may be a secret reference) |
+| `--runtime-secrets` | `bool` | no | Inject stdio environment secrets when the server starts |
+| `--no-runtime-secrets` | `bool` | no | Remove runtime secret injection from an existing server |
 | `--header` | `list` | no | Remote header KEY=VALUE (repeat; VALUE may be a secret reference) |
 
 ### `muster mcp-server builtin`
@@ -1002,6 +1004,19 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `<id>` | `string` | yes | Secret request id |
+
+### `muster secret exec`
+
+Inject authorized secrets into a command with inherited stdin, stdout and stderr.
+
+Changes state: no.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--agent` | `string` | no | Declared calling agent (checked against secret access policies and approval leases) |
+| `--project` | `string` | no | Project name for agent@project secret access policies |
+| `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
+| `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
 
 ### `muster secret get`
 
@@ -1539,7 +1554,21 @@ Use `muster provider add`, `provider list`, `provider rm`, and `provider use wor
 
 Claude Code, Codex and OpenCode receive native settings; unsupported adapters warn only when selected for a provider. Codex accepts OpenAI-compatible kinds; Anthropic and Google endpoints are skipped with a warning. The assumed Codex wire format is `chat` for `openai`, `openai-compatible` and `ollama`; verify compatibility with your installed Codex release. The installed CLI help does not document this mapping. Keys are protected in the repository, but resolved keys can live in the agent's configuration on each machine, like MCP secrets. Codex and OpenCode `env://` keys keep environment references in settings; export the variable in the agent's environment.
 
-Claude providers can use `api_key_helper = true` to resolve keys at runtime. Set `approval = "each"` and `approval_ttl = "15m"` on the secret to require a human lease for the helper or MCP. Review `muster secret requests`, approve from a terminal or the panel, and revoke with `muster secret revoke <id>`. `--yes` alone cannot approve without a terminal. Delivered keys may remain cached after revocation. See [runtime secret approvals](docs/agents/muster-for-agents.md#runtime-secret-approvals) for the commands and trust limits.
+For a stdio MCP server, set `runtime_secrets = true` under `[mcp.<name>]`
+or pass `--runtime-secrets` to `muster mcp-server add`. Keep secret references
+in `env` and grant the agent access in `[secrets."<reference>"].allow`.
+Add `agent@project` to grant access in a named project. Run `muster sync` to
+write the launcher into the agent's configuration. The launcher resolves
+the references when the server starts and passes values in its environment.
+Earlier rollback generations can still contain values written before the switch.
+When replacing a server, pass `--no-runtime-secrets` to return to eager
+resolution.
+
+Use `muster secret exec --agent claude --env TOKEN=native://app/token -- <command>`
+to start a command with the same checks and direct stdin, stdout, and stderr.
+The child is responsible for what it writes to its streams and files.
+
+Claude providers can use `api_key_helper = true` to resolve keys at runtime. Set `approval = "each"` and `approval_ttl = "15m"` on the secret to require a human lease for the helper or a runtime MCP binding. Review `muster secret requests`, approve from a terminal or the panel, and revoke with `muster secret revoke <id>`. `--yes` alone cannot approve without a terminal. Delivered keys may remain cached after revocation. See [runtime secret approvals](docs/agents/muster-for-agents.md#runtime-secret-approvals) for the commands and trust limits.
 
 **Subscription logins are one command per agent per machine**, not synced credentials: run `muster provider login claude` or `muster provider login codex` on each machine. Muster delegates to the native login; it never copies OAuth refresh tokens, `auth.json`, `.credentials.json` or Keychain entries. See the [agent guide](docs/agents/muster-for-agents.md#ai-providers) for commands and surface restrictions. `muster doctor --offline` checks local keys and required logins; network key checks require explicit `--check-keys`.
 
