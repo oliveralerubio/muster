@@ -1,7 +1,6 @@
 //! `muster init`: create the config repo, this machine's identity, the offline
 //! recovery key and an empty vault.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -61,8 +60,8 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let interactive = !ctx.yes;
 
     let key_file_target = resolve_recovery_key_target(params, interactive, &state_dir)?;
-    if let Some((ref path, auto_saved)) = key_file_target {
-        validate_recovery_key_destination(path, &config_dir, &state_dir, auto_saved)?;
+    if let Some((ref path, _)) = key_file_target {
+        validate_recovery_key_destination(path, &config_dir, &state_dir)?;
     }
     if let Some((ref path, false)) = key_file_target {
         ensure_recovery_key_file_absent(path)?;
@@ -361,22 +360,10 @@ fn resolve_recovery_key_target(
     Ok(None)
 }
 
-const RESERVED_STATE_ENTRIES: &[&str] = &[
-    crate::fleet_state::TRUST_FILE,
-    "machine-name",
-    "identity.txt",
-    "signing.key",
-    "generations",
-    "secret-leases.json",
-    "mutation.lock",
-    "history.jsonl",
-];
-
 fn validate_recovery_key_destination(
     target: &Path,
     config_dir: &Path,
     state_dir: &Path,
-    auto_saved: bool,
 ) -> Result<(), MusterError> {
     let resolved_target = resolve_canonical_path(target)?;
     let resolved_config = resolve_canonical_path(config_dir)?;
@@ -386,27 +373,16 @@ fn validate_recovery_key_destination(
             target.display()
         )));
     }
-    if !auto_saved {
-        let resolved_state = resolve_canonical_path(state_dir)?;
-        if resolved_target == resolved_state {
-            return Err(MusterError::Usage(format!(
-                "--recovery-key-file must not be the state directory: {}",
-                target.display()
-            )));
-        }
-        if let Ok(rel) = resolved_target.strip_prefix(&resolved_state) {
-            if let Some(Component::Normal(first)) = rel.components().next() {
-                if RESERVED_STATE_ENTRIES
-                    .iter()
-                    .any(|entry| first == OsStr::new(entry))
-                {
-                    return Err(MusterError::Usage(format!(
-                        "refusing to write recovery key to Muster state file: {}",
-                        target.display()
-                    )));
-                }
-            }
-        }
+    let resolved_state = resolve_canonical_path(state_dir)?;
+    let default_state_key = resolved_state.join(RECOVERY_KEY_FILE);
+    if resolved_target == resolved_state
+        || (resolved_target.starts_with(&resolved_state) && resolved_target != default_state_key)
+    {
+        return Err(MusterError::Usage(format!(
+            "refusing to write recovery key inside Muster state directory (only {} is allowed there): {}",
+            default_state_key.display(),
+            target.display()
+        )));
     }
     Ok(())
 }
@@ -423,15 +399,14 @@ fn absolutize(path: &Path) -> Result<PathBuf, MusterError> {
     for component in joined.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
             other => normalized.push(other.as_os_str()),
         }
     }
     Ok(normalized)
 }
 
+/// Resolve `path` left-to-right like the OS: canonicalize existing symlinked
+/// prefixes before applying `..` so non-existent tails cannot escape checks.
 fn resolve_canonical_path(path: &Path) -> Result<PathBuf, MusterError> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -440,36 +415,27 @@ fn resolve_canonical_path(path: &Path) -> Result<PathBuf, MusterError> {
             .map_err(|e| MusterError::Operational(format!("cannot read current directory: {e}")))?
             .join(path)
     };
-    if let Ok(canon) = fs::canonicalize(&joined) {
-        return Ok(canon);
-    }
-    if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) {
-        if let Ok(canon_parent) = fs::canonicalize(parent) {
-            return Ok(canon_parent.join(name));
+    let mut resolved = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
         }
     }
-    let abs = absolutize(&joined)?;
-    let mut existing = abs.as_path();
-    let mut suffix = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => break,
-        }
-    }
-    let mut base = if existing.exists() {
-        fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf())
-    } else {
-        existing.to_path_buf()
-    };
-    for part in suffix.into_iter().rev() {
-        base.push(part);
-    }
-    Ok(base)
+    Ok(resolved)
 }
 
 fn ensure_recovery_key_file_absent(path: &Path) -> Result<(), MusterError> {

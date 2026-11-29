@@ -466,6 +466,8 @@ fn explicit_recovery_key_file_rejects_config_repo_and_reserved_state_paths() {
         "config_manifest",
         "config_parent_traversal",
         "state_identity",
+        "state_sync_status",
+        "state_arbitrary_file",
     ];
     for case in cases {
         let env = MusterEnv::new();
@@ -474,6 +476,8 @@ fn explicit_recovery_key_file_rejects_config_repo_and_reserved_state_paths() {
             "config_manifest" => env.config_dir().join("muster.toml"),
             "config_parent_traversal" => env.config_dir().join("../muster/recovery.key"),
             "state_identity" => state_dir(&env).join("identity.txt"),
+            "state_sync_status" => state_dir(&env).join("sync-status.json"),
+            "state_arbitrary_file" => state_dir(&env).join("custom.key"),
             _ => unreachable!(),
         };
         let target_str = target.to_str().expect("utf-8 path");
@@ -620,5 +624,44 @@ fn doctor_fix_does_not_chmod_symlink_target_of_recovery_key() {
         file_mode(&unrelated),
         0o644,
         "doctor --fix must not chmod symlink target of recovery.key"
+    );
+}
+
+#[test]
+fn explicit_recovery_key_file_rejects_symlink_plus_parent_traversal_into_config_repo() {
+    let env = MusterEnv::new();
+    let real_child = env.path().join("real/child");
+    std::fs::create_dir_all(&real_child).expect("create real/child");
+    let link = env.path().join("link");
+    std::os::unix::fs::symlink(&real_child, &link).expect("create symlink");
+
+    // `real/fresh` does not exist yet; `--config link/../fresh/muster` resolves
+    // through `link` to `real/fresh/muster`.
+    let config_via_symlink = link.join("../fresh/muster");
+    let target_in_real_config = env.path().join("real/fresh/muster/backup.key");
+
+    let (out, res) = env.run_json(&[
+        "--format",
+        "json",
+        "--config",
+        config_via_symlink.to_str().unwrap(),
+        "init",
+        "--yes",
+        "--recovery-key-file",
+        target_in_real_config.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "symlink + .. resolving into config repo must fail with usage exit 2"
+    );
+    assert!(!res.ok());
+    assert!(
+        !target_in_real_config.exists(),
+        "key file must not be created inside config repo"
+    );
+    assert!(
+        !env.path().join("real/fresh/muster/muster.toml").exists(),
+        "fleet must remain uninitialised"
     );
 }
