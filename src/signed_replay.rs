@@ -443,6 +443,7 @@ fn with_governance_of(m: &Manifest, from: &Manifest) -> Manifest {
         m.mcp_server.get_or_insert_with(Default::default).register = register;
     }
     m.team = from.team.clone();
+    m.cloud = from.cloud.clone();
     for (name, profile) in m.profiles.iter_mut() {
         profile.ai_providers = from
             .profiles

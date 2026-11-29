@@ -687,7 +687,7 @@ pub(crate) fn decrypt(armored: &[u8], id: &Identity) -> Result<Zeroizing<Vec<u8>
 }
 
 /// Group and secret names become file names and reference segments.
-fn validate_segment(kind: &str, value: &str) -> Result<(), MusterError> {
+pub(crate) fn validate_segment(kind: &str, value: &str) -> Result<(), MusterError> {
     let ok = !value.is_empty()
         && !value.starts_with('.')
         && value

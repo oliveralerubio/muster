@@ -22,7 +22,7 @@ At the root of the configuration repository, `fleet.state.json` contains:
 - `version`: Protocol version (1).
 - `epoch`: Strictly monotonic unsigned 64-bit counter (`u64`).
 - `prev`: SHA-256 digest of the previous state payload (`null` at epoch 1).
-- `governance`: SHA-256 digest of canonical JSON serialization of security-critical fields (`machines`, `members`, `groups`, `secrets`, `required_approvals`, `revoked_recipients`, `recovery`).
+- `governance`: SHA-256 digest of canonical JSON serialization of security-critical fields (`machines`, `members`, `groups`, `secrets`, `required_approvals`, `revoked_recipients`, `recovery`, and `cloud` when present).
 - `vault`: Map of group names to SHA-256 hashes of `<group>.age` ciphertext files.
 - `vault_meta`: Map of group names to SHA-256 hashes of `<group>.meta.json` sidecar files (plaintext metadata including recipient and secret lists). Tampered, missing, forged, or unexpected sidecars fail verification with security error code 5.
 - `signer`: Public key of the signing machine or recovery key.

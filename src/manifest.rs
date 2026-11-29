@@ -83,6 +83,9 @@ pub struct Manifest {
     /// Team governance settings (`[team]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<TeamConfig>,
+    /// Muster Cloud as a declared reader of some vault groups (`[cloud]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudReader>,
     // Later tickets add members, groups and profiles.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -219,6 +222,34 @@ pub struct Member {
     /// team quorum (`[team] required_approvals`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<String>,
+}
+
+/// Muster Cloud as a reader of vault groups (`[cloud]`): the workspace's
+/// public key is added to the recipients of every listed group, so the hosted
+/// agent server can decrypt those groups, and only those. Marking is per
+/// group because a group is one ciphertext. Signed governance: changing it
+/// needs the same admin signatures as any reader change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudReader {
+    /// Cloud workspace (UUID) whose key this is.
+    pub workspace: String,
+    /// The workspace's Cloud public key (`age1...`), fetched from Cloud.
+    pub recipient: String,
+    /// Vault groups Cloud reads (declared under `[groups]` or not). Empty
+    /// keeps the workspace and its key pinned after the last group is unmarked.
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+/// Whether `text` is a hyphenated UUID (8-4-4-4-12 hex digits).
+fn is_uuid(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('-').collect();
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(p, n)| p.len() == n && p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// A secret group: one vault file encrypted for its readers (+ the recovery key).
@@ -491,6 +522,7 @@ impl Manifest {
             mcp_server: None,
             remote_agents: Vec::new(),
             team: None,
+            cloud: None,
             extensions: BTreeMap::new(),
         }
     }
@@ -548,6 +580,9 @@ impl Manifest {
         policy
             .authorized
             .extend(table.get("recovery").and_then(recipient));
+        policy
+            .authorized
+            .extend(table.get("cloud").and_then(recipient));
         for machine in table
             .get("machines")
             .and_then(toml::Value::as_table)
@@ -747,12 +782,42 @@ impl Manifest {
                 return Err(invalid(format!("remote_agents: `{id}` is declared twice")));
             }
         }
+        if let Some(cloud) = &manifest.cloud {
+            if !is_uuid(&cloud.workspace) {
+                return Err(invalid(format!(
+                    "cloud.workspace `{}` is not a workspace UUID",
+                    cloud.workspace
+                )));
+            }
+            if cloud.recipient.parse::<age::x25519::Recipient>().is_err() {
+                return Err(invalid(
+                    "cloud.recipient must be an age x25519 recipient (age1...)".to_string(),
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for group in &cloud.groups {
+                // The vault's own rule for group names, so every group the
+                // vault holds can be marked.
+                crate::vault::validate_segment("group", group)
+                    .map_err(|_| invalid(format!("cloud.groups: invalid group name `{group}`")))?;
+                if !seen.insert(group) {
+                    return Err(invalid(format!("cloud.groups: `{group}` is listed twice")));
+                }
+            }
+        }
         if manifest.required_approvals() == 0 {
             return Err(invalid(
                 "`team.required_approvals` must be at least 1".to_string(),
             ));
         }
         Ok(manifest)
+    }
+
+    /// Whether Muster Cloud is a declared reader of vault group `group`.
+    pub fn cloud_reads(&self, group: &str) -> bool {
+        self.cloud
+            .as_ref()
+            .is_some_and(|c| c.groups.iter().any(|g| g == group))
     }
 
     /// Distinct admin approvals a sensitive team change needs (default 1).
@@ -794,6 +859,67 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CLOUD_WS: &str = "6f1c2a52-8d0e-4b8a-9a43-2f1e8d5c7b10";
+
+    fn cloud_manifest(body: &str) -> Result<Manifest, MusterError> {
+        Manifest::parse(&format!("version = 1\n[cloud]\n{body}\n"), "muster.toml")
+    }
+
+    #[test]
+    fn cloud_reader_parses_and_is_strictly_validated() {
+        let recipient = crate::identity::Identity::generate().recipient();
+        let m = cloud_manifest(&format!(
+            "workspace = \"{CLOUD_WS}\"\nrecipient = \"{recipient}\"\ngroups = [\"work\"]"
+        ))
+        .unwrap();
+        let cloud = m.cloud.as_ref().unwrap();
+        assert_eq!(cloud.workspace, CLOUD_WS);
+        assert_eq!(cloud.recipient, recipient);
+        assert_eq!(cloud.groups, ["work"]);
+        assert!(m.cloud_reads("work") && !m.cloud_reads("personal"));
+        // Every name the vault accepts for a group, and no group at all
+        // (a pinned key after the last group is unmarked).
+        for groups in ["[\"work_api\", \"team.prod\"]", "[]"] {
+            cloud_manifest(&format!(
+                "workspace = \"{CLOUD_WS}\"\nrecipient = \"{recipient}\"\ngroups = {groups}"
+            ))
+            .unwrap_or_else(|e| panic!("refused {groups}: {e}"));
+        }
+        // Round-trips through save's serializer.
+        let text = toml::to_string_pretty(&m).unwrap();
+        assert_eq!(Manifest::parse(&text, "muster.toml").unwrap(), m);
+
+        let bad = [
+            format!("workspace = \"not-a-uuid\"\nrecipient = \"{recipient}\"\ngroups = []"),
+            format!("workspace = \"{CLOUD_WS}\"\nrecipient = \"age1nope\"\ngroups = []"),
+            format!(
+                "workspace = \"{CLOUD_WS}\"\nrecipient = \"{recipient}\"\ngroups = [\"a\", \"a\"]"
+            ),
+            format!("workspace = \"{CLOUD_WS}\"\nrecipient = \"{recipient}\"\ngroups = [\"../x\"]"),
+            format!(
+                "workspace = \"{CLOUD_WS}\"\nrecipient = \"{recipient}\"\ngroups = []\nextra = 1"
+            ),
+        ];
+        for body in bad {
+            assert!(cloud_manifest(&body).is_err(), "accepted: {body}");
+        }
+    }
+
+    #[test]
+    fn vault_policy_authorizes_the_cloud_recipient() {
+        let dir = tempfile::tempdir().unwrap();
+        let recipient = crate::identity::Identity::generate().recipient();
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            format!(
+                "version = 1\n[cloud]\nworkspace = \"{CLOUD_WS}\"\nrecipient = \"{recipient}\"\ngroups = [\"work\"]\n"
+            ),
+        )
+        .unwrap();
+        let policy = Manifest::vault_policy(dir.path()).unwrap().unwrap();
+        assert!(policy.authorized.contains(&recipient));
+    }
 
     #[test]
     fn provider_runtime_helper_round_trips_and_profiles_can_disable_it() {

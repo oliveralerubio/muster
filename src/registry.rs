@@ -179,6 +179,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::secret::PROMPT,
     crate::commands::secret::LIST,
     crate::commands::secret::ALLOW,
+    crate::commands::secret::CLOUD_ENABLE,
+    crate::commands::secret::CLOUD_DISABLE,
     crate::commands::secret::ROTATE,
     crate::commands::secret::RM,
     crate::commands::secret::GET,

@@ -31,7 +31,7 @@ _Avoid_: backup key, master key
 ### Secrets
 
 **Vault**:
-The age-encrypted files in the config repository that hold all secrets: one ciphertext file per secret group plus plaintext metadata sidecars with no values. A vault requires no server or account. Optional Cloud storage does not decrypt its values.
+The age-encrypted files in the config repository that hold all secrets: one ciphertext file per secret group plus plaintext metadata sidecars with no values. A vault requires no server or account. Optional Cloud storage does not decrypt its values, except in groups an admin marked for a **Cloud reader**.
 _Avoid_: secret store, password manager
 
 **Secret group**:
@@ -187,6 +187,13 @@ The workspace configuration whose signed fleet history the service has accepted.
 **Proposal**:
 A retained candidate change awaiting resolution or sufficient signed approvals.
 It does not replace the accepted revision while pending.
+
+**Cloud reader**:
+Muster Cloud declared in `[cloud]` of `muster.toml` as a reader of some vault
+groups, with the workspace's Cloud public key. Cloud can decrypt those groups
+and no others. Marking is per group, because a group is one ciphertext. With
+no groups left, `[cloud]` still pins the workspace and its key.
+_Avoid_: cloud sharing, cloud sync (for this)
 
 **Machine receipt**:
 A machine's signed report of the revision it applied or failed to apply. The

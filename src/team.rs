@@ -171,8 +171,9 @@ pub fn member_recipients(manifest: &Manifest, member: &str) -> Vec<String> {
 }
 
 /// Recipients of vault group `group`: its declared readers (resolved
-/// recursively) or, for an undeclared group, every fleet machine; always
-/// plus the recovery key.
+/// recursively) or, for an undeclared group, every fleet machine; plus the
+/// Cloud workspace key when `[cloud] groups` lists it; always plus the
+/// recovery key.
 pub fn group_recipients(manifest: &Manifest, group: &str) -> Vec<String> {
     let mut out = Vec::new();
     if manifest.groups.contains_key(group) {
@@ -180,6 +181,13 @@ pub fn group_recipients(manifest: &Manifest, group: &str) -> Vec<String> {
         collect_readers(manifest, group, &mut seen, &mut out);
     } else {
         out.extend(manifest.machines.values().map(|m| m.recipient.clone()));
+    }
+    if let Some(cloud) = manifest
+        .cloud
+        .as_ref()
+        .filter(|_| manifest.cloud_reads(group))
+    {
+        out.push(cloud.recipient.clone());
     }
     if let Some(recovery) = &manifest.recovery {
         out.push(recovery.recipient.clone());
@@ -666,5 +674,51 @@ pub struct Quorum {
 impl Quorum {
     pub fn reached(self) -> bool {
         self.received >= self.required
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{CloudReader, Group, Machine};
+
+    fn machine(recipient: &str) -> Machine {
+        Machine {
+            recipient: recipient.into(),
+            signing_key: None,
+            platform: "linux-x86_64".into(),
+            muster_version: "0.1.0".into(),
+            agents: vec![],
+            last_sync: None,
+            host: None,
+            role: None,
+            profile: None,
+            applied_profile: None,
+        }
+    }
+
+    #[test]
+    fn cloud_reads_exactly_the_groups_it_lists() {
+        let mut m = Manifest::new();
+        m.machines.insert("laptop".into(), machine("age1laptop"));
+        m.groups.insert("declared".into(), Group::default());
+        m.groups.insert("other".into(), Group::default());
+        m.cloud = Some(CloudReader {
+            workspace: "6f1c2a52-8d0e-4b8a-9a43-2f1e8d5c7b10".into(),
+            recipient: "age1cloud".into(),
+            groups: vec!["declared".into(), "loose".into()],
+        });
+        // A declared group listed for Cloud: its readers plus Cloud.
+        assert!(group_recipients(&m, "declared").contains(&"age1cloud".to_string()));
+        // An undeclared group listed for Cloud: every machine plus Cloud.
+        let loose = group_recipients(&m, "loose");
+        assert!(loose.contains(&"age1laptop".to_string()));
+        assert!(loose.contains(&"age1cloud".to_string()));
+        // Unlisted groups never get Cloud.
+        assert!(!group_recipients(&m, "other").contains(&"age1cloud".to_string()));
+        assert!(!group_recipients(&m, "personal").contains(&"age1cloud".to_string()));
+        // A revoked Cloud key is dropped like any revoked recipient.
+        m.revoked_recipients.push("age1cloud".into());
+        assert!(!group_recipients(&m, "declared").contains(&"age1cloud".to_string()));
     }
 }
