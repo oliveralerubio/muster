@@ -50,6 +50,25 @@ fn host_tools_skip_agents_and_mise_but_keep_their_neighbours() {
 }
 
 #[test]
+fn host_tools_from_a_relative_path_entry_still_resolve() {
+    // Cargo runs integration tests from the package root.
+    let root = tempfile::tempdir_in(".").unwrap();
+    let name = root.path().file_name().unwrap().to_owned();
+    let relative = Path::new(".").join(&name).join("bin");
+    let dest = root.path().join("dest");
+    std::fs::create_dir_all(&relative).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    executable(&relative.join("git"), "#!/bin/sh\necho ran\n");
+
+    support::link_host_tools(relative.as_os_str(), &dest);
+
+    let out = std::process::Command::new(dest.join("git"))
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
+}
+
+#[test]
 fn simulated_machine_detects_no_host_agent() {
     let env = support::MusterEnv::new();
     let (out, envelope) = env.run_json(&["--format", "json", "--yes", "init"]);

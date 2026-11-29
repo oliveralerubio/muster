@@ -44,6 +44,9 @@ pub fn link_host_tools(path: &std::ffi::OsStr, dest: &Path) -> Vec<String> {
             if runs_mise && name != "mise" {
                 continue;
             }
+            // A relative PATH entry would make a relative link, resolved
+            // against `dest` instead of the runner's directory.
+            let source = std::path::absolute(&source).expect("absolute host tool path");
             std::os::unix::fs::symlink(&source, dest.join(&name)).expect("link host tool");
             linked.insert(name);
         }
@@ -57,29 +60,30 @@ pub fn link_host_tools(path: &std::ffi::OsStr, dest: &Path) -> Vec<String> {
 /// otherwise bootstrap a fresh mise data dir under the temp HOME on every run
 /// (hundreds of MB, often outliving the `TempDir`), and results would depend on
 /// which agents the developer has installed. Tests that need an agent put a
-/// fake one in the bin dir. Built once per inherited `PATH` and shared by the
-/// test processes.
+/// fake one in the bin dir. Built fresh by each test process, so it always
+/// matches the current `PATH`; directories of finished processes are removed.
 pub fn host_path() -> String {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
-        use std::hash::{Hash, Hasher};
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        inherited.hash(&mut hasher);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("host-path");
-        let dir = root.join(format!("{:016x}", hasher.finish()));
-        if !dir.is_dir() {
-            std::fs::create_dir_all(&root).expect("host path root");
-            let staging = tempfile::Builder::new()
-                .prefix(".staging-")
-                .tempdir_in(&root)
-                .expect("host path staging dir");
-            link_host_tools(&inherited, staging.path());
-            // Another test process may have won the race: keep its copy.
-            if std::fs::rename(staging.path(), &dir).is_ok() {
-                std::mem::forget(staging);
+        std::fs::create_dir_all(&root).expect("host path root");
+        // Without /proc (macOS) liveness is unknown: leave the directories.
+        let entries = Path::new("/proc/self")
+            .exists()
+            .then(|| std::fs::read_dir(&root).ok())
+            .flatten();
+        for entry in entries.into_iter().flatten().flatten() {
+            let pid = entry.file_name().to_string_lossy().into_owned();
+            let alive = Path::new("/proc").join(&pid).exists();
+            if pid.chars().all(|c| c.is_ascii_digit()) && !alive {
+                let _ = std::fs::remove_dir_all(entry.path());
             }
         }
+        let dir = root.join(std::process::id().to_string());
+        // A reused pid: whatever is there belongs to a finished process.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("host path dir");
+        link_host_tools(&std::env::var_os("PATH").unwrap_or_default(), &dir);
         dir
     })
     .display()
