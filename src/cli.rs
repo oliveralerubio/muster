@@ -213,6 +213,56 @@ pub fn command() -> Command {
     })
 }
 
+/// Help text of each command group that has no spec of its own, by dotted
+/// path. `tests/test_cli_base.rs` checks every group has one.
+const GROUPS: &[(&str, &str)] = &[
+    (
+        "cloud",
+        "Link this fleet to Muster Cloud and manage the link",
+    ),
+    (
+        "provider",
+        "Manage AI providers and agent subscription sign-in",
+    ),
+    (
+        "machine",
+        "List, add, assign, sync and remove fleet machines",
+    ),
+    (
+        "secret",
+        "Store, share, inject and audit secrets in the vault",
+    ),
+    ("skill", "Add, import, update and customize agent skills"),
+    ("skill.file", "Read or write one file of a skill"),
+    ("member", "Manage team members, their roles and profiles"),
+    ("group", "Manage secret groups and who can read them"),
+    (
+        "profile",
+        "Manage configuration profiles for machines, members and groups",
+    ),
+    (
+        "mcp-server",
+        "Manage the MCP servers rendered into every agent",
+    ),
+    ("schedule", "Run `muster sync` on a timer"),
+    (
+        "import",
+        "Import secrets, dotfiles or config from other tools",
+    ),
+    ("proposal", "Propose, list and accept configuration changes"),
+    (
+        "trust",
+        "Inspect and maintain the signed fleet state (trust pin)",
+    ),
+];
+
+fn group_about(path: &str) -> &'static str {
+    GROUPS
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map_or("", |(_, about)| about)
+}
+
 /// Insert `spec` under `parent` following its dotted path, creating group
 /// commands (`secret` for `secret.add`) on the way. A spec named like an
 /// existing group (`agents` next to `agents.apply`) makes the group runnable.
@@ -233,8 +283,15 @@ fn insert(parent: Command, path: &[&'static str], spec: &'static CommandSpec) ->
             let parent = if parent.find_subcommand(group).is_some() {
                 parent
             } else {
+                let dotted = spec
+                    .name
+                    .split('.')
+                    .take(spec.name.split('.').count() - rest.len())
+                    .collect::<Vec<_>>()
+                    .join(".");
                 parent.subcommand(
                     Command::new(*group)
+                        .about(group_about(&dotted))
                         .subcommand_required(true)
                         .arg_required_else_help(true),
                 )

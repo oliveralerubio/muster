@@ -151,7 +151,8 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
             })
         })
         .collect();
-    Ok(json!({ "profiles": profiles }))
+    let result = json!({ "profiles": profiles });
+    Ok(super::text::human(ctx, result, super::text::profile_list))
 }
 
 fn show(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {

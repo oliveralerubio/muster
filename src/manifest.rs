@@ -399,7 +399,7 @@ impl Manifest {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(MusterError::Operational(format!(
-                    "not initialized: {} does not exist; run `muster init` (new fleet) or `muster sync --remote <url> --pull` then `muster enroll` (join an existing fleet)",
+                    "not initialized: {} does not exist; run `muster init` (new fleet) or `muster join <url>` (join an existing fleet; same as `muster sync --remote <url> --pull` then `muster enroll`)",
                     path.display()
                 )))
             }

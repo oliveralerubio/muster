@@ -249,7 +249,7 @@ fn disable(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     Ok(json!({ "enabled": false, "removed": removed, "dry_run": ctx.dry_run }))
 }
 
-fn status(_ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
+fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let installed = Units::locate()?.installed();
     let backend = installed.first().map(|(b, _)| b.as_str());
     let files: Vec<&PathBuf> = installed.iter().map(|(_, p)| p).collect();
@@ -262,13 +262,18 @@ fn status(_ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         let text = std::fs::read_to_string(path).ok()?;
         installed_interval(*b, path, &text)
     });
-    Ok(json!({
+    let result = json!({
         "enabled": !installed.is_empty(),
         "backend": backend,
         "files": files,
         "pull": pull,
         "interval_minutes": interval_minutes,
-    }))
+    });
+    Ok(super::text::human(
+        ctx,
+        result,
+        super::text::schedule_status,
+    ))
 }
 
 /// The interval an installed unit file runs at, in minutes.

@@ -201,5 +201,5 @@ fn apply(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     if options.agent.is_none() {
         crate::team::record_applied(ctx, &result)?;
     }
-    Ok(result)
+    Ok(super::text::human(ctx, result, super::text::agents_apply))
 }

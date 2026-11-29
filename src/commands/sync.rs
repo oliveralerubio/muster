@@ -143,6 +143,22 @@ fn enrolled(ctx: &Context) -> bool {
         .unwrap_or(false)
 }
 
+/// First pull of a fleet into a machine with no config yet (`sync --remote
+/// <url> --pull` and `join`): creates the repo, pulls `--remote` and verifies
+/// the pulled fleet state like any pull (ADR-0005: the signer must be named
+/// with `--expect-signer` / `--expect-state` or confirmed on a terminal; a
+/// refusal discards what was pulled). Returns the transport report.
+pub(crate) fn join_pull(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    git::init_repo(&ctx.config_dir)?;
+    let (joined, _) = transport(ctx, params, false)?;
+    if !ctx.config_dir.join(crate::manifest::FILE_NAME).exists() {
+        return Err(MusterError::Operational(
+            "the remote has no Muster config yet; run `muster init` on the first machine and `muster sync --push`".into(),
+        ));
+    }
+    Ok(joined)
+}
+
 /// The lock file remains in place: unlinking it would allow a second inode
 /// to be locked while a waiting process still owns the first one.
 fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
@@ -154,13 +170,7 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         && params.get_bool("pull")
         && !ctx.config_dir.join(crate::manifest::FILE_NAME).exists();
     if joining {
-        git::init_repo(&ctx.config_dir)?;
-        let (joined, _) = transport(ctx, params, false)?;
-        if !ctx.config_dir.join(crate::manifest::FILE_NAME).exists() {
-            return Err(MusterError::Operational(
-                "the remote has no Muster config yet; run `muster init` on the first machine and `muster sync --push`".into(),
-            ));
-        }
+        let joined = join_pull(ctx, params)?;
         return Ok(json!({"joined": true, "applied": false, "transport": joined}));
     }
     Manifest::load(&ctx.config_dir)?;
@@ -398,6 +408,8 @@ fn transport(
         pulled = match pull_result {
             Pulled::Empty => json!("remote_empty"),
             Pulled::Updated => json!("updated"),
+            // A repo with no commits had no history to replace or back up.
+            Pulled::Joined { .. } if previous.is_none() => json!("joined"),
             Pulled::Joined { backup } => {
                 ctx.diag(Diagnostic::new(
                     Severity::Warning,

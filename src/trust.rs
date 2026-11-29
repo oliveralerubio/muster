@@ -115,6 +115,12 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     if command == "init" || command == "uninstall" || command.starts_with("trust.") {
         return Ok(());
     }
+    // `join` runs only where there is no config, pin or signed state to verify
+    // yet (anything else is refused here, before a pull); the fleet it pulls
+    // is verified by `verify_pulled` exactly like `sync --remote --pull`.
+    if command == "join" {
+        return crate::commands::join::preflight(ctx);
+    }
     // Every mutating command verifies in full, even one not listed as
     // security-consuming: otherwise `seal_if_changed` would sign (launder) an
     // attacker's edit to the working tree. A repo with neither a signed state
@@ -237,6 +243,7 @@ fn confirm_typed(
     ctx: &Context,
     intro: &str,
     expected: &str,
+    guidance: Option<&str>,
     refusal: &str,
 ) -> Result<(), MusterError> {
     if !ctx.is_tty {
@@ -244,6 +251,9 @@ fn confirm_typed(
     }
     eprintln!("{intro}");
     eprintln!("  {expected}");
+    if let Some(guidance) = guidance {
+        eprintln!("{guidance}");
+    }
     eprint!("Type the fingerprint above to trust it: ");
     let _ = std::io::Write::flush(&mut std::io::stderr());
     let mut answer = String::new();
@@ -284,6 +294,10 @@ fn confirm_first_use(ctx: &Context, has_pin: bool) -> Result<(), MusterError> {
         ctx,
         "This machine has not pinned a fleet yet. The repository's state is signed by:",
         &fingerprint,
+        Some(
+            "Compare this fingerprint with `muster trust show` on a machine you already trust \
+             (or pass `--expect-signer <fingerprint>`).",
+        ),
         &format!(
             "first use: this machine has not pinned a fleet and the repo is signed by \
              {fingerprint}. Compare that with `muster trust show` on a machine you already \
@@ -461,6 +475,7 @@ fn migrate_legacy(ctx: &mut Context, mut manifest: Manifest) -> Result<(), Muste
             "This repo has no signed fleet state. This machine would sign it and become the \
              root of trust, with signing key:",
             &fingerprint,
+            None,
             &format!(
                 "this repo has no signed fleet state and was not created by this machine alone \
                  (remote, other machines or a history with them); refusing to sign it from \

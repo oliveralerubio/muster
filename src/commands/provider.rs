@@ -153,7 +153,8 @@ fn list(ctx: &mut Context, _: &Params) -> Result<Value, MusterError> {
             entry
         })
         .collect();
-    Ok(json!({ "providers": ai_providers, "subscriptions": subscriptions() }))
+    let result = json!({ "providers": ai_providers, "subscriptions": subscriptions() });
+    Ok(super::text::human(ctx, result, super::text::provider_list))
 }
 
 /// Subscription sign-in state per agent. Runs only the documented native

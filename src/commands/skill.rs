@@ -738,6 +738,13 @@ fn disk_skills(dir: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
+    let result = listing(ctx)?;
+    Ok(super::text::human(ctx, result, super::text::skill_list))
+}
+
+/// The `skill list` JSON result, whatever the output format (`effective`
+/// reads it too).
+pub fn listing(ctx: &mut Context) -> Result<Value, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
     let (dir, source) = skills_dir(ctx, &manifest)?;
     let lock = SkillsLock::load(&ctx.config_dir)?;
@@ -781,7 +788,7 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let provenance = read_provenance(ctx);
     let unmanaged = unmanaged_skills(ctx, &merged.agents, &managed, &provenance);
     let auto_update = merged.agents.skills.as_ref().is_some_and(|s| s.auto_update);
-    Ok(json!({
+    let result = json!({
         "auto_update": auto_update,
         "source": source,
         "skills": skills,
@@ -789,7 +796,8 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         "sources": sources,
         "attention": attention,
         "checked_at": cache.checked_at,
-    }))
+    });
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
