@@ -1,0 +1,230 @@
+#![cfg(debug_assertions)]
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::fs;
+
+use serde_json::Value;
+use support::MusterEnv;
+
+const FIXTURE: &str = "public fixture\n";
+const PREEXISTING: &str = "already here\n";
+const EDITED: &str = "edited after interruption\n";
+
+fn manifest(env: &MusterEnv, files: &[&str]) {
+    let mut text = String::from("version = 1\n[agents]\nenabled = []\n");
+    for file in files {
+        text.push_str(&format!(
+            "[files.\"sample/{file}\"]\nsource = 'source.txt'\n"
+        ));
+    }
+    fs::write(env.config_dir().join("muster.toml"), text).unwrap();
+}
+
+fn fixture() -> MusterEnv {
+    let env = MusterEnv::new();
+    fs::create_dir_all(env.config_dir()).unwrap();
+    fs::create_dir(env.path().join("sample")).unwrap();
+    fs::write(env.config_dir().join("source.txt"), FIXTURE).unwrap();
+    fs::write(env.path().join("sample/adopted"), PREEXISTING).unwrap();
+    env
+}
+
+fn generations(env: &MusterEnv) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(env.path().join(".local/state/muster/generations"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn ownership(env: &MusterEnv, generation: &str) -> BTreeMap<String, bool> {
+    let path = env
+        .path()
+        .join(".local/state/muster/generations")
+        .join(generation)
+        .join("generation.json");
+    let data: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    data["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(path, record)| {
+            let name = path.rsplit('/').next().unwrap().to_string();
+            (name, record["created"].as_bool().unwrap())
+        })
+        .collect()
+}
+
+fn files(env: &MusterEnv) -> BTreeMap<String, String> {
+    fs::read_dir(env.path().join("sample"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().into_string().unwrap(),
+                fs::read_to_string(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn sync(env: &MusterEnv) {
+    env.run_isolated(&["--yes", "sync"]).assert().success();
+}
+
+fn interrupt(env: &MusterEnv, point: &str) {
+    env.run_isolated(&["--yes", "sync"])
+        .env("MUSTER_TEST_SYNC_CRASH", point)
+        .assert()
+        .code(86);
+}
+
+#[test]
+fn interrupted_sync_preserves_ownership_and_converges_like_a_normal_sync() {
+    let control = fixture();
+    let recovered = fixture();
+    for env in [&control, &recovered] {
+        manifest(env, &["adopted", "created"]);
+    }
+    sync(&control);
+    interrupt(&recovered, "before-commit");
+    assert_eq!(files(&recovered), files(&control));
+    assert!(!generations(&recovered).contains(&"1".to_string()));
+
+    sync(&recovered);
+    assert_eq!(ownership(&control, "1").get("adopted"), Some(&false));
+    assert_eq!(ownership(&control, "1").get("created"), Some(&true));
+    assert_eq!(ownership(&recovered, "1"), ownership(&control, "1"));
+
+    for env in [&control, &recovered] {
+        manifest(env, &[]);
+        sync(env);
+        assert_eq!(generations(env), ["1", "2"]);
+        assert_eq!(
+            files(env),
+            BTreeMap::from([("adopted".into(), FIXTURE.into())])
+        );
+        assert!(ownership(env, "2").is_empty());
+        sync(env);
+        assert_eq!(generations(env), ["1", "2"]);
+    }
+    assert_eq!(files(&recovered), files(&control));
+}
+
+#[test]
+fn withdrawal_after_interruption_keeps_user_edits_and_old_generation_can_roll_back() {
+    for interrupted in [false, true] {
+        let env = fixture();
+        manifest(&env, &["original"]);
+        sync(&env);
+        fs::write(env.config_dir().join("source.txt"), "changed\n").unwrap();
+        manifest(&env, &["original", "adopted", "created", "edited"]);
+        if interrupted {
+            interrupt(&env, "before-commit");
+            assert!(!generations(&env).contains(&"2".to_string()));
+        } else {
+            sync(&env);
+        }
+        assert_eq!(files(&env).len(), 4);
+        fs::write(env.path().join("sample/edited"), EDITED).unwrap();
+        manifest(&env, &[]);
+        sync(&env);
+        let expected = BTreeMap::from([
+            ("adopted".into(), "changed\n".into()),
+            ("edited".into(), EDITED.into()),
+        ]);
+        assert_eq!(files(&env), expected);
+        assert_eq!(generations(&env), ["1", "2", "3"]);
+        assert!(ownership(&env, "3").is_empty());
+        sync(&env);
+        assert_eq!(files(&env), expected);
+        assert_eq!(generations(&env), ["1", "2", "3"]);
+
+        env.run_isolated(&["--yes", "rollback", "1"])
+            .assert()
+            .success();
+        let mut restored = expected;
+        restored.insert("original".into(), FIXTURE.into());
+        assert_eq!(files(&env), restored);
+        assert_eq!(ownership(&env, "4"), ownership(&env, "1"));
+    }
+}
+
+#[test]
+fn retry_distinguishes_a_prepared_file_from_a_published_one() {
+    for (point, published) in [("before-file-rename", false), ("after-file-rename", true)] {
+        let env = fixture();
+        manifest(&env, &["created"]);
+        interrupt(&env, point);
+        let target = env.path().join("sample/created");
+        assert_eq!(target.exists(), published);
+        if !published {
+            // The operator put the very same bytes there after the crash.
+            fs::write(&target, FIXTURE).unwrap();
+        }
+        manifest(&env, &[]);
+        sync(&env);
+        let mut expected = BTreeMap::from([("adopted".into(), PREEXISTING.into())]);
+        if !published {
+            expected.insert("created".into(), FIXTURE.into());
+        }
+        assert_eq!(files(&env), expected);
+        assert_eq!(
+            generations(&env),
+            if published { vec!["1", "2"] } else { vec!["1"] }
+        );
+        sync(&env);
+        assert_eq!(files(&env), expected);
+        assert_eq!(
+            generations(&env),
+            if published { vec!["1", "2"] } else { vec!["1"] }
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_private_file_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn assert_private_tree(path: &Path) {
+        let permissions = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        if path.is_dir() {
+            assert_eq!(permissions, 0o700, "{}", path.display());
+            for child in fs::read_dir(path).unwrap() {
+                assert_private_tree(&child.unwrap().path());
+            }
+        } else {
+            assert_eq!(permissions, 0o600, "{}", path.display());
+        }
+    }
+
+    let env = fixture();
+    manifest(&env, &["created"]);
+    let manifest = env.config_dir().join("muster.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("private = true\n");
+    fs::write(manifest, text).unwrap();
+
+    interrupt(&env, "before-file-rename");
+    let (temporary, contents) = files(&env)
+        .into_iter()
+        .find(|(name, _)| name != "adopted")
+        .unwrap();
+    assert_eq!(contents, FIXTURE);
+    assert_private_tree(&env.path().join("sample").join(temporary));
+    assert_private_tree(&env.path().join(".local/state/muster/generations"));
+
+    sync(&env);
+    assert_eq!(generations(&env), ["1"]);
+    assert_eq!(
+        files(&env).get("created").map(String::as_str),
+        Some(FIXTURE)
+    );
+    assert_private_tree(&env.path().join("sample/created"));
+    assert_private_tree(&env.path().join(".local/state/muster/generations"));
+}

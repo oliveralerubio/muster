@@ -38,6 +38,7 @@ use crate::manifest::{self, Manifest};
 use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::secrets::{self, SecretValue};
+use store::recovery::{Applying, Effect, Staged};
 use store::{Approved, Record, State};
 
 /// Where the rendered files go.
@@ -1194,6 +1195,15 @@ impl Plan {
     }
 }
 
+/// Finish an interrupted application before planning another mutation. Callers
+/// hold the mutation lock. Read-only commands leave recovery for a later sync.
+pub(crate) fn recover(ctx: &Context) -> Result<(), MusterError> {
+    if !ctx.dry_run {
+        store::recovery::recover(&ctx.state_dir)?;
+    }
+    Ok(())
+}
+
 /// Apply a plan: approvals, backups, atomic writes, ownership records and a
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
@@ -1273,20 +1283,38 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         Target::Project(dir) => Some(dir.as_path()),
         Target::Global => None,
     };
-    let mut pending = store::begin(&ctx.state_dir)?;
+    let mut pending = Applying::begin(&ctx.state_dir, &key, &plan.approved)?;
     let mut failed: BTreeSet<&'static str> = BTreeSet::new();
-    for entry in &plan.entries {
+    for (index, entry) in plan.entries.iter().enumerate() {
+        let path = entry.path.to_string_lossy();
+        let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
+            if record != base_state.files.get(path.as_ref()) {
+                let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
+                change.ready()?;
+                change.complete()?;
+            }
             continue;
         }
         if entry.agents.iter().any(|a| failed.contains(a)) {
             restore_record(&mut next, &base_state, entry);
             continue;
         }
+        let mut staged = None;
         let result = (|| {
-            if let Some(before) = &entry.before {
-                pending.backup(&entry.path, before)?;
-            }
+            check_symlinks(&entry.path, confine)?;
+            let effect = if entry.after.is_some() {
+                Effect::replace(&entry.path)?
+            } else {
+                Effect::remove(&entry.path)?
+            };
+            let change = staged.insert(pending.stage(
+                index,
+                &entry.path,
+                effect,
+                record,
+                entry.before.as_deref(),
+            )?);
             match &entry.after {
                 Some(after) => write_file_with_permissions(
                     &entry.path,
@@ -1299,8 +1327,10 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                         .as_ref()
                         .filter(|mode| mode.changed && entry.before == entry.after)
                         .map(|mode| mode.permissions.clone()),
+                    Some(change),
                 ),
                 None => {
+                    change.ready()?;
                     std::fs::remove_file(&entry.path).map_err(|e| io_error(&entry.path, e))?;
                     // Whole files (skills) leave no empty skill directories.
                     if entry.format == FileFormat::Text {
@@ -1310,6 +1340,13 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                 }
             }
         })();
+        if let Some(change) = staged {
+            if result.is_ok() {
+                change.complete()?;
+            } else {
+                change.cancel(confine)?;
+            }
+        }
         match result {
             Ok(Written::ReplacedSymlink { target }) => {
                 ctx.diag(
@@ -1336,7 +1373,8 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             }
         }
     }
-    let generation = pending.commit("sync", None, &next)?;
+    interrupt_sync("before-commit");
+    let generation = pending.commit(&next)?;
     ctx.progress(&format!("Applied generation {generation}"));
     Ok(plan.to_json(false, true, Some(generation)))
 }
@@ -1373,6 +1411,14 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
     };
 }
 
+fn interrupt_sync(point: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref() == Some(std::ffi::OsStr::new(point)) {
+        std::process::exit(86);
+    }
+    let _ = point;
+}
+
 /// Metadata of every generation (for history views); no file contents.
 pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterError> {
     store::summaries(state_dir)
@@ -1382,6 +1428,7 @@ pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterErro
 /// generation. Files Muster created after `n` are removed; files it only
 /// adopted later are left as they are.
 pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
+    recover(ctx)?;
     let wanted = store::load(&ctx.state_dir, n)?;
     let note = "Rollback restores managed files; agent binaries are not downgraded.";
     ctx.diag(Diagnostic::new(
@@ -2312,7 +2359,7 @@ fn write_file(
     executable: bool,
     confine: Option<&Path>,
 ) -> Result<Written, MusterError> {
-    write_file_with_permissions(path, contents, private, executable, confine, None)
+    write_file_with_permissions(path, contents, private, executable, confine, None, None)
 }
 
 fn write_file_with_permissions(
@@ -2322,6 +2369,7 @@ fn write_file_with_permissions(
     executable: bool,
     confine: Option<&Path>,
     permissions: Option<std::fs::Permissions>,
+    staged: Option<&Staged>,
 ) -> Result<Written, MusterError> {
     check_symlinks(path, confine)?;
     let symlink_target = std::fs::symlink_metadata(path)
@@ -2332,10 +2380,15 @@ fn write_file_with_permissions(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".muster-tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = if let Some(temporary) = staged.and_then(Staged::temporary) {
+        temporary.to_path_buf()
+    } else {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".muster-tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        tmp
+    };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2385,10 +2438,19 @@ fn write_file_with_permissions(
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode | exec))
             .map_err(|e| io_error(&tmp, e))?;
     }
+    if let Some(change) = staged {
+        change.ready()?;
+        interrupt_sync("before-file-rename");
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+        if staged.is_none() {
+            let _ = std::fs::remove_file(&tmp);
+        }
         io_error(path, e)
     })?;
+    if staged.is_some() {
+        interrupt_sync("after-file-rename");
+    }
     Ok(match symlink_target {
         Some(target) => Written::ReplacedSymlink { target },
         None => Written::File,

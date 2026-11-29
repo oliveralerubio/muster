@@ -69,6 +69,9 @@ pub fn run(
                 .into(),
         ));
     }
+    if fix {
+        engine::recover(ctx)?;
+    }
     let mut checkup = examine(ctx);
     let mut fixes: Vec<Value> = checkup
         .repairs
