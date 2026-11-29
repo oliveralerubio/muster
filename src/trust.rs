@@ -231,12 +231,14 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     let persist = !ctx.dry_run && !joining_cloud_pull;
     let verification = match verify(ctx, &manifest, persist) {
         // `doctor` reports a failed verification next to its other findings.
-        Err(MusterError::Security(message)) if command == "doctor" => {
+        Err(error)
+            if command == "doctor" && matches!(error.unreported(), MusterError::Security(_)) =>
+        {
             ctx.fleet_state_invalid = true;
             ctx.diag(Diagnostic::new(
                 Severity::Error,
                 "fleet_state_invalid",
-                message,
+                error.to_string(),
             ));
             return Ok(());
         }
@@ -862,7 +864,7 @@ fn rollout_note_err(e: MusterError, restored: Result<(), MusterError>) -> Muster
              the working repository ({re}); the previous pin was kept. Original error: {e}"
         ));
     };
-    match e {
+    e.map_source(|source| match source {
         MusterError::Security(m) => MusterError::Security(format!(
             "{m}; the pulled changes were discarded and nothing was applied"
         )),
@@ -874,7 +876,7 @@ fn rollout_note_err(e: MusterError, restored: Result<(), MusterError>) -> Muster
             // impossible here (restore succeeded), so nothing is silenced.
             other
         }
-    }
+    })
 }
 
 /// Whether `state_dir` already holds a pin (used by `doctor`).

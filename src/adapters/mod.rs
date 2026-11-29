@@ -463,6 +463,16 @@ pub fn unknown_agent_message(input: &str) -> String {
     )
 }
 
+pub(crate) fn unknown_agent_error(message: impl Into<String>) -> MusterError {
+    MusterError::Usage(message.into()).with_diagnostic(
+        "unknown_agent_id",
+        Some(format!(
+            "Use one of these agent ids: {}.",
+            known_agent_ids()
+        )),
+    )
+}
+
 /// Agents the environment says are running this process, each with the
 /// variable that revealed it. Pure over `get` so it can be tested.
 pub fn detect_calling_agent_signals(

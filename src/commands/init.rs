@@ -53,6 +53,16 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         return Err(MusterError::Usage(
             "non-interactive init requires --yes (the recovery key must be confirmed as saved)"
                 .into(),
+        )
+        .with_diagnostic(
+            "confirmation_required",
+            Some(
+                concat!(
+                    "Ask the user to run `muster init` in a terminal. Repeat with `--yes` only if ",
+                    "the user approved non-interactive setup and can save the recovery key securely.",
+                )
+                .into(),
+            ),
         ));
     }
     let config_dir = ctx.config_dir.clone();

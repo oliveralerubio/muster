@@ -468,7 +468,7 @@ fn select_adapters(
 ) -> Result<Vec<&'static Adapter>, MusterError> {
     if let Some(id) = agent {
         let adapter = adapters::find(id)
-            .ok_or_else(|| MusterError::Usage(format!("unknown agent `{id}`")))?;
+            .ok_or_else(|| adapters::unknown_agent_error(format!("unknown agent `{id}`")))?;
         if !adapter.available() {
             return Err(MusterError::Unavailable(format!(
                 "agent `{id}` is unavailable"
