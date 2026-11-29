@@ -1145,8 +1145,17 @@ fn find_on_disk(
     managed: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, Vec<OnDisk>>, MusterError> {
     let enabled = crate::engine::enabled_adapters(Some(agents))?;
+    find_in(config_dir, &enabled, managed)
+}
+
+/// Unmanaged skill folders in the skills folders of `enabled`.
+fn find_in(
+    config_dir: &Path,
+    enabled: &[&'static crate::adapters::Adapter],
+    managed: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, Vec<OnDisk>>, MusterError> {
     let roots = crate::engine::Roots::from_env()?;
-    let dirs = crate::commands::effective::skill_roots(config_dir, &enabled, &roots, None)?;
+    let dirs = crate::commands::effective::skill_roots(config_dir, enabled, &roots, None)?;
     let mut found: BTreeMap<String, Vec<OnDisk>> = BTreeMap::new();
     for (adapter, root) in dirs {
         let Ok(entries) = std::fs::read_dir(&root) else {
@@ -1480,6 +1489,7 @@ fn prepare_import(
     adapter: Option<&str>,
     dir: &Path,
     lock: &SkillsLock,
+    screen_secrets: bool,
 ) -> Result<Prepared, MusterError> {
     if dir.join(name).exists() || lock.get(name).is_some() {
         return Err(MusterError::Usage(format!("skill '{name}' already exists")));
@@ -1519,6 +1529,24 @@ fn prepare_import(
             "cannot import '{name}': {problem}"
         )));
     }
+    if screen_secrets {
+        if let Some(file) = files
+            .iter()
+            .find(|(file, text)| {
+                if file.ends_with(".md") {
+                    crate::importers::agents::text_has_secret(text)
+                } else {
+                    crate::importers::agents::data_has_secret(text)
+                }
+            })
+            .map(|(file, _)| file)
+        {
+            return Err(MusterError::Usage(format!(
+                "cannot import '{name}': {file} contains what looks like a credential; \
+                 remove it and import again"
+            )));
+        }
+    }
     Ok(Prepared { adapter, files })
 }
 
@@ -1531,6 +1559,26 @@ struct RemotePlan {
 }
 
 fn import(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    import_from(ctx, params, None)
+}
+
+/// `skill import --all` over the skills folders of `agents` (adapter ids),
+/// whether or not they are enabled. Used by `muster import agents`.
+pub(crate) fn import_unmanaged(ctx: &mut Context, agents: &[&str]) -> Result<Value, MusterError> {
+    let adapters: Vec<&'static crate::adapters::Adapter> = agents
+        .iter()
+        .filter_map(|id| crate::adapters::find(id))
+        .collect();
+    let mut params = Params::default();
+    params.set("all", Value::Bool(true));
+    import_from(ctx, &params, Some(&adapters))
+}
+
+fn import_from(
+    ctx: &mut Context,
+    params: &Params,
+    only: Option<&[&'static crate::adapters::Adapter]>,
+) -> Result<Value, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
     let actor = admin(ctx, &manifest)?;
     let all = params.get_bool("all");
@@ -1563,7 +1611,10 @@ fn import(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         BTreeSet::new()
     };
     let managed_refs: BTreeSet<&str> = managed.iter().map(String::as_str).collect();
-    let mut found = find_on_disk(&ctx.config_dir, &merged.agents, &managed_refs)?;
+    let mut found = match only {
+        Some(adapters) => find_in(&ctx.config_dir, adapters, &managed_refs)?,
+        None => find_on_disk(&ctx.config_dir, &merged.agents, &managed_refs)?,
+    };
     let wanted: Vec<String> = match &single {
         Some(name) => vec![name.clone()],
         None => found.keys().cloned().collect(),
@@ -1574,7 +1625,16 @@ fn import(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let mut skipped: Vec<Value> = Vec::new();
     for name in wanted {
         let places = found.remove(&name).unwrap_or_default();
-        match prepare_import(&name, places, params.get_string("adapter"), &dir, &lock) {
+        // `import agents` copies whole folders unattended: refuse credentials.
+        let screen = only.is_some();
+        match prepare_import(
+            &name,
+            places,
+            params.get_string("adapter"),
+            &dir,
+            &lock,
+            screen,
+        ) {
             Ok(p) => prepared.push((name, p)),
             Err(e) if all => {
                 ctx.diag(Diagnostic::new(

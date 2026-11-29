@@ -2323,18 +2323,24 @@ fn read_subagent(
     path: &Path,
     source: &str,
 ) -> Option<adapters::Subagent> {
+    match parse_subagent(stem, source) {
+        Ok(subagent) => Some(subagent),
+        Err(why) => {
+            ctx.diag(subagent_invalid(stem, path, &why));
+            None
+        }
+    }
+}
+
+/// Parse and validate one canonical subagent file named `<stem>.md`; `Err`
+/// says why it must be skipped.
+pub(crate) fn parse_subagent(stem: &str, source: &str) -> Result<adapters::Subagent, String> {
     let (frontmatter, body) = match parse_frontmatter(source) {
         ParsedFrontmatter::Missing => {
-            ctx.diag(subagent_invalid(stem, path, "no YAML frontmatter"));
-            return None;
+            return Err("no YAML frontmatter".into());
         }
         ParsedFrontmatter::Invalid(why) => {
-            ctx.diag(subagent_invalid(
-                stem,
-                path,
-                &format!("invalid YAML frontmatter: {why}"),
-            ));
-            return None;
+            return Err(format!("invalid YAML frontmatter: {why}"));
         }
         ParsedFrontmatter::Ok(frontmatter, body) => (frontmatter, body),
     };
@@ -2359,43 +2365,22 @@ fn read_subagent(
         .iter()
         .any(|value| has_unsupported_control(value))
     {
-        ctx.diag(subagent_invalid(
-            stem,
-            path,
-            "frontmatter contains unsupported control characters",
-        ));
-        return None;
+        return Err("frontmatter contains unsupported control characters".into());
     }
     let scalar = |key: &str| yaml_scalar(&frontmatter, key);
     let (Some(subagent_name), Some(description)) = (scalar("name"), scalar("description")) else {
-        ctx.diag(subagent_invalid(
-            stem,
-            path,
-            "frontmatter must have non-empty `name` and `description`",
-        ));
-        return None;
+        return Err("frontmatter must have non-empty `name` and `description`".into());
     };
     // The name becomes a file name under every agents directory: confine it
     // to the source directory by requiring the installed shape and an exact
     // match with the file stem.
     if !is_valid_agent_name(&subagent_name) || subagent_name != stem {
-        ctx.diag(subagent_invalid(
-            stem,
-            path,
-            &format!(
-                "frontmatter `name` `{subagent_name}` is invalid: names must match \
-                 `[a-z0-9][a-z0-9._-]*` (no `/`, `\\`, `..` or leading dot) and equal the file stem"
-            ),
+        return Err(format!(
+            "frontmatter `name` `{subagent_name}` is invalid: names must match \
+             `[a-z0-9][a-z0-9._-]*` (no `/`, `\\`, `..` or leading dot) and equal the file stem"
         ));
-        return None;
     }
-    let tools = match yaml_tools(&frontmatter) {
-        Ok(tools) => tools,
-        Err(why) => {
-            ctx.diag(subagent_invalid(stem, path, &why));
-            return None;
-        }
-    };
+    let tools = yaml_tools(&frontmatter)?;
     // Everything the canonical format does not define is reported by the
     // translating adapters (the byte-exact ones install the whole file).
     let extra_fields = frontmatter
@@ -2403,7 +2388,7 @@ fn read_subagent(
         .filter_map(|key| key.as_str().map(str::to_owned))
         .filter(|key| !matches!(key.as_str(), "name" | "description" | "tools" | "model"))
         .collect();
-    Some(adapters::Subagent {
+    Ok(adapters::Subagent {
         name: subagent_name,
         description,
         tools,
@@ -2513,7 +2498,7 @@ fn subagent_invalid(name: &str, path: &Path, why: &str) -> Diagnostic {
 }
 
 /// Frontmatter outcome for a Markdown source file.
-enum ParsedFrontmatter {
+pub(crate) enum ParsedFrontmatter {
     /// No `---` block at the start of the file.
     Missing,
     /// A block is present but is not a YAML mapping (or fails to parse).
@@ -2526,7 +2511,7 @@ enum ParsedFrontmatter {
 /// mapping between the opening `---` and the closing `---`, parsed with
 /// `yaml-rust2` (so block scalars, lists and quoting work); the body is
 /// everything after it. `Missing` when there is no frontmatter block.
-fn parse_frontmatter(text: &str) -> ParsedFrontmatter {
+pub(crate) fn parse_frontmatter(text: &str) -> ParsedFrontmatter {
     let trimmed = text.trim_start();
     let Some(rest) = trimmed.strip_prefix("---") else {
         return ParsedFrontmatter::Missing;

@@ -1,5 +1,5 @@
-//! `muster import bws|chezmoi|cuartel`: migrate from the tools Muster
-//! replaces. Every importer honours `--dry-run` (report only, no writes) and
+//! `muster import agents|bws|chezmoi|cuartel`: bring in what the agents on
+//! this machine already use, or migrate from the tools Muster replaces. Every importer honours `--dry-run` (report only, no writes) and
 //! otherwise commits its result to the config repo. Existing secrets, files
 //! and manifest entries are never overwritten: differences are reported as
 //! `import_conflict` warnings and the current value is kept.
@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::adapters::config::{AgentsConfig, DEFAULT_INSTRUCTIONS_SOURCE};
+use crate::adapters::config::{AgentsConfig, SubagentsConfig, DEFAULT_INSTRUCTIONS_SOURCE};
 use crate::context::Context;
-use crate::engine::dotfiles;
+use crate::engine::{dotfiles, Roots};
 use crate::errors::MusterError;
 use crate::identity::Identity;
-use crate::importers::{chezmoi, cuartel};
+use crate::importers::{agents, chezmoi, cuartel};
 use crate::machine;
 use crate::manifest::{self, ManagedDotfile, Manifest};
 use crate::output::{Diagnostic, Severity};
@@ -25,6 +25,32 @@ use crate::vault::Vault;
 
 /// Config repo directory keeping chezmoi templates for manual conversion.
 const TEMPLATES_DIR: &str = "imports/chezmoi";
+
+pub const AGENTS: CommandSpec = CommandSpec {
+    name: "import.agents",
+    about: "Import what the agents on this machine already use (instructions, MCP servers, \
+            models, permissions, hooks, packages, providers, subagents, skills); secret values \
+            are never copied",
+    params: &[
+        ParamSpec {
+            name: "agent",
+            about: "Agent to import from, repeatable [default: every stable agent with \
+                    configuration on this machine]",
+            kind: ParamKind::List,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "no-skills",
+            about: "Leave unmanaged skills alone (by default they are imported too)",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+    ],
+    mutating: true,
+    handler: import_agents,
+};
 
 pub const BWS: CommandSpec = CommandSpec {
     name: "import.bws",
@@ -438,6 +464,501 @@ fn import_cuartel(ctx: &mut Context, params: &Params) -> Result<Value, MusterErr
     Ok(result)
 }
 
+// ---------------------------------------------------------------------------
+// agents
+// ---------------------------------------------------------------------------
+
+/// Default location of imported subagents in the config repo.
+const SUBAGENTS_SOURCE: &str = "subagents";
+
+fn import_agents(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    let roots = Roots::from_env()?;
+    let selected = selected_agents(&roots, &params.get_list("agent"))?;
+    import_agent_configs(ctx, &roots, &selected, !params.get_bool("no-skills"))
+}
+
+/// The requested agents in priority order, or every stable agent with
+/// configuration on this machine.
+fn selected_agents(roots: &Roots, requested: &[String]) -> Result<Vec<&'static str>, MusterError> {
+    let supported = agents::supported();
+    if requested.is_empty() {
+        return Ok(agents::present(roots));
+    }
+    let mut selected = Vec::new();
+    for input in requested.iter().flat_map(|r| r.split(',')).map(str::trim) {
+        if input.is_empty() {
+            continue;
+        }
+        let id = crate::adapters::resolve_agent_id(input)
+            .ok_or_else(|| MusterError::Usage(crate::adapters::unknown_agent_message(input)))?;
+        if !supported.contains(&id) {
+            return Err(MusterError::Usage(format!(
+                "the {id} adapter is experimental; configuration can be imported from {}",
+                supported.join(", ")
+            )));
+        }
+        if !selected.contains(&id) {
+            selected.push(id);
+        }
+    }
+    selected.sort_by_key(|id| supported.iter().position(|s| s == id));
+    Ok(selected)
+}
+
+/// Import the native configuration of `selected` into the config repo. Shared
+/// by `muster import agents` and `muster init --import`.
+pub(crate) fn import_agent_configs(
+    ctx: &mut Context,
+    roots: &Roots,
+    selected: &[&'static str],
+    with_skills: bool,
+) -> Result<Value, MusterError> {
+    if selected.is_empty() {
+        ctx.diag(Diagnostic::new(
+            Severity::Info,
+            "import_nothing_found",
+            format!(
+                "no configuration of {} was found on this machine; nothing to import",
+                agents::supported().join(", ")
+            ),
+        ));
+    }
+    let mut scan = agents::scan(roots, selected);
+    for d in std::mem::take(&mut scan.diagnostics) {
+        ctx.diag(d);
+    }
+    let mut manifest = Manifest::load(&ctx.config_dir)?;
+    let mut changed = false;
+    let mut writes: Vec<(PathBuf, String)> = Vec::new();
+
+    let ai_providers =
+        merge_ai_providers(ctx, &mut manifest, std::mem::take(&mut scan.ai_providers));
+    changed |= ai_providers.values().any(|p| p["action"] == "add");
+
+    let imported = AgentsConfig {
+        models: std::mem::take(&mut scan.models),
+        permissions: scan.permissions.take(),
+        hooks: std::mem::take(&mut scan.hooks),
+        packages: std::mem::take(&mut scan.packages),
+        ..AgentsConfig::default()
+    };
+    let current = manifest.agents.get_or_insert_with(AgentsConfig::default);
+    let mut conflicts = Vec::new();
+    let settings = merge_agents(current, imported, &mut conflicts);
+    for key in conflicts {
+        conflict(
+            ctx,
+            format!("agents.{key} differs from the current manifest; kept as is"),
+            format!("{}: agents.{key}", manifest::FILE_NAME),
+        );
+    }
+    changed |= !settings.is_empty();
+
+    let mut mcp = Vec::new();
+    // The agent an MCP server came from already received its variables:
+    // keep that access, and only that, for the references its own entry uses.
+    let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut added_here = std::collections::BTreeSet::new();
+    let mut kept_native = std::mem::take(&mut scan.mcp_kept_native);
+    for found in std::mem::take(&mut scan.mcp) {
+        let name = found.name;
+        let action = match manifest.mcp.get(&name) {
+            Some(current) if already_managed(current, &found.server) => "unchanged",
+            Some(_) => {
+                conflict(
+                    ctx,
+                    format!(
+                        "MCP server `{name}` of {} differs from the one in {}; kept as is",
+                        found.agent,
+                        manifest::FILE_NAME
+                    ),
+                    format!("{}: mcp.{name}", manifest::FILE_NAME),
+                );
+                // Another agent's server, imported just now, must not
+                // replace this agent's own one on apply.
+                if added_here.contains(&name) {
+                    kept_native.push((found.agent, name.clone()));
+                }
+                "conflict"
+            }
+            None => {
+                manifest.mcp.insert(name.clone(), found.server.clone());
+                added_here.insert(name.clone());
+                changed = true;
+                "add"
+            }
+        };
+        if action != "conflict" {
+            let refs = found
+                .server
+                .env
+                .values()
+                .chain(found.server.headers.values());
+            for reference in refs.filter(|r| secrets::is_reference(r)) {
+                if manifest.secrets.contains_key(reference) {
+                    continue;
+                }
+                let allow = grants.entry(reference.clone()).or_default();
+                if !allow.iter().any(|a| a == found.agent) {
+                    allow.push(found.agent.to_string());
+                }
+            }
+        }
+        mcp.push(json!({ "name": name, "agent": found.agent, "action": action }));
+    }
+    let secret_access: Vec<Value> = grants
+        .iter()
+        .map(|(reference, allow)| json!({ "reference": reference, "allow": allow }))
+        .collect();
+    for (reference, allow) in grants {
+        manifest.secrets.insert(
+            reference,
+            crate::manifest::SecretPolicy {
+                allow: Some(allow),
+                ..Default::default()
+            },
+        );
+        changed = true;
+    }
+    let mut kept = Vec::new();
+    for (agent, name) in kept_native {
+        if !added_here.contains(&name) {
+            continue;
+        }
+        let item = format!("mcp:{name}@{agent}");
+        if crate::adapters::config::parse_toggle(&item).is_err() {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "import_conflict",
+                format!(
+                    "MCP server `{name}` was imported from another agent and will replace {agent}'s \
+                     own `{name}` on apply; rename one of them"
+                ),
+            ));
+            continue;
+        }
+        let toggles = manifest
+            .agents
+            .get_or_insert_with(AgentsConfig::default)
+            .toggles
+            .get_or_insert_with(Default::default);
+        if !toggles.disable.contains(&item) {
+            toggles.disable.push(item.clone());
+            changed = true;
+        }
+        kept.push(item);
+    }
+
+    let subagents = plan_subagents(ctx, &mut manifest, &scan, &mut writes, &mut changed)?;
+    let (instructions, adopt) = plan_instructions(ctx, &manifest, &scan, &mut writes)?;
+
+    if manifest.agents.as_ref() == Some(&AgentsConfig::default()) {
+        manifest.agents = None;
+    }
+    let mut result = json!({
+        "source": "agents",
+        "dry_run": ctx.dry_run,
+        "agents": selected,
+        "instructions": instructions,
+        "mcp": mcp,
+        "secrets": secret_access,
+        "disabled": kept,
+        "settings": settings,
+        "providers": ai_providers,
+        "subagents": subagents,
+        "adopted": Vec::<String>::new(),
+        "skills": Value::Null,
+    });
+    if !ctx.dry_run && (changed || !writes.is_empty()) {
+        if changed {
+            manifest.save(&ctx.config_dir)?;
+        }
+        for (path, contents) in &writes {
+            write(path, contents)?;
+        }
+        crate::trust::commit(ctx, "feat(import): import existing agent configuration")?;
+    }
+    if !ctx.dry_run {
+        result["adopted"] = json!(adopt_instructions(&adopt)?);
+    }
+    if with_skills && !selected.is_empty() {
+        result["skills"] = match crate::commands::skill::import_unmanaged(ctx, selected) {
+            Ok(skills) => skills,
+            Err(e) => {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "skill_import_failed",
+                        format!("skills were not imported: {e}"),
+                    )
+                    .with_suggestion("run `muster skill import --all` once the cause is fixed"),
+                );
+                Value::Null
+            }
+        };
+    }
+    if !ctx.dry_run && !selected.is_empty() {
+        ctx.progress(
+            "Imported the existing agent configuration; run `muster plan` to review it, \
+             then `muster agents apply`",
+        );
+    }
+    Ok(result)
+}
+
+/// `found` is what Muster renders from `current`: same command line and URL,
+/// and no variable `current` lacks. A rendered file holds the resolved value
+/// of a reference (or leaves it out), so a literal may stand for a declared
+/// reference; a reference must match exactly.
+fn already_managed(
+    current: &crate::adapters::config::McpServer,
+    found: &crate::adapters::config::McpServer,
+) -> bool {
+    let covers = |declared: &BTreeMap<String, String>, rendered: &BTreeMap<String, String>| {
+        rendered.iter().all(|(k, v)| {
+            declared
+                .get(k)
+                .is_some_and(|d| d == v || (!secrets::is_reference(v) && secrets::is_reference(d)))
+        })
+    };
+    current.command == found.command
+        && current.args == found.args
+        && current.url == found.url
+        && covers(&current.env, &found.env)
+        && covers(&current.headers, &found.headers)
+}
+
+/// Queue canonical subagent files that are not in the config repo yet.
+fn plan_subagents(
+    ctx: &mut Context,
+    manifest: &mut Manifest,
+    scan: &agents::Scan,
+    writes: &mut Vec<(PathBuf, String)>,
+    changed: &mut bool,
+) -> Result<Vec<Value>, MusterError> {
+    let declared = manifest
+        .agents
+        .as_ref()
+        .and_then(|a| a.subagents.as_ref())
+        .map(|s| s.source.clone());
+    let source = declared.clone().unwrap_or_else(|| SUBAGENTS_SOURCE.into());
+    if !dotfiles::is_relative_inside(&source) {
+        return Err(MusterError::InvalidConfig {
+            message: format!("subagents source `{source}` must be inside the config repo"),
+            path: Some(format!("{}: agents.subagents.source", manifest::FILE_NAME)),
+        });
+    }
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut out = Vec::new();
+    let mut added = false;
+    for found in &scan.subagents {
+        let rel = format!("{source}/{}.md", found.name);
+        let path = ctx.config_dir.join(&rel);
+        let action = if let Some(first) = seen.get(found.name.as_str()) {
+            if *first == found.text {
+                "unchanged"
+            } else {
+                conflict(
+                    ctx,
+                    format!(
+                        "subagent `{}` of {} differs from the one already imported from another \
+                         agent; kept the first one",
+                        found.name, found.agent
+                    ),
+                    found.path.display().to_string(),
+                );
+                "conflict"
+            }
+        } else {
+            seen.insert(&found.name, &found.text);
+            match read(&path)? {
+                Some(current) if current == found.text => "unchanged",
+                Some(_) => {
+                    conflict(
+                        ctx,
+                        format!("{rel} already exists with different text; kept as is"),
+                        rel.clone(),
+                    );
+                    "conflict"
+                }
+                None => {
+                    writes.push((path, found.text.clone()));
+                    added = true;
+                    "add"
+                }
+            }
+        };
+        out.push(json!({
+            "name": found.name,
+            "agent": found.agent,
+            "path": rel,
+            "action": action,
+        }));
+    }
+    if added && declared.is_none() {
+        manifest
+            .agents
+            .get_or_insert_with(AgentsConfig::default)
+            .subagents = Some(SubagentsConfig { source });
+        *changed = true;
+    }
+    Ok(out)
+}
+
+/// A native instruction file and the text it holds.
+type NativeText = (PathBuf, String);
+
+/// Queue AGENTS.md (from the first agent with instructions) and one
+/// `AGENTS.<agent>.md` overlay per agent whose text differs. Returns the
+/// per-agent outcome and the native files whose whole text is now in the
+/// config repo (they are adopted after the commit).
+fn plan_instructions(
+    ctx: &mut Context,
+    manifest: &Manifest,
+    scan: &agents::Scan,
+    writes: &mut Vec<(PathBuf, String)>,
+) -> Result<(Vec<Value>, Vec<NativeText>), MusterError> {
+    let mut out = Vec::new();
+    let mut adopt = Vec::new();
+    let Some(primary) = scan.instructions.first() else {
+        return Ok((out, adopt));
+    };
+    let source = manifest
+        .agents
+        .as_ref()
+        .and_then(|a| a.instructions.as_ref())
+        .map_or(DEFAULT_INSTRUCTIONS_SOURCE, |i| i.source.as_str())
+        .to_string();
+    if !dotfiles::is_relative_inside(&source) {
+        return Err(MusterError::InvalidConfig {
+            message: format!("instructions source `{source}` must be inside the config repo"),
+            path: Some(format!(
+                "{}: agents.instructions.source",
+                manifest::FILE_NAME
+            )),
+        });
+    }
+    let path = ctx.config_dir.join(&source);
+    let canonical = match read(&path)? {
+        Some(current) if current.trim_end() == primary.text.trim_end() => {
+            out.push(json!({ "agent": primary.agent, "path": source, "action": "unchanged" }));
+            current
+        }
+        Some(_) => {
+            let names: Vec<&str> = scan.instructions.iter().map(|i| i.agent).collect();
+            conflict(
+                ctx,
+                format!(
+                    "{source} already exists with different text; kept as is, so the \
+                     instructions of {} were not imported",
+                    names.join(", ")
+                ),
+                source.clone(),
+            );
+            for found in &scan.instructions {
+                out.push(json!({ "agent": found.agent, "path": source, "action": "conflict" }));
+            }
+            return Ok((out, adopt));
+        }
+        None => {
+            writes.push((path.clone(), primary.text.clone()));
+            out.push(json!({ "agent": primary.agent, "path": source, "action": "add" }));
+            primary.text.clone()
+        }
+    };
+    adopt.extend(primary.files.iter().cloned());
+
+    for found in scan.instructions.iter().skip(1) {
+        if found.text.trim_end() == canonical.trim_end() {
+            out.push(json!({ "agent": found.agent, "path": source, "action": "unchanged" }));
+            adopt.extend(found.files.iter().cloned());
+            continue;
+        }
+        // Text that extends the shared one keeps only its extra part.
+        let shared = canonical.trim_end();
+        let (extra, superset) = match found.text.strip_prefix(shared) {
+            Some(rest) if rest.starts_with('\n') => (rest.trim().to_string(), true),
+            _ => (found.text.trim().to_string(), false),
+        };
+        let file_name = format!("AGENTS.{}.md", found.agent);
+        let overlay = path.with_file_name(&file_name);
+        let rel = Path::new(&source)
+            .with_file_name(&file_name)
+            .to_string_lossy()
+            .into_owned();
+        let text = format!("{extra}\n");
+        let action = match read(&overlay)? {
+            _ if overlay == path => {
+                conflict(
+                    ctx,
+                    format!(
+                        "{rel} is the shared instructions source; the instructions of {} \
+                         were not imported",
+                        found.agent
+                    ),
+                    rel.clone(),
+                );
+                "conflict"
+            }
+            Some(current) if current.trim_end() == extra => "unchanged",
+            Some(_) => {
+                conflict(
+                    ctx,
+                    format!(
+                        "{rel} already exists with different text; kept as is, so the \
+                         instructions of {} were not imported",
+                        found.agent
+                    ),
+                    rel.clone(),
+                );
+                "conflict"
+            }
+            None => {
+                writes.push((overlay, text));
+                "add"
+            }
+        };
+        if action != "conflict" {
+            adopt.extend(found.files.iter().cloned());
+            if !superset {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Info,
+                        "instructions_overlay_imported",
+                        format!(
+                            "the instructions of {} differ from those of {}; they were kept \
+                             in {rel}, which {} reads after the shared {source}",
+                            found.agent, primary.agent, found.agent
+                        ),
+                    )
+                    .with_path(rel.clone()),
+                );
+            }
+        }
+        out.push(json!({ "agent": found.agent, "path": rel, "action": action }));
+    }
+    Ok((out, adopt))
+}
+
+/// Mark the imported text of each native instruction file as Muster's
+/// managed block. The words stay the same; `muster agents apply` then
+/// replaces the block with the canonical text instead of adding a second
+/// copy after it.
+fn adopt_instructions(files: &[NativeText]) -> Result<Vec<String>, MusterError> {
+    let mut adopted = Vec::new();
+    for (path, text) in files {
+        // A symlinked file belongs to another tool (a dotfiles repo): leave it.
+        let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        let block = crate::adapters::markdown_block(None, text);
+        if linked || read(path)?.as_deref() == Some(block.as_str()) {
+            continue;
+        }
+        write(path, &block)?;
+        adopted.push(path.display().to_string());
+    }
+    Ok(adopted)
+}
+
 /// Fill in what `current` does not declare yet. Returns the keys added and
 /// pushes the keys that differ into `conflicts`.
 fn merge_agents(
@@ -520,6 +1041,13 @@ fn merge_agents(
         &mut current.hooks,
         imported.hooks,
         "hooks",
+        &mut added,
+        conflicts,
+    );
+    fill_map(
+        &mut current.packages,
+        imported.packages,
+        "packages",
         &mut added,
         conflicts,
     );

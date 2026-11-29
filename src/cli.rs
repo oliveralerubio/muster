@@ -139,6 +139,9 @@ pub fn execute(
     // expects is the REMOTE fleet's, never the local scaffold's own key.
     let sync_cloud_pull =
         spec.name == "sync" && params.get_bool("pull") && params.get_string("remote").is_none();
+    // A plain `doctor` only reads: it must not create `state_dir` or
+    // `mutation.lock` on a machine that was never initialized.
+    let read_only = spec.name == "doctor" && !params.get_bool("fix");
     let read_only_override = spec.name == "skill.add" && params.get_bool("list");
     execute_with(
         spec,
@@ -150,6 +153,7 @@ pub fn execute(
             sync_cloud_pull,
             read_only_override,
         ),
+        read_only,
         |ctx| (spec.handler)(ctx, params),
     )
 }
@@ -165,6 +169,7 @@ pub(crate) fn execute_with(
         bool,
         bool,
     ),
+    read_only: bool,
     handler: impl FnOnce(&mut Context) -> Result<Value, MusterError>,
 ) -> (Envelope, i32) {
     let mutating = spec.mutating && !read_only_override;
@@ -174,11 +179,12 @@ pub(crate) fn execute_with(
             ctx.expect_signer = expect_signer;
             ctx.expect_state = expect_state;
             ctx.sync_cloud_pull = sync_cloud_pull;
+            ctx.read_only = read_only;
             // One mutation at a time per machine, so a concurrent command can
             // never clobber a live revocation stage or a half-written commit.
             // `init` acquires the lock after its preflight checks so a refused
             // init never creates `state_dir` or `mutation.lock`.
-            let lock = if mutating && !ctx.dry_run && spec.name != "init" {
+            let lock = if mutating && !read_only && !ctx.dry_run && spec.name != "init" {
                 let wait = if spec.name == "sync" {
                     std::time::Duration::ZERO
                 } else {

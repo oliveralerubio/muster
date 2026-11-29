@@ -190,18 +190,30 @@ restores managed files only; it never downgrades agent binaries.
 ## Quick start
 
 ```sh
-muster init          # config repo, this machine's identity, recovery key, empty vault
-muster agents apply  # write the canonical config into each enabled agent's files
-muster ui            # web admin on 127.0.0.1 with a one-time login token
+muster init --only-detected --import  # config repo, identity, recovery key, vault; imports what your agents already use
+muster agents apply                   # write the canonical config into each enabled agent's files
+muster ui                             # web admin on 127.0.0.1 with a one-time login token
 ```
 
-1. **`muster init`** creates your config repository (`$XDG_CONFIG_HOME/muster` by default), generates this machine's identity and an empty age vault, and shows your recovery key once — store it somewhere safe.
+1. **`muster init`** creates your config repository (`$XDG_CONFIG_HOME/muster` by default), generates this machine's identity and an empty age vault, and shows your recovery key once — store it somewhere safe. `--only-detected` enables only the agents installed on this machine. `--import` runs `muster import agents` right away (an interactive `init` asks instead).
 2. **`muster agents apply`** renders your configuration into the native files of every agent in `[agents].enabled` — by default every stable adapter (the five in the table above), whether or not its binary is installed on this machine. List the agents you want in `muster.toml` to restrict the set; preview first with `muster plan` if you want the exact diff.
 3. **`muster ui`** opens the web admin interface in your browser: machines, secrets, agents, skills and history in one panel.
 
 Everything the UI does has a CLI equivalent, and every ordinary command answers `--format json` with a stable envelope for scripts and AI agents. Two commands are their own protocol: `muster mcp` speaks JSON-RPC over stdio, and `muster ui` prints one startup JSON object (`url`, `port`, `token`) before serving.
 
 To keep an agent's user-scope instructions personal, set `skip_instructions = ["hermes"]` under `[agents]`. For only one machine, set it under `[profiles.personal.agents]` and assign that profile to the machine. This leaves Hermes `~/.hermes/SOUL.md` untouched except for removing any previously managed block; MCP, models, and skills still sync. Project-scope instructions are unaffected. Higher-precedence lists replace lower ones; use `skip_instructions = []` to clear the setting.
+
+## Importing what your agents already use
+
+`muster import agents` reads the user-scope files of Claude Code, Codex, OpenCode, Antigravity CLI and Pi (or only those named with `--agent`) and adds what it finds to the config repo, then commits:
+
+- Instructions become `AGENTS.md`, from the first agent that has any (Claude, Codex, OpenCode, Antigravity, Pi). An agent whose text differs gets it in `AGENTS.<agent>.md`. Muster's own managed block markers and Claude's `@AGENTS.md` line are removed first. The native files keep their words, now inside Muster's managed block, so `muster agents apply` does not add a second copy.
+- MCP servers become `[mcp.<name>]`. `${VAR}` and `$VAR` become `env://VAR`, allowed for the agent the server came from. A literal value under a secret-looking key, or one that looks like an API token, is dropped with a `literal_secret_dropped` warning; store it with `muster secret add`. A server that passes a literal secret in its arguments or URL, or builds a credential around a variable (`Bearer $TOKEN`), is skipped whole and stays in the agent's own file.
+- Models, Claude permissions and hooks, and Pi packages go to `[agents]`. Provider endpoints become `[providers]` with placeholder `env://MUSTER_IMPORTED_<ID>_KEY` keys. Login stores are never read.
+- Subagents become `subagents/<name>.md` (Codex TOML and OpenCode agents are translated). Unmanaged skills are imported like `muster skill import --all`; pass `--no-skills` to leave them.
+- Instructions, subagents and skills that contain what looks like a credential are not imported; the warning names the file. Pi packages stay with Pi when the list holds a local path or a filtered entry.
+
+Nothing already in the config repo is overwritten: a difference is an `import_conflict` warning and the current value stays. `--dry-run` reports the whole import without writing.
 
 ## Instruction overlays
 

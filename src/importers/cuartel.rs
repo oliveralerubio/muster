@@ -174,7 +174,7 @@ fn read_mcp_json(path: &Path, text: &str, proposal: &mut Proposal) -> Result<(),
 }
 
 /// Keep references, turn `${VAR}` into `env://VAR`, drop literal secrets.
-fn sanitize(
+pub(crate) fn sanitize(
     server: &str,
     field: &str,
     values: &mut BTreeMap<String, String>,
@@ -207,7 +207,7 @@ fn sanitize(
     });
 }
 
-fn env_var(value: &str) -> Option<&str> {
+pub(crate) fn env_var(value: &str) -> Option<&str> {
     let name = value
         .strip_prefix("${")
         .and_then(|v| v.strip_suffix('}'))
@@ -220,7 +220,7 @@ fn env_var(value: &str) -> Option<&str> {
     valid.then_some(name)
 }
 
-fn looks_secret(key: &str) -> bool {
+pub(crate) fn looks_secret(key: &str) -> bool {
     let key = key.to_ascii_uppercase();
     [
         "TOKEN",

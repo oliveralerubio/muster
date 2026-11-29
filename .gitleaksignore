@@ -1,0 +1,5 @@
+# Fake `curl --user` credentials in test fixtures from PR #104's history.
+# The lines now carry `gitleaks:allow`; these entries cover the earlier commits.
+d1e6574cb3efd746c7c7b8fe5d15f8148eda4e86:tests/test_agent_import.rs:curl-auth-user:831
+b0fd3dd3f14b2b1467fdc49e117e56c1a65117bc:tests/test_agent_import.rs:curl-auth-user:627
+b0fd3dd3f14b2b1467fdc49e117e56c1a65117bc:src/importers/agents.rs:curl-auth-user:1053
