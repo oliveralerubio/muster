@@ -386,7 +386,9 @@ impl Adapter {
         for feature in desired.features() {
             if !self.supports(feature)
                 && match feature {
+                    // Per-adapter settings only concern the adapter they name.
                     Capability::AiProviders => desired.agents.ai_providers.contains_key(self.id),
+                    Capability::Models => desired.agents.models.contains_key(self.id),
                     Capability::Packages => desired.agents.packages.contains_key(self.id),
                     _ => true,
                 }
@@ -720,6 +722,24 @@ pub(crate) fn strip_markdown_block(text: &str) -> String {
                 (false, true) => format!("{before}\n"),
                 (false, false) => format!("{before}\n\n{after}"),
             }
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// `text` with Muster's managed block markers removed and the block's body
+/// kept in place, so nothing the file says is lost.
+pub(crate) fn unwrap_markdown_block(text: &str) -> String {
+    match (text.find(BLOCK_BEGIN), text.find(BLOCK_END)) {
+        (Some(start), Some(end)) if start < end => {
+            let body = text[start + BLOCK_BEGIN.len()..end].trim_matches('\n');
+            let after = text[end + BLOCK_END.len()..].trim_start_matches('\n');
+            let before = text[..start].trim_end();
+            [before, body, after]
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
         }
         _ => text.to_string(),
     }

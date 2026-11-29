@@ -221,6 +221,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::schedule::DISABLE,
     crate::commands::schedule::STATUS,
     crate::commands::doctor::SPEC,
+    crate::commands::import::AGENTS,
     crate::commands::import::BWS,
     crate::commands::import::CHEZMOI,
     crate::commands::import::CUARTEL,

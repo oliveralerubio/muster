@@ -192,6 +192,8 @@ const ROUTES: &[Route] = &[
     // The panel names an agent and a skill; the command resolves the folder
     // itself, so a request can never point it at an arbitrary directory.
     post("skills/import", "skill.import"),
+    // Reads only the agents' own user-scope files, never a path from the request.
+    post("import/agents", "import.agents"),
     get("skills/files", "skill.files"),
     get("skills/file", "skill.file.get"),
     post("skills/file", "skill.file.set"),
