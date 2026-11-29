@@ -4,6 +4,12 @@
 
 // Used by the private muster-cloud service.
 #[allow(unused_imports)]
+use muster::broker::{
+    services, Approval, ApprovalStore, AuditSink, Broker, BrokerError, CredentialResolver,
+    FetchEvent, FetchRequest, FetchResponse, IdentityStatus, IdentityStore, Inbound, Limits,
+    Outbound, Outcome, PolicyStore, Transport, TransportError,
+};
+#[allow(unused_imports)]
 use muster::cloud_protocol::{self, SignedRequestV1};
 #[allow(unused_imports)]
 use muster::connections::{
@@ -17,7 +23,9 @@ use muster::fleet_state::{
     seal, signer_sets, verify_against, FleetState, TrustAnchor, Verification, VerifyOptions,
 };
 #[allow(unused_imports)]
-use muster::manifest::{Machine, Manifest, Member, MemberStatus, Role, TeamConfig};
+use muster::manifest::{
+    FetchRule, Machine, Manifest, Member, MemberStatus, Role, SecretPolicy, TeamConfig,
+};
 #[allow(unused_imports)]
 use muster::signing::{parse_public, verify, Signer};
 
@@ -41,6 +49,24 @@ fn cloud_api_surface_is_public() {
     let _ = std::any::type_name::<(Connections<'static>, MemoryTokenStore)>();
     fn implementable<T: TokenStore + AppCredentials + ConnectionEvents + ?Sized>() {}
     let _ = implementable::<Dummy>;
+    let _ = std::any::type_name::<(SecretPolicy, FetchRule, Broker<'static>, BrokerError)>();
+    let _ = std::any::type_name::<(Approval, IdentityStatus, FetchEvent, Outcome, Limits)>();
+    let _ = std::any::type_name::<(
+        FetchRequest,
+        FetchResponse,
+        Outbound,
+        Inbound,
+        TransportError,
+    )>();
+    let _ = std::any::type_name::<(
+        &dyn PolicyStore,
+        &dyn IdentityStore,
+        &dyn ApprovalStore,
+        &dyn AuditSink,
+        &dyn CredentialResolver,
+        &dyn Transport,
+    )>();
+    let _ = (services::find, services::SERVICES);
 }
 
 struct Dummy;

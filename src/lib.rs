@@ -3,6 +3,7 @@
 
 pub mod adapters;
 pub mod audit;
+pub mod broker;
 pub mod cli;
 pub mod cloud_client;
 pub mod cloud_protocol;

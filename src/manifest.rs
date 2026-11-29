@@ -73,6 +73,13 @@ pub struct Manifest {
     /// Configuration for the built-in MCP server (`muster mcp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_server: Option<McpServerConfig>,
+    /// Ids of remote agent identities (`claude-web`, `openclaw-ventas`) that
+    /// connect to `muster mcp --http` or Muster Cloud. An id here may appear
+    /// in `[secrets."<ref>"] allow` like an adapter id. Credentials never live
+    /// in the manifest: `muster remote-agent add` keeps only a token hash in
+    /// the local state of the machine that serves them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_agents: Vec<String>,
     /// Team governance settings (`[team]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<TeamConfig>,
@@ -293,10 +300,52 @@ pub struct SecretPolicy {
     #[serde(default)]
     pub approval: SecretApproval,
     pub approval_ttl: Option<String>,
-    /// Known service the secret is for (`github`, `google`, ...). Required
-    /// for a connection (`oauth://<id>`), where it names the OAuth provider.
+    /// A known service from the catalog (`github`, `slack`, `openai`, ...):
+    /// `secret_fetch` takes its hosts, methods, paths and credential
+    /// placement from there. Mutually exclusive with `fetch`. Required for a
+    /// connection (`oauth://<id>`), where it names the OAuth provider; a
+    /// provider outside the catalog then needs a `fetch` rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// A hand-written usage rule for `secret_fetch`, for services outside the
+    /// catalog. Without `service` or `fetch`, `secret_fetch` refuses the secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<FetchRule>,
+}
+
+/// Where `secret_fetch` may send a secret and how it is attached
+/// (`[secrets."<ref>".fetch]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FetchRule {
+    /// Allowed hosts: `api.example.com`, `*.example.com` (one or more labels),
+    /// or `host:port` for a non-default port. HTTPS only, unless the
+    /// destination is a private address and `private_network = true`.
+    pub hosts: Vec<String>,
+    /// Allowed methods (`GET`, `POST`, ...). Empty = any standard method.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<String>,
+    /// Allowed path patterns: `*` matches within one segment, `**` across
+    /// segments (`/v1/**` for everything under `/v1/`). Empty = any path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Header that carries the credential (default `Authorization`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    /// Header value template with `{value}` (default `Bearer {value}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Send the credential as this query parameter instead of a header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Send HTTP Basic auth with this user name and the secret as password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic_user: Option<String>,
+    /// Allow loopback and private-network destinations (RFC 1918, CGNAT,
+    /// unique local IPv6), over plain HTTP too. Link-local and cloud metadata
+    /// addresses stay blocked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_network: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -336,20 +385,67 @@ impl SecretPolicy {
 
 /// `agent` or `agent@project`, with `agent` a known adapter id.
 pub fn validate_allow_entry(entry: &str) -> Result<(), String> {
+    validate_allow_entry_in(entry, &[])
+}
+
+/// `agent` or `agent@project`, with `agent` a known adapter id or one of the
+/// declared `remote_agents`. A near miss names the closest known id.
+pub fn validate_allow_entry_in(entry: &str, remote_agents: &[String]) -> Result<(), String> {
     let (agent, project) = match entry.split_once('@') {
         Some((a, p)) => (a, Some(p)),
         None => (entry, None),
     };
-    if crate::adapters::find(agent).is_none() {
-        let known: Vec<_> = crate::adapters::ADAPTERS.iter().map(|a| a.id).collect();
+    let declared = remote_agents.iter().any(|id| id == agent);
+    if crate::adapters::find(agent).is_none() && !declared {
+        let known: Vec<&str> = crate::adapters::ADAPTERS
+            .iter()
+            .map(|a| a.id)
+            .chain(remote_agents.iter().map(String::as_str))
+            .collect();
+        let suggestion = closest(agent, &known)
+            .map(|id| format!("; did you mean `{id}`?"))
+            .unwrap_or_default();
         return Err(format!(
-            "unknown agent `{agent}` in allow entry `{entry}` (known: {})",
+            "unknown agent `{agent}` in allow entry `{entry}` (known: {}){suggestion} A remote \
+             agent must be declared first: `muster remote-agent add {agent}`",
             known.join(", ")
         ));
     }
     if project.is_some_and(|p| p.is_empty() || p.contains(['/', '\\', '@'])) {
         return Err(format!(
             "invalid allow entry `{entry}`: expected <agent> or <agent>@<project>"
+        ));
+    }
+    Ok(())
+}
+
+/// The candidate closest to `input` when it looks like a typo of it.
+pub(crate) fn closest<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .map(|c| (strsim::damerau_levenshtein(input, c), *c))
+        .filter(|(distance, c)| *distance <= 2.max(c.len() / 4))
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, c)| c)
+}
+
+/// A remote agent id: lowercase kebab-case, 1 to 63 characters, starting
+/// with a letter, and not an adapter id or alias.
+pub fn validate_remote_agent_id(id: &str) -> Result<(), String> {
+    let mut chars = id.chars();
+    let shaped = id.len() <= 63
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !id.ends_with('-')
+        && !id.contains("--");
+    if !shaped {
+        return Err(format!(
+            "invalid remote agent id `{id}`: use lowercase kebab-case such as `claude-web`"
+        ));
+    }
+    if crate::adapters::resolve_agent_id(id).is_some() {
+        return Err(format!(
+            "`{id}` is a local agent id; pick a distinct name such as `{id}-web`"
         ));
     }
     Ok(())
@@ -393,6 +489,7 @@ impl Manifest {
             files: BTreeMap::new(),
             secrets: BTreeMap::new(),
             mcp_server: None,
+            remote_agents: Vec::new(),
             team: None,
             extensions: BTreeMap::new(),
         }
@@ -622,8 +719,32 @@ impl Manifest {
                 )));
             }
             for entry in policy.allow_list() {
-                validate_allow_entry(entry)
+                validate_allow_entry_in(entry, &manifest.remote_agents)
                     .map_err(|e| invalid(format!("secrets.\"{reference}\".allow: {e}")))?;
+            }
+            // A connection's provider may be one this machine added outside
+            // the broker's catalog: it then needs its own `fetch` rule.
+            let custom_provider = crate::connections::connection_id(reference).is_some()
+                && policy
+                    .service
+                    .as_deref()
+                    .is_some_and(|s| crate::broker::services::find(s).is_none());
+            let checked = if custom_provider {
+                &SecretPolicy {
+                    service: None,
+                    ..policy.clone()
+                }
+            } else {
+                policy
+            };
+            crate::broker::rule::validate_policy(checked)
+                .map_err(|e| invalid(format!("secrets.\"{reference}\": {e}")))?;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for id in &manifest.remote_agents {
+            validate_remote_agent_id(id).map_err(|e| invalid(format!("remote_agents: {e}")))?;
+            if !seen.insert(id) {
+                return Err(invalid(format!("remote_agents: `{id}` is declared twice")));
             }
         }
         if manifest.required_approvals() == 0 {

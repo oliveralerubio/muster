@@ -33,14 +33,44 @@ const INVALID_PARAMS: i64 = -32602;
 
 pub const SPEC: CommandSpec = CommandSpec {
     name: "mcp",
-    about: "Run the Muster MCP server over stdio",
-    params: &[ParamSpec {
-        name: "agent",
-        about: "Pin client agent identity (e.g. claude, codex)",
-        kind: ParamKind::String,
-        required: false,
-        positional: false,
-    }],
+    about: "Run the Muster MCP server over stdio, or over Streamable HTTP with --http",
+    params: &[
+        ParamSpec {
+            name: "agent",
+            about: "Pin client agent identity (e.g. claude, codex); stdio only",
+            kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "http",
+            about: "Serve remote agents over Streamable HTTP at <addr>/mcp, e.g. 127.0.0.1:8765 behind a TLS proxy",
+            kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "allow-origin",
+            about: "Browser Origin allowed to call the HTTP server (repeatable; default none)",
+            kind: ParamKind::List,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "fetch-timeout",
+            about: "Seconds a secret_fetch call may take (default 30, at most 300)",
+            kind: ParamKind::Int,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "max-response-bytes",
+            about: "Largest upstream response secret_fetch accepts (default 1048576)",
+            kind: ParamKind::Int,
+            required: false,
+            positional: false,
+        },
+    ],
     mutating: false,
     handler: not_a_handler,
 };
@@ -52,8 +82,10 @@ fn not_a_handler(_: &mut Context, _: &Params) -> Result<Value, MusterError> {
     ))
 }
 
+pub mod http;
+
 /// One MCP tool = one registry command with some parameters hidden or pinned.
-struct Tool {
+pub(crate) struct Tool {
     name: &'static str,
     command: &'static str,
     /// Parameters never offered to agents (e.g. `doctor --fix` writes).
@@ -62,7 +94,7 @@ struct Tool {
     forced: &'static [&'static str],
 }
 
-const TOOLS: &[Tool] = &[
+pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "provider_list",
         command: "provider.list",
@@ -143,7 +175,23 @@ const TOOLS: &[Tool] = &[
     },
 ];
 
+/// Tools only the HTTP server offers: remote agents have no shell, so the
+/// broker makes their credentialed calls. The stdio tool list is unchanged.
+pub(crate) const HTTP_TOOLS: &[Tool] = &[Tool {
+    name: "secret_fetch",
+    command: "secret.fetch",
+    hidden: &["agent", "timeout", "max-response-bytes"],
+    forced: &[],
+}];
+
 impl Tool {
+    pub(crate) fn find(name: &str, http: bool) -> Option<&'static Tool> {
+        TOOLS
+            .iter()
+            .chain(if http { HTTP_TOOLS } else { &[] })
+            .find(|t| t.name == name)
+    }
+
     fn spec(&self) -> &'static CommandSpec {
         registry::find(self.command).expect("MCP tools map to registered commands")
     }
@@ -155,7 +203,7 @@ impl Tool {
             .filter(|p| !self.hidden.contains(&p.name))
     }
 
-    fn describe(&self) -> Value {
+    pub(crate) fn describe(&self) -> Value {
         let mut properties = Map::new();
         let mut required = Vec::new();
         for p in self.params() {
@@ -171,12 +219,23 @@ impl Tool {
         let about = self.spec().about;
         let annotations = if self.name == "propose_change" {
             json!({ "readOnlyHint": false, "destructiveHint": false })
+        } else if self.name == "secret_fetch" {
+            json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true })
         } else {
             json!({ "readOnlyHint": true })
         };
         let description = if self.name == "secret_reveal" {
             "Reveal a secret on the MCP reveal list if the secret's allow policy grants \
              access to the calling agent. A secret that requires approval also needs a valid lease."
+                .to_owned()
+        } else if self.name == "secret_fetch" {
+            "Make an HTTP request that uses a secret without seeing it. Name the secret \
+             reference, the method, an https:// URL and optional headers (\"Name: value\") \
+             and body. Muster checks the secret's policy and usage rule (allowed hosts, methods \
+             and paths), attaches the credential itself, and returns status, filtered headers \
+             and body with the value removed. Never pass the credential header yourself. A \
+             refusal names the reason; secret_approval_required means a human must approve \
+             the request id shown, then retry."
                 .to_owned()
         } else if self.name == "propose_change" {
             format!("{about}. To enable or disable an item, propose muster.toml with the item moved to the corresponding [agents.toggles] enable or disable list. A human accepts the proposal")
@@ -197,7 +256,7 @@ impl Tool {
     }
 
     /// Validate `arguments` against the visible parameters.
-    fn arguments(&self, arguments: &Value) -> Result<Params, String> {
+    pub(crate) fn arguments(&self, arguments: &Value) -> Result<Params, String> {
         let empty = Map::new();
         let args = match arguments {
             Value::Null => &empty,
@@ -320,14 +379,23 @@ struct Server {
 }
 
 /// Map an MCP client name to the adapter id its secrets are granted to.
+/// Names match exactly after lowercasing and turning spaces and `_` into
+/// `-`; the only prefix is Pi's per-server `pi-mcp-<server>`.
 pub fn client_agent(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case("codex-mcp-client") {
-        Some("codex")
-    } else if name.trim() == name {
-        crate::adapters::resolve_agent_id(name)
-    } else {
-        None
+    if name.trim() != name || name.is_empty() {
+        return None;
     }
+    let normalized = name.to_ascii_lowercase().replace([' ', '_'], "-");
+    if normalized == "codex-mcp-client" {
+        return Some("codex");
+    }
+    if normalized
+        .strip_prefix("pi-mcp-")
+        .is_some_and(|server| !server.is_empty())
+    {
+        return Some("pi");
+    }
+    crate::adapters::resolve_agent_id(&normalized)
 }
 
 impl Server {
@@ -408,66 +476,91 @@ impl Server {
     }
 
     fn run(&self, tool: &Tool, arguments: &Params) -> Envelope {
-        let spec = tool.spec();
-        let mut globals = Globals {
-            format: Some(output::Format::Json),
-            yes: false,
-            dry_run: false,
-            ..self.globals.clone()
-        };
-        if tool.name == "secret_reveal" {
-            if let Err(err) = self.reveal_allowed(arguments) {
-                return Envelope::new(spec.name, false, Value::Null, vec![err.to_diagnostic()]);
-            }
-            // The manifest allow list is the human's prior, explicit approval.
-            globals.yes = true;
-            globals.audit_actor = self.agent.borrow().map(str::to_owned);
-        }
-        cli::execute(spec, globals, arguments, false).0
-    }
-
-    /// `Ok` only when the reference is listed in `[mcp_server] reveal` and
-    /// its `[secrets."<ref>"] allow` grants the calling agent.
-    fn reveal_allowed(&self, arguments: &Params) -> Result<(), MusterError> {
-        let reference = SecretRef::parse(arguments.get_string("reference").unwrap_or(""))?;
-        let ctx = Context::new(self.globals.clone())?;
-        let manifest = Manifest::load(&ctx.config_dir)?;
-        let listed = manifest.mcp_server.as_ref().is_some_and(|server| {
-            server
-                .reveal
-                .iter()
-                .any(|r| SecretRef::parse(r).is_ok_and(|r| r.as_str() == reference.as_str()))
-        });
-        if !listed {
-            return Err(MusterError::Security(format!(
-                "{reference} may not be revealed over MCP. An admin can add it with `muster mcp-server reveal {reference}`"
-            )));
-        }
-        let Some(agent) = *self.agent.borrow() else {
-            let client = self.first_client_name.borrow();
-            let client = client
-                .as_deref()
-                .filter(|name| !name.is_empty())
-                .map_or_else(|| "(no name received)".into(), |name| format!("{name:?}"));
-            return Err(MusterError::Security(format!(
-                "{reference} may not be revealed over MCP: unrecognized client {client}. Start \
-                 the server with `muster mcp --agent <id>` or run `muster mcp-server builtin --on` \
-                 and then `muster sync`."
-            )));
-        };
-        let policy = manifest.secrets.get(reference.as_str());
-        if !policy.is_some_and(|p| p.allows(agent, None)) {
-            return Err(crate::secret_leases::not_allowed(
-                reference.as_str(),
-                agent,
-                policy,
-            ));
-        }
-        Ok(())
+        let client = self.first_client_name.borrow().clone();
+        run_tool(
+            &self.globals,
+            tool,
+            arguments,
+            *self.agent.borrow(),
+            client.as_deref(),
+        )
     }
 }
 
-fn initialize(params: &Value) -> Value {
+/// Run one tool for `agent` (`None` = an unrecognized client) and return the
+/// CLI's JSON envelope. Shared by the stdio and HTTP servers.
+pub(crate) fn run_tool(
+    globals: &Globals,
+    tool: &Tool,
+    arguments: &Params,
+    agent: Option<&str>,
+    client: Option<&str>,
+) -> Envelope {
+    let spec = tool.spec();
+    let mut globals = Globals {
+        format: Some(output::Format::Json),
+        yes: false,
+        dry_run: false,
+        ..globals.clone()
+    };
+    if tool.name == "secret_reveal" {
+        if let Err(err) = reveal_allowed(&globals, arguments, agent, client) {
+            return Envelope::new(spec.name, false, Value::Null, vec![err.to_diagnostic()]);
+        }
+        // The manifest allow list is the human's prior, explicit approval.
+        globals.yes = true;
+        globals.audit_actor = agent.map(str::to_owned);
+    }
+    if tool.name == "secret_fetch" {
+        globals.audit_actor = agent.map(str::to_owned);
+    }
+    cli::execute(spec, globals, arguments, false).0
+}
+
+/// `Ok` only when the reference is listed in `[mcp_server] reveal` and
+/// its `[secrets."<ref>"] allow` grants the calling agent.
+fn reveal_allowed(
+    globals: &Globals,
+    arguments: &Params,
+    agent: Option<&str>,
+    client: Option<&str>,
+) -> Result<(), MusterError> {
+    let reference = SecretRef::parse(arguments.get_string("reference").unwrap_or(""))?;
+    let ctx = Context::new(globals.clone())?;
+    let manifest = Manifest::load(&ctx.config_dir)?;
+    let listed = manifest.mcp_server.as_ref().is_some_and(|server| {
+        server
+            .reveal
+            .iter()
+            .any(|r| SecretRef::parse(r).is_ok_and(|r| r.as_str() == reference.as_str()))
+    });
+    if !listed {
+        return Err(MusterError::Security(format!(
+            "{reference} may not be revealed over MCP. An admin can add it with `muster mcp-server reveal {reference}`"
+        )));
+    }
+    let Some(agent) = agent else {
+        let client = client
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| "(no name received)".into(), |name| format!("{name:?}"));
+        return Err(MusterError::Security(format!(
+            "{reference} may not be revealed over MCP: unrecognized client {client}. Start \
+             the server with `muster mcp --agent <id>` or run `muster mcp-server builtin --on` \
+             and then `muster sync`."
+        )));
+    };
+    let policy = manifest.secrets.get(reference.as_str());
+    if !policy.is_some_and(|p| p.allows(agent, None)) {
+        return Err(crate::secret_leases::not_allowed(
+            reference.as_str(),
+            agent,
+            policy,
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn initialize(params: &Value) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = requested
         .filter(|v| SUPPORTED_VERSIONS.contains(v))
@@ -483,7 +576,7 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn error(id: Value, code: i64, message: &str) -> Value {
+pub(crate) fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 

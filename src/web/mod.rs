@@ -125,6 +125,11 @@ const ROUTES: &[Route] = &[
     post("secret/approve", "secret.approve"),
     post("secret/deny", "secret.deny"),
     post("secret/revoke", "secret.revoke"),
+    // Remote agent identities. `add` returns the one-time token in its result
+    // (shown once by the panel); only its hash is stored.
+    get("remote-agents", "remote-agent.list"),
+    post("remote-agent/add", "remote-agent.add"),
+    post("remote-agent/revoke", "remote-agent.revoke"),
     Route {
         cli_hint: Some("muster rollback <generation>"),
         ..get("history", "history")

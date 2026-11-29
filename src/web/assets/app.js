@@ -502,6 +502,43 @@ async function act(question, path, body, trigger) {
   return ctx ? busy(ctx.node, run, ctx.gate) : run();
 }
 
+// Create (or re-issue) a remote agent identity and show its token once.
+async function openRemoteAgentAdd(existing) {
+  const id = existing || await askPrompt("Identity id in kebab-case, for example claude-web or openclaw-sales.",
+    "", "New remote agent", "Next", { placeholder: "claude-web" });
+  if (!id) return;
+  const label = existing ? "" : await askPrompt("Optional label shown in this list.", "", "Label", "Create token");
+  if (label === null) return;
+  const body = { id: id.trim(), confirm: true };
+  if (label) body.label = label.trim();
+  if (existing) body.rotate = true;
+  const data = await api("remote-agent/add", body);
+  if (!data.ok) { toast(failMessage(data)); return; }
+  await showTokenOnce(data.result.id, data.result.token);
+  await show(current);
+  if (data.cli) showCli(data.cli);
+}
+
+function showTokenOnce(id, token) {
+  if (typeof document === "undefined" || !document.body || typeof document.body.appendChild !== "function") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const done = el("button", { type: "button", class: "btn primary", id: "token-done" }, "I copied it");
+    const dlg = el("dialog", { class: "confirm-dialog token-dialog", "aria-labelledby": "token-title" },
+      el("h2", { id: "token-title" }, `Token for ${id}`),
+      el("p", {}, "Shown once. Muster keeps only its hash. The agent sends it as an HTTP header:"),
+      commandBlock(`Authorization: Bearer ${token}`, "Copy header", "header"),
+      el("p", { class: "muted" }, `Grant it a secret with: muster secret allow <reference> --entry ${id}`),
+      el("div", { class: "actions confirm-actions" }, done));
+    done.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("close", () => { dlg.remove(); resolve(); });
+    document.body.appendChild(dlg);
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    done.focus();
+  });
+}
+
 // A labelled form control used by the inline admin forms.
 function labelled(label, control) {
   return el("label", { class: "field" }, label + " ", control);
@@ -1333,8 +1370,8 @@ const views = {
   },
 
   async secrets(token) {
-    const [data, requests, leases] = await Promise.all([
-      api("secrets"), api("secret/requests"), api("secret/leases"),
+    const [data, requests, leases, remote] = await Promise.all([
+      api("secrets"), api("secret/requests"), api("secret/leases"), api("remote-agents"),
     ]);
     if (token !== undefined && token !== navToken) return;
     showCli("muster secret list");
@@ -1403,7 +1440,19 @@ const views = {
         (leases.result || []).map((l) => [l.reference, l.project ? `${l.agent}@${l.project}` : l.agent, timeCell(new Date(l.expires_at * 1000).toISOString()),
           button("Revoke", () => secretApproval("revoke", l.id))]),
         "No active approvals."),
-      diagnostics(data), diagnostics(requests), diagnostics(leases));
+      el("h2", { id: "remote-agents" }, "Remote agents"),
+      el("p", {}, "Agents outside this machine (Claude web, Hermes, OpenClaw) connect to `muster mcp --http` with a bearer token. "
+        + "They use secrets through secret_fetch and never receive the value. Revoking cuts the next request."),
+      el("div", { class: "actions" }, button("New remote agent", () => openRemoteAgentAdd(), "primary")),
+      table(["Identity", "Status", "Label", "Last used", ""],
+        ((remote.result && remote.result.agents) || []).map((a) => [a.id,
+          el("span", { class: "badge " + (a.status === "active" ? "success" : a.status === "revoked" ? "warning" : "") }, a.status),
+          a.label || "", a.last_used_at ? timeCell(a.last_used_at) : "never",
+          a.status === "active"
+            ? button("Revoke", () => act(`Revoke remote agent ${a.id}? Its next request is refused.`, "remote-agent/revoke", { id: a.id }), "danger")
+            : button("New token", () => openRemoteAgentAdd(a.id))]),
+        "No remote agents yet."),
+      diagnostics(data), diagnostics(requests), diagnostics(leases), diagnostics(remote));
   },
 
   async effective(token) {
