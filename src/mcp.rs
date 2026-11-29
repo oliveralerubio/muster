@@ -295,6 +295,8 @@ pub fn client_agent(name: &str) -> Option<&'static str> {
         "codex" => Some("codex"),
         "opencode" => Some("opencode"),
         "antigravity" | "agy" => Some("antigravity"),
+        "cursor" | "cursor-ide" | "cursor-agent" => Some("cursor"),
+        "copilot" | "github-copilot" | "gh-copilot" => Some("copilot"),
         _ => None,
     }
 }

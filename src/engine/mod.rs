@@ -176,9 +176,16 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             });
         }
     }
+    let enabled = enabled_adapters(Some(&merged.agents))?;
+    let enabled_project_agents = enabled.len();
     let selected = match options.agent {
         Some(id) => vec![single_adapter(id)?],
-        None => enabled_adapters(Some(&merged.agents))?,
+        None => enabled.clone(),
+    };
+    let shared_readers = if matches!(options.target, Target::Project(_)) {
+        shared_project_mcp_readers(&enabled, &selected)
+    } else {
+        Vec::new()
     };
     let instructions = read_instructions(ctx, &merged)?;
     let source = merged.instructions_path()?.0;
@@ -239,7 +246,12 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     }
     for adapter in &selected {
         for (kind, name) in &known {
-            if let Some(layer) = merged.disabled(kind, name, adapter.id) {
+            let disabled_by = if *kind == "mcp" {
+                merged.mcp_disabled(name, adapter, &shared_readers)
+            } else {
+                merged.disabled(kind, name, adapter.id)
+            };
+            if let Some(layer) = disabled_by {
                 disabled.push(json!({"kind":kind, "name":name, "agent":adapter.id, "layer":layer}));
             }
         }
@@ -436,7 +448,11 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
     }
     let preserve = |path: &Path| protected.iter().any(|dir| path.starts_with(dir));
-    let enabled_project_agents = enabled_adapters(Some(&merged.agents))?.len();
+    let shared_mcp_access = (shared_readers.len() > 1).then(|| {
+        access
+            .clone()
+            .with_shared_mcp_readers(shared_readers.clone())
+    });
     let mut entries: BTreeMap<PathBuf, Entry> = BTreeMap::new();
     let mut agents = BTreeMap::new();
     for adapter in &selected {
@@ -492,7 +508,11 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         let agent_mcp = merged
             .mcp
             .iter()
-            .filter(|(name, _)| merged.disabled("mcp", name, adapter.id).is_none())
+            .filter(|(name, _)| {
+                merged
+                    .mcp_disabled(name, adapter, &shared_readers)
+                    .is_none()
+            })
             .map(|(name, server)| (name.clone(), server.clone()))
             .collect();
         let agent_subagents = subagents
@@ -502,6 +522,11 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             .collect();
         let agent_desired = Desired {
             mcp: &agent_mcp,
+            access: if adapter.reads_shared_project_mcp() {
+                shared_mcp_access.as_ref().unwrap_or(&access)
+            } else {
+                &access
+            },
             subagents: &agent_subagents,
             skills: &agent_skills,
             instructions: if skip_instructions {
@@ -652,7 +677,13 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         .and_then(|(_, s)| s.approved.get(&key))
         .cloned()
         .unwrap_or_default();
-    let (mut approvals, mut approved) = approvals(&selected, &merged, previous, &options.target);
+    let (mut approvals, mut approved) = approvals(
+        &selected,
+        &merged,
+        previous,
+        &options.target,
+        &shared_readers,
+    );
     if let Some(declared) = declared_dotfiles {
         dotfiles::approvals(&entries, &declared, &ours, &mut approved, &mut approvals);
     }
@@ -755,7 +786,12 @@ fn plan_adapter(
 ) -> Result<(Vec<Entry>, Vec<Diagnostic>), MusterError> {
     // What the adapter owns today = what it writes into an empty file.
     let owned_now: BTreeMap<&str, Vec<Vec<String>>> = adapter
-        .render(desired, &Current::new())?
+        .render_scoped(
+            desired,
+            &Current::new(),
+            matches!(target, Target::Project(_)),
+            project_overlay,
+        )?
         .files
         .iter()
         .map(|f| {
@@ -962,6 +998,7 @@ fn approvals(
     merged: &layer::Merged,
     previous: Approved,
     target: &Target,
+    shared_readers: &[&str],
 ) -> (Vec<Approval>, Approved) {
     let supports = |caps: &[Capability]| {
         selected
@@ -988,7 +1025,7 @@ fn approvals(
         next.mcp = BTreeMap::new();
         for (name, server) in &merged.mcp {
             if !selected.iter().any(|adapter| {
-                merged.disabled("mcp", name, adapter.id).is_none()
+                merged.mcp_disabled(name, adapter, shared_readers).is_none()
                     && adapter
                         .capabilities
                         .iter()
@@ -1500,6 +1537,18 @@ pub fn enabled_adapters(
         }
     }
     Ok(out)
+}
+
+fn shared_project_mcp_readers(enabled: &[&Adapter], selected: &[&Adapter]) -> Vec<&'static str> {
+    let mut readers: Vec<_> = enabled
+        .iter()
+        .chain(selected)
+        .filter(|adapter| adapter.reads_shared_project_mcp())
+        .map(|adapter| adapter.id)
+        .collect();
+    readers.sort_unstable();
+    readers.dedup();
+    readers
 }
 
 fn single_adapter(id: &str) -> Result<&'static Adapter, MusterError> {
@@ -2566,13 +2615,13 @@ mod tests {
 
         // A project that grants itself rules must ask first.
         let merged = merged_with(allow(&["Bash", "Edit"]));
-        let (asks, approved) = approvals(&[claude], &merged, Approved::default(), &project);
+        let (asks, approved) = approvals(&[claude], &merged, Approved::default(), &project, &[]);
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].kind, "permissions");
         assert_eq!(asks[0].detail, "Bash, Edit");
 
         // Once approved, the same rules do not ask again.
-        let (asks, approved) = approvals(&[claude], &merged, approved, &project);
+        let (asks, approved) = approvals(&[claude], &merged, approved, &project, &[]);
         assert!(
             asks.is_empty(),
             "{:?}",
@@ -2581,18 +2630,24 @@ mod tests {
 
         // Expanding asks for the new rule only.
         let merged = merged_with(allow(&["Bash", "Edit", "*"]));
-        let (asks, approved) = approvals(&[claude], &merged, approved, &project);
+        let (asks, approved) = approvals(&[claude], &merged, approved, &project, &[]);
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].detail, "*");
 
         // Narrowing never asks.
         let merged = merged_with(allow(&["Edit"]));
-        let (asks, _) = approvals(&[claude], &merged, approved, &project);
+        let (asks, _) = approvals(&[claude], &merged, approved, &project, &[]);
         assert!(asks.is_empty());
 
         // The user's own (global) configuration is not gated.
         let merged = merged_with(allow(&["Bash"]));
-        let (asks, _) = approvals(&[claude], &merged, Approved::default(), &Target::Global);
+        let (asks, _) = approvals(
+            &[claude],
+            &merged,
+            Approved::default(),
+            &Target::Global,
+            &[],
+        );
         assert!(asks.is_empty());
     }
 

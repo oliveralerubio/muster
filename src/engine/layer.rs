@@ -302,6 +302,23 @@ pub fn merge(layers: &[Layer]) -> Merged {
 }
 
 impl Merged {
+    pub(super) fn mcp_disabled(
+        &self,
+        name: &str,
+        adapter: &crate::adapters::Adapter,
+        shared_readers: &[&str],
+    ) -> Option<&'static str> {
+        self.disabled("mcp", name, adapter.id).or_else(|| {
+            if adapter.reads_shared_project_mcp() {
+                shared_readers
+                    .iter()
+                    .find_map(|id| self.disabled("mcp", name, id))
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn disabled(&self, kind: &str, name: &str, agent: &str) -> Option<&'static str> {
         let mut disabled = None;
         for (layer, toggles) in &self.toggles {
