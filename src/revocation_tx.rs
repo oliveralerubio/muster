@@ -301,6 +301,10 @@ fn apply(
     root: &Path,
     journal: &Journal,
 ) -> Result<(), MusterError> {
+    // The revocation writes and commits in the config repo: with a merge,
+    // rebase or cherry-pick of the user's unfinished there, it waits (the
+    // journal stays) instead of concluding that operation.
+    crate::git::ensure_no_pending_operation(config_dir)?;
     let shadow = root.join(SHADOW);
     let checked =
         validate_journal(journal).and_then(|()| verify_journal_pin(&shadow, state_dir, journal));

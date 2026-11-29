@@ -1,7 +1,7 @@
 //! Thin wrapper over the `git` binary for the config repo (commit, remote,
 //! push, pull). Git is the spec's only external dependency.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::errors::MusterError;
@@ -40,6 +40,8 @@ pub struct PendingOperation {
     pub finish: &'static str,
     /// Paths with unmerged index entries.
     pub unmerged: Vec<String>,
+    /// For a stopped rebase, the commit it replays onto (its `onto` file).
+    pub rebase_onto: Option<String>,
 }
 
 impl PendingOperation {
@@ -62,8 +64,8 @@ impl PendingOperation {
 }
 
 /// Git state files that mark an unfinished operation, checked in this order.
-/// Each name is resolved with `git rev-parse --git-path`, so linked worktrees
-/// and a relocated `GIT_DIR` are covered.
+/// Each name is resolved with [`git_path`], so linked worktrees and a
+/// relocated `GIT_DIR` are covered.
 const OPERATION_MARKERS: [(&str, &str, &str); 6] = [
     (
         "rebase-merge",
@@ -120,25 +122,20 @@ pub fn pending_operation(dir: &Path) -> Result<Option<PendingOperation>, MusterE
             }
         }
     }
-    let mut args = vec!["rev-parse"];
-    for (marker, _, _) in OPERATION_MARKERS {
-        args.extend(["--git-path", marker]);
+    let mut found = None;
+    for marker in &OPERATION_MARKERS {
+        let path = git_path(dir, marker.0)?;
+        if path.exists() {
+            found = Some((marker, path));
+            break;
+        }
     }
-    let paths = run(dir, &args)?;
-    if !paths.status.success() {
-        return Err(MusterError::Operational(format!(
-            "git rev-parse failed: {}",
-            String::from_utf8_lossy(&paths.stderr).trim()
-        )));
-    }
-    let paths = String::from_utf8_lossy(&paths.stdout).into_owned();
-    let found = OPERATION_MARKERS
-        .iter()
-        .zip(paths.lines())
-        // Relative paths are relative to `dir` (`git -C dir`); `join` keeps
-        // absolute ones as they are.
-        .map(|(marker, path)| (marker, dir.join(path)))
-        .find(|(_, path)| path.exists());
+    // A stopped rebase records the commit it replays onto.
+    let rebase_onto = |state: &Path| {
+        std::fs::read_to_string(state.join("onto"))
+            .ok()
+            .map(|onto| onto.trim().to_owned())
+    };
     let pending = match found {
         // `git am` keeps its state in `rebase-apply` too, plus an `applying` file.
         Some((("rebase-apply", _, _), path)) if path.join("applying").exists() => {
@@ -146,21 +143,48 @@ pub fn pending_operation(dir: &Path) -> Result<Option<PendingOperation>, MusterE
                 operation: Some("a `git am`"),
                 finish: "Finish it with `git am --continue` or cancel it with `git am --abort`",
                 unmerged,
+                rebase_onto: None,
             })
         }
-        Some((&(_, operation, finish), _)) => Some(PendingOperation {
+        Some((&(marker, operation, finish), path)) => Some(PendingOperation {
             operation: Some(operation),
             finish,
             unmerged,
+            rebase_onto: marker
+                .starts_with("rebase-")
+                .then(|| rebase_onto(&path))
+                .flatten(),
         }),
         None if !unmerged.is_empty() => Some(PendingOperation {
             operation: None,
             finish: "Resolve the files and `git add` them",
             unmerged,
+            rebase_onto: None,
         }),
         None => None,
     };
     Ok(pending)
+}
+
+/// Where Git keeps `name` for the repository in `dir`
+/// (`git rev-parse --git-path`): a linked worktree's own git dir, or the
+/// common one for shared files. Git prints the path followed by one newline;
+/// the bytes before it are the path exactly, even with newlines or non-UTF-8
+/// bytes in it. A relative path is relative to `dir`.
+fn git_path(dir: &Path, name: &str) -> Result<PathBuf, MusterError> {
+    let out = run(dir, &["rev-parse", "--git-path", name])?;
+    if !out.status.success() {
+        return Err(MusterError::Operational(format!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let bytes = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    #[cfg(unix)]
+    let path = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
+    #[cfg(not(unix))]
+    let path = PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+    Ok(dir.join(path))
 }
 
 /// Refuses with a diagnostic naming the operation when the user has an

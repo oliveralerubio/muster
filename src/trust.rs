@@ -60,12 +60,38 @@ const SECURITY_CONSUMING: &[&str] = &[
 /// repo has one (a pin or a `fleet.state.json`), and migrate a legacy repo
 /// when a mutating command runs on an enrolled machine.
 pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), MusterError> {
+    // `sync` refuses first while the user has an unfinished merge, rebase or
+    // cherry-pick (or index conflicts) in the config repo: the recoveries
+    // below and the manifest check would otherwise roll it back or stop on
+    // its conflicted files without naming it. The rebase an interrupted
+    // Cloud pull left behind is the exception: its rollback cancels it.
+    if command == "sync" {
+        let pending = if crate::sync_transport::pull_interrupted(&ctx.state_dir) {
+            crate::sync_transport::user_git_operation(&ctx.config_dir)?
+        } else {
+            crate::git::pending_operation(&ctx.config_dir)?
+        };
+        if let Some(pending) = pending {
+            return Err(MusterError::Operational(pending.message(&ctx.config_dir)));
+        }
+    }
     // A revocation interrupted mid-publication is completed (or discarded)
     // before anything reads the repo: no user action needed.
     // Recovery shares the mutation lock: while another command runs, its
     // staged transaction is live, not debris, and is left alone.
+    // It writes and commits in the config repo, so it waits while the user
+    // has an unfinished Git operation there.
     if !ctx.dry_run && crate::revocation_tx::pending(&ctx.state_dir) {
-        if let Some(_lock) = crate::lock::try_acquire(&ctx.state_dir)? {
+        if let Some(pending) = crate::git::pending_operation(&ctx.config_dir)? {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "revocation_recovery_waiting",
+                format!(
+                    "an interrupted revocation waits to be completed: {}",
+                    pending.message(&ctx.config_dir)
+                ),
+            ));
+        } else if let Some(_lock) = crate::lock::try_acquire(&ctx.state_dir)? {
             if crate::revocation_tx::recover(&ctx.config_dir, &ctx.state_dir)? {
                 ctx.diag(Diagnostic::new(
                     Severity::Warning,

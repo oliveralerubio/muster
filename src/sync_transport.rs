@@ -1258,6 +1258,24 @@ fn roll_back(state_dir: &Path, journal: &PullJournal) -> Result<(), MusterError>
     Ok(())
 }
 
+/// The unfinished Git operation in `dir` that is the user's, if any. A
+/// stopped rebase onto [`PULL_REF`] is the one an interrupted Cloud pull
+/// left behind, which the rollback cancels, so it is not reported.
+pub fn user_git_operation(dir: &Path) -> Result<Option<crate::git::PendingOperation>, MusterError> {
+    let Some(pending) = crate::git::pending_operation(dir)? else {
+        return Ok(None);
+    };
+    let pull_tip = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "--verify", "--quiet", PULL_REF])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    let own = pending.rebase_onto.is_some() && pending.rebase_onto == pull_tip;
+    Ok((!own).then_some(pending))
+}
+
 /// Whether a history-changing pull was interrupted (its journal remains).
 pub fn pull_interrupted(state_dir: &Path) -> bool {
     journal_path(state_dir).exists()
@@ -1310,6 +1328,16 @@ pub fn recover_interrupted_pull(state_dir: &Path) -> Result<PullRecovery, Muster
         }
         return Ok(PullRecovery::SetAside(aside));
     };
+    // The rollback runs `git rebase --abort` and `git reset --hard`: it
+    // would discard an operation the user started since. Only the rebase
+    // this pull ran itself (onto `PULL_REF`) is cancelled; anything else
+    // waits, with the journal kept, until the user finishes it.
+    if let Some(pending) = user_git_operation(&journal.config_dir)? {
+        return Err(MusterError::Operational(format!(
+            "an interrupted Cloud pull waits to be rolled back: {}",
+            pending.message(&journal.config_dir)
+        )));
+    }
     roll_back(state_dir, &journal)?;
     Ok(PullRecovery::RolledBack(journal.config_dir))
 }

@@ -76,13 +76,12 @@ impl Fixture {
     /// Step 1 of the scenario: `base` committed and pushed on main, a
     /// `lateral` branch that says `side`, main that says `main`. With
     /// `linked_worktree`, the config dir is a `git worktree add` of a repo
-    /// kept elsewhere.
-    fn new(with_remote: bool, linked_worktree: bool) -> Self {
+    /// kept in the HOME subdirectory with that name.
+    fn new(with_remote: bool, linked_worktree: Option<&str>) -> Self {
         let env = MusterEnv::new();
-        let primary = if linked_worktree {
-            env.path().join("primary")
-        } else {
-            env.config_dir()
+        let primary = match linked_worktree {
+            Some(name) => env.path().join(name),
+            None => env.config_dir(),
         };
         let remote = with_remote.then(|| env.path().join("remote.git"));
         let fixture = Fixture {
@@ -114,7 +113,7 @@ impl Fixture {
             fixture.git(&primary, &["push", "--quiet", "-u", "origin", "main"]);
         }
         let config = fixture.config();
-        if linked_worktree {
+        if linked_worktree.is_some() {
             // main moves to the linked worktree; the primary parks elsewhere.
             fixture.git(&primary, &["switch", "--quiet", "-c", "parking"]);
             fixture.git(
@@ -234,7 +233,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 const SYNC_MODES: [&[&str]; 3] = [&[], &["--push"], &["--pull"]];
 
-fn fresh_merge_conflict(with_remote: bool, linked_worktree: bool) -> Fixture {
+fn fresh_merge_conflict(with_remote: bool, linked_worktree: Option<&str>) -> Fixture {
     let fixture = Fixture::new(with_remote, linked_worktree);
     let config = fixture.config();
     fixture.git_conflict(&config, &["merge", "lateral"]);
@@ -246,7 +245,7 @@ fn fresh_merge_conflict(with_remote: bool, linked_worktree: bool) -> Fixture {
 #[test]
 fn sync_refuses_an_unresolved_merge_in_every_mode() {
     for flags in SYNC_MODES {
-        let fixture = fresh_merge_conflict(true, false);
+        let fixture = fresh_merge_conflict(true, None);
         fixture.assert_refused(flags, "a merge");
         let message = {
             let (_, envelope) = fixture.env.run_json(&["--format", "json", "sync", "--yes"]);
@@ -259,7 +258,7 @@ fn sync_refuses_an_unresolved_merge_in_every_mode() {
 #[test]
 fn sync_refuses_a_merge_whose_resolution_is_staged() {
     for flags in SYNC_MODES {
-        let fixture = fresh_merge_conflict(true, false);
+        let fixture = fresh_merge_conflict(true, None);
         let config = fixture.config();
         fixture.write(&config, "resolved\n");
         fixture.git(&config, &["add", "AGENTS.md"]);
@@ -274,7 +273,7 @@ fn sync_refuses_a_merge_whose_resolution_is_staged() {
 #[test]
 fn sync_refuses_a_stopped_rebase() {
     for flags in SYNC_MODES {
-        let fixture = Fixture::new(true, false);
+        let fixture = Fixture::new(true, None);
         let config = fixture.config();
         fixture.git_conflict(&config, &["rebase", "lateral"]);
         fixture.assert_refused(flags, "a rebase");
@@ -283,7 +282,7 @@ fn sync_refuses_a_stopped_rebase() {
 
 #[test]
 fn sync_refuses_a_stopped_apply_backend_rebase() {
-    let fixture = Fixture::new(true, false);
+    let fixture = Fixture::new(true, None);
     let config = fixture.config();
     fixture.git_conflict(&config, &["rebase", "--apply", "lateral"]);
     fixture.assert_refused(&["--push"], "a rebase");
@@ -292,7 +291,7 @@ fn sync_refuses_a_stopped_apply_backend_rebase() {
 #[test]
 fn sync_refuses_a_stopped_cherry_pick() {
     for flags in SYNC_MODES {
-        let fixture = Fixture::new(true, false);
+        let fixture = Fixture::new(true, None);
         let config = fixture.config();
         fixture.git_conflict(&config, &["cherry-pick", "lateral"]);
         fixture.assert_refused(flags, "a cherry-pick");
@@ -302,7 +301,7 @@ fn sync_refuses_a_stopped_cherry_pick() {
 #[test]
 fn sync_refuses_a_merge_in_a_linked_worktree() {
     for flags in SYNC_MODES {
-        let fixture = fresh_merge_conflict(true, true);
+        let fixture = fresh_merge_conflict(true, Some("primary"));
         assert!(
             fixture.config().join(".git").is_file(),
             "precondition: the config dir is a linked worktree"
@@ -316,7 +315,7 @@ fn sync_refuses_a_merge_in_a_linked_worktree() {
 #[test]
 fn sync_without_a_remote_does_not_apply_a_conflicted_file() {
     for flags in SYNC_MODES {
-        let fixture = fresh_merge_conflict(false, false);
+        let fixture = fresh_merge_conflict(false, None);
         fixture.assert_refused(flags, "a merge");
         assert!(fixture.applied_instructions().contains("base"));
         assert!(!fixture.applied_instructions().contains("<<<<<<<"));
@@ -327,7 +326,7 @@ fn sync_without_a_remote_does_not_apply_a_conflicted_file() {
 /// and installs the chosen resolution.
 #[test]
 fn sync_push_publishes_the_resolution_after_the_merge_is_committed() {
-    let fixture = fresh_merge_conflict(true, false);
+    let fixture = fresh_merge_conflict(true, None);
     let config = fixture.config();
     fixture.assert_refused(&["--push"], "a merge");
     fixture.write(&config, "resolved by the user\n");
@@ -360,7 +359,7 @@ fn sync_push_publishes_the_resolution_after_the_merge_is_committed() {
 /// The guard leaves the automatic commit of ordinary edits in place.
 #[test]
 fn sync_push_still_commits_ordinary_uncommitted_edits() {
-    let fixture = Fixture::new(true, false);
+    let fixture = Fixture::new(true, None);
     let config = fixture.config();
     fixture.write(&config, "edited without a commit\n");
     let (out, envelope) = fixture
@@ -377,4 +376,139 @@ fn sync_push_still_commits_ordinary_uncommitted_edits() {
     assert!(fixture
         .applied_instructions()
         .contains("edited without a commit"));
+}
+
+/// Index conflicts with no operation in progress, as a conflicting
+/// `git stash pop` leaves them.
+#[test]
+fn sync_refuses_index_conflicts_without_an_operation() {
+    for flags in SYNC_MODES {
+        let fixture = Fixture::new(true, None);
+        let config = fixture.config();
+        fixture.write(&config, "stashed\n");
+        fixture.git(&config, &["stash", "push", "--quiet"]);
+        fixture.write(&config, "committed\n");
+        fixture.git(&config, &["commit", "--quiet", "-am", "committed"]);
+        fixture.git_conflict(&config, &["stash", "pop"]);
+        let state = fixture.git(&config, &["status", "--porcelain"]);
+        assert!(state.contains("UU AGENTS.md"), "precondition: {state}");
+        fixture.assert_refused(flags, "an index with unresolved conflicts in AGENTS.md");
+    }
+}
+
+/// Git prints the worktree's git dir as raw bytes: a newline in the primary
+/// checkout's path must not hide MERGE_HEAD.
+#[test]
+fn sync_refuses_a_staged_merge_in_a_worktree_whose_primary_path_has_a_newline() {
+    for flags in SYNC_MODES {
+        let fixture = fresh_merge_conflict(true, Some("primary\nrepo"));
+        let config = fixture.config();
+        fixture.write(&config, "resolved\n");
+        fixture.git(&config, &["add", "AGENTS.md"]);
+        fixture.assert_refused(flags, "a merge");
+    }
+}
+
+/// In a signed fleet, conflict markers in muster.toml must not hide the
+/// merge behind a manifest error.
+#[test]
+fn sync_names_a_merge_that_conflicts_in_a_signed_manifest() {
+    for flags in SYNC_MODES {
+        let env = MusterEnv::new();
+        let (out, envelope) = env.run_json(&["--format", "json", "--yes", "init"]);
+        assert!(out.status.success(), "init: {}", envelope.raw);
+        let fixture = Fixture {
+            env,
+            primary: PathBuf::new(),
+            remote: None,
+        };
+        let config = fixture.config();
+        assert!(
+            config.join("fleet.state.json").exists(),
+            "precondition: signed"
+        );
+        fixture.identity(&config);
+        let manifest = std::fs::read_to_string(config.join("muster.toml")).unwrap();
+        fixture.git(&config, &["switch", "--quiet", "-c", "lateral"]);
+        std::fs::write(config.join("muster.toml"), format!("{manifest}# side\n")).unwrap();
+        fixture.git(&config, &["commit", "--quiet", "-am", "side"]);
+        fixture.git(&config, &["switch", "--quiet", "main"]);
+        std::fs::write(config.join("muster.toml"), format!("{manifest}# main\n")).unwrap();
+        fixture.git(&config, &["commit", "--quiet", "-am", "main"]);
+        fixture.git_conflict(&config, &["merge", "lateral"]);
+        let before = fixture.git(&config, &["ls-files", "--stage"]);
+        let mut args = vec!["--format", "json", "sync", "--yes"];
+        args.extend_from_slice(flags);
+        let (out, envelope) = fixture.env.run_json(&args);
+        assert!(!out.status.success());
+        let message = envelope.diagnostics().to_string();
+        assert!(
+            message.contains("a merge") && message.contains("muster.toml"),
+            "sync {flags:?} must name the merge: {message}"
+        );
+        assert_eq!(before, fixture.git(&config, &["ls-files", "--stage"]));
+    }
+}
+
+fn write_pull_journal(fixture: &Fixture, previous: &str) -> PathBuf {
+    let cloud = fixture.env.path().join(".local/state/muster/cloud");
+    std::fs::create_dir_all(&cloud).unwrap();
+    let journal = cloud.join("pull-journal.json");
+    let body = serde_json::json!({
+        "config_dir": fixture.config(),
+        "previous": previous,
+        "pin": null,
+        "untracked": [],
+    });
+    std::fs::write(&journal, body.to_string()).unwrap();
+    journal
+}
+
+/// The rollback of an interrupted Cloud pull runs `git reset --hard`: it
+/// must wait while the user's merge is unfinished, and keep its journal.
+#[test]
+fn interrupted_cloud_pull_rollback_leaves_the_users_merge_alone() {
+    let fixture = fresh_merge_conflict(true, None);
+    let config = fixture.config();
+    let base = fixture.git(&config, &["rev-parse", "HEAD~1"]);
+    let journal = write_pull_journal(&fixture, base.trim());
+    fixture.assert_refused(&[], "a merge");
+    fixture.assert_refused(&["--push"], "a merge");
+    assert!(journal.exists(), "the rollback waits for the user");
+    // Other commands do not roll the merge back either.
+    let before = fixture.snapshot();
+    let _ = fixture.env.run(&["--format", "json", "status"]).output();
+    assert_eq!(before, fixture.snapshot());
+    assert!(journal.exists());
+}
+
+/// The rebase an interrupted Cloud pull left behind (onto its pull ref) is
+/// muster's own: the rollback still cancels it and sync goes on.
+#[test]
+fn interrupted_cloud_pull_still_cancels_its_own_rebase() {
+    let fixture = Fixture::new(true, None);
+    let config = fixture.config();
+    let previous = fixture.git(&config, &["rev-parse", "HEAD"]);
+    let side = fixture.git(&config, &["rev-parse", "lateral"]);
+    fixture.git(
+        &config,
+        &["update-ref", "refs/muster/cloud-pull", side.trim()],
+    );
+    fixture.git_conflict(&config, &["rebase", "refs/muster/cloud-pull"]);
+    let journal = write_pull_journal(&fixture, previous.trim());
+    let (out, envelope) = fixture
+        .env
+        .run_json(&["--format", "json", "sync", "--yes", "--push"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert!(
+        envelope
+            .diagnostics()
+            .to_string()
+            .contains("cloud_pull_recovered"),
+        "{}",
+        envelope.raw
+    );
+    assert!(!journal.exists());
+    assert_eq!(fixture.git(&config, &["rev-parse", "HEAD"]), previous);
+    assert!(fixture.git(&config, &["ls-files", "--unmerged"]).is_empty());
 }
