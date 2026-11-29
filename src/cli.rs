@@ -69,11 +69,17 @@ pub fn execute(
     // expects is the REMOTE fleet's, never the local scaffold's own key.
     let sync_cloud_pull =
         spec.name == "sync" && params.get_bool("pull") && params.get_string("remote").is_none();
+    let read_only_override = spec.name == "skill.add" && params.get_bool("list");
     execute_with(
         spec,
         globals,
         interactive,
-        (expect_signer, expect_state, sync_cloud_pull),
+        (
+            expect_signer,
+            expect_state,
+            sync_cloud_pull,
+            read_only_override,
+        ),
         |ctx| (spec.handler)(ctx, params),
     )
 }
@@ -83,9 +89,15 @@ pub(crate) fn execute_with(
     spec: &'static CommandSpec,
     globals: Globals,
     interactive: bool,
-    (expect_signer, expect_state, sync_cloud_pull): (Option<String>, Option<String>, bool),
+    (expect_signer, expect_state, sync_cloud_pull, read_only_override): (
+        Option<String>,
+        Option<String>,
+        bool,
+        bool,
+    ),
     handler: impl FnOnce(&mut Context) -> Result<Value, MusterError>,
 ) -> (Envelope, i32) {
+    let mutating = spec.mutating && !read_only_override;
     let (result, mut diagnostics, failed) = match Context::new(globals) {
         Ok(mut ctx) => {
             ctx.is_tty &= interactive;
@@ -96,7 +108,7 @@ pub(crate) fn execute_with(
             // never clobber a live revocation stage or a half-written commit.
             // `init` acquires the lock after its preflight checks so a refused
             // init never creates `state_dir` or `mutation.lock`.
-            let lock = if spec.mutating && !ctx.dry_run && spec.name != "init" {
+            let lock = if mutating && !ctx.dry_run && spec.name != "init" {
                 let wait = if spec.name == "sync" {
                     std::time::Duration::ZERO
                 } else {
@@ -121,11 +133,15 @@ pub(crate) fn execute_with(
                 }
                 Err(e) => Err(e),
                 Ok(_held) => {
-                    let guard = match spec.scope() {
-                        registry::CommandScope::Fleet => {
-                            crate::trust::guard(&mut ctx, spec.name, spec.mutating)
+                    let guard = if read_only_override {
+                        Ok(())
+                    } else {
+                        match spec.scope() {
+                            registry::CommandScope::Fleet => {
+                                crate::trust::guard(&mut ctx, spec.name, mutating)
+                            }
+                            registry::CommandScope::LocalAccount => Ok(()),
                         }
-                        registry::CommandScope::LocalAccount => Ok(()),
                     };
                     guard.and_then(|()| handler(&mut ctx))
                 }
