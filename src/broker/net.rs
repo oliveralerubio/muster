@@ -210,9 +210,15 @@ impl Transport for HttpTransport {
         // thread and give up when the call's time is spent. The copy holds
         // only the destination, never the credential.
         let lookup = Outbound {
+            method: String::new(),
+            // The URL can carry the credential (query injection).
+            url: String::new(),
+            https: request.https,
+            host: request.host.clone(),
+            port: request.port,
             headers: Vec::new(),
             body: None,
-            ..request.clone()
+            private_network: request.private_network,
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

@@ -548,6 +548,17 @@ impl Broker<'_> {
                 );
                 err
             })?;
+            // A transport that answers after the budget is spent does not
+            // count: the call has already timed out.
+            if std::time::Instant::now() > deadline {
+                return Err(BrokerError::failed(
+                    "fetch_timeout",
+                    format!(
+                        "the request took longer than {} seconds",
+                        self.limits.timeout.as_secs()
+                    ),
+                ));
+            }
             let location = inbound
                 .headers
                 .iter()

@@ -437,3 +437,39 @@ fn the_timeout_covers_every_redirect_together() {
         "the second hop got a fresh budget: {seen:?}"
     );
 }
+
+/// Answers 200, but only after `delay`, ignoring the time it was given.
+struct Late(std::time::Duration);
+impl Transport for Late {
+    fn send(&self, _request: &Outbound, _limits: &Limits) -> Result<Inbound, TransportError> {
+        std::thread::sleep(self.0);
+        Ok(Inbound {
+            status: 200,
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        })
+    }
+}
+
+#[test]
+fn an_answer_after_the_budget_is_a_timeout() {
+    let (policies, identities, approvals, audit) = (
+        policies(),
+        identities(),
+        Approvals::default(),
+        Audit::default(),
+    );
+    let net = Late(std::time::Duration::from_millis(150));
+    let limits = Limits {
+        timeout: std::time::Duration::from_millis(100),
+        ..Limits::default()
+    };
+    let broker = broker_with(&policies, &identities, &approvals, &audit, &net, limits);
+    let err = broker
+        .fetch(
+            "claude-web",
+            request("native://app/gh", "https://api.github.com/user"),
+        )
+        .expect_err("late");
+    assert_eq!(err.code, "fetch_timeout");
+}
