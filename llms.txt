@@ -60,9 +60,8 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 - [ADR 0004: Skill auto-update](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0004-skill-auto-update.md): Opt-in unattended updates for subscribed skills during `muster sync`.
 - [ADR 0005: Signed fleet state](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0005-signed-fleet-state.md): Ed25519 signed fleet state and quorum governance.
 - [ADR 0006: Self-update](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0006-self-update.md): Why `muster self update` is CLI-only, opt-in when scheduled, and verified against `SHA256SUMS`.
-- [ADR 0007: OAuth connections](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0007-oauth-connections.md): Connections as `oauth://` secrets with tokens in a local encrypted token store, never in the vault.
-
-- [ADR 0006: Remote MCP server and secret_fetch](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0006-remote-mcp-and-secret-fetch.md): Streamable HTTP in both protocol eras, bearer identities, usage rules, check order, SSRF and scrubbing, pluggable stores, and rejected approaches.
+- [ADR 0007: Remote MCP server and secret_fetch](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0007-remote-mcp-and-secret-fetch.md): Streamable HTTP in both protocol eras, bearer identities, usage rules, check order, SSRF and scrubbing, pluggable stores, and rejected approaches.
+- [ADR 0008: OAuth connections](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0008-oauth-connections.md): Connections as `oauth://` secrets with tokens in a local encrypted token store, never in the vault.
 
 ## Optional
 

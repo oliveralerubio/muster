@@ -1,4 +1,4 @@
-# ADR 0006: Remote MCP server and `secret_fetch`
+# ADR 0007: Remote MCP server and `secret_fetch`
 
 ## Context
 

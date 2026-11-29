@@ -56,5 +56,5 @@ Index of documentation, references, guides, security notes, and architectural de
 - [ADR 0004: Skill auto-update](adr/0004-skill-auto-update.md)
 - [ADR 0005: Signed fleet state](adr/0005-signed-fleet-state.md)
 - [ADR 0006: Self-update](adr/0006-self-update.md)
-- [ADR 0007: OAuth connections and their token store](adr/0007-oauth-connections.md)
-- [ADR 0006: Remote MCP server and `secret_fetch`](adr/0006-remote-mcp-and-secret-fetch.md)
+- [ADR 0007: Remote MCP server and `secret_fetch`](adr/0007-remote-mcp-and-secret-fetch.md)
+- [ADR 0008: OAuth connections and their token store](adr/0008-oauth-connections.md)

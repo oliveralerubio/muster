@@ -197,8 +197,8 @@ pub fn check_or_request(
 ) -> Result<Option<String>, MusterError> {
     let mut store = Store::open(state)?;
     if store.data.leases.iter().any(|l| {
-        // A lease for `agent@project` covers that project only, never a
-        // fetch outside it.
+        // Remote agents have no project: only an approval for the agent
+        // everywhere counts, never one scoped to a project.
         l.reference == reference && l.agent == agent && l.project.is_none() && l.expires_at > now()
     }) {
         return Ok(None);

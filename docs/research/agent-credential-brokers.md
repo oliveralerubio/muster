@@ -1,6 +1,6 @@
 # Agent credential brokers: prior art
 
-Read on 2026-11-29 for ADR 0006. Sources: Infisical Agent Vault (Git commit
+Read on 2026-11-29 for ADR 0007. Sources: Infisical Agent Vault (Git commit
 16ec8d5), `@composio/core` 0.32.0 and `@arcadeai/arcadejs` 2.4.1 from npm. Only
 behavior was studied; no code was copied or run.
 
