@@ -87,13 +87,14 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     };
     let agents = machine::detect_agents();
     if ctx.dry_run {
-        return Ok(json!({
+        let result = json!({
             "dry_run": true,
             "config_path": config_dir,
             "machine": name,
             "detected_agents": agents,
             "recovery_key_file": key_file_target.as_ref().map(|(p, _)| p.display().to_string()),
-        }));
+        });
+        return Ok(super::text::human(ctx, result, super::text::init));
     }
 
     let identity = Identity::generate();
@@ -236,7 +237,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         None if interactive => (Value::Null, Value::Null),
         None => (Value::from(recovery.secret_key().expose()), Value::Null),
     };
-    Ok(json!({
+    let result = json!({
         "config_path": config_dir,
         "machine": {
             "name": name,
@@ -247,7 +248,8 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         "recovery_key_file": recovery_key_file,
         "recovery_recipient": recovery.recipient(),
         "detected_agents": agents,
-    }))
+    });
+    Ok(super::text::human(ctx, result, super::text::init))
 }
 
 const STATE_ARTIFACTS: &[&str] = &[

@@ -151,11 +151,24 @@ fn run_show(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         }
     };
 
-    Ok(json!({
+    let result = json!({
         "status": status,
         "fleet_state": state_json,
         "trust_pin": pin_json,
         "current_governance_digest": current_gov,
+    });
+    // The join line only applies to a fleet shared over its own Git remote.
+    // Text only, and best effort: the JSON result never depends on it.
+    let git_fleet = ctx.format == crate::output::Format::Text
+        && matches!(
+            crate::cloud_client::CloudLink::load(&ctx.state_dir),
+            Ok(None)
+        );
+    let remote = git_fleet
+        .then(|| git::remote_url(&ctx.config_dir).ok())
+        .flatten();
+    Ok(super::text::human(ctx, result, |r| {
+        super::text::trust_show(r, remote.as_deref())
     }))
 }
 

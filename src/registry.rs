@@ -164,6 +164,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::effective::SPEC,
     crate::commands::plan::ROLLBACK_SPEC,
     crate::commands::enroll::SPEC,
+    crate::commands::join::SPEC,
     crate::commands::approve::SPEC,
     crate::commands::reject::SPEC,
     crate::commands::revoke::SPEC,

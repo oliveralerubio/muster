@@ -71,7 +71,11 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
     let manifest = Manifest::load(&ctx.config_dir)?;
     let recovery = team::recovery_identity(ctx, params, &manifest)?;
-    approve_with_identity(ctx, params, recovery)
+    let result = approve_with_identity(ctx, params, recovery)?;
+    let dry_run = ctx.dry_run;
+    Ok(super::text::human(ctx, result, |r| {
+        super::text::approve(r, dry_run)
+    }))
 }
 
 /// Every recorded approver must be a distinct, active admin of the manifest;
@@ -102,7 +106,7 @@ pub(super) fn approve_with_identity(
         .get_string("name")
         .ok_or_else(|| MusterError::Usage("machine name is required".into()))?;
     machine::validate_name(name)?;
-    let manifest = Manifest::load(&ctx.config_dir)?;
+    let mut manifest = Manifest::load(&ctx.config_dir)?;
     if manifest.machines.contains_key(name) {
         return Err(MusterError::Usage(format!(
             "machine '{name}' is already a member of the fleet"
@@ -110,7 +114,10 @@ pub(super) fn approve_with_identity(
     }
     // Over the Cloud transport the request travels as an OPEN enrollment
     // proposal: fetch it from the linked workspace when it has not reached
-    // this repository yet. Without a link the request arrives via `sync`.
+    // this repository yet. Over a Git remote it was pushed by `enroll` /
+    // `join`: pull it (verified like `sync --pull`) when it is not here yet.
+    let request_missing = !EnrollmentRequest::file_path(&ctx.config_dir, name).exists();
+    let mut git_fetch = None;
     if let Some(link) = crate::cloud_client::CloudLink::load(&ctx.state_dir)? {
         if EnrollmentRequest::load(&ctx.config_dir, name).is_err() {
             crate::cloud_client::fetch_open_enrollment_proposal(
@@ -120,8 +127,38 @@ pub(super) fn approve_with_identity(
                 name,
             )?;
         }
+    } else if request_missing && git::has_remote(&ctx.config_dir) {
+        let fetched = if ctx.dry_run {
+            GitFetch::Skipped("--dry-run never pulls".into())
+        } else {
+            pull_for_request(ctx)?
+        };
+        if fetched == GitFetch::Pulled {
+            // The pull may have changed the fleet: decide on what it brought.
+            manifest = Manifest::load(&ctx.config_dir)?;
+            if manifest.machines.contains_key(name) {
+                return Err(MusterError::Usage(format!(
+                    "machine '{name}' is already a member of the fleet"
+                )));
+            }
+        }
+        git_fetch = Some(fetched);
     }
-    let mut req = EnrollmentRequest::load(&ctx.config_dir, name)?;
+    let mut req = match (EnrollmentRequest::load(&ctx.config_dir, name), git_fetch) {
+        (Ok(req), _) => req,
+        (Err(e), None) => return Err(e),
+        (Err(_), Some(fetched)) => {
+            let why = match fetched {
+                GitFetch::Pulled => "not even after pulling the fleet remote".to_string(),
+                GitFetch::Skipped(reason) => format!("the remote was not pulled: {reason}"),
+            };
+            return Err(MusterError::Operational(format!(
+                "no enrollment request found for '{name}' ({why}); run 'muster sync --pull' to \
+                 fetch pending enrollment requests from the remote, and check that '{name}' ran \
+                 `muster join` (or `muster enroll`) and pushed its request"
+            )));
+        }
+    };
     // Approvals are given against, and only count for, the current fleet state.
     let state_hash = crate::fleet_state::current_hash(&ctx.config_dir)?;
 
@@ -422,6 +459,44 @@ pub(super) fn approve_with_identity(
         "approvals_required": quorum.required,
         "break_glass": by_recovery,
     }))
+}
+
+/// What `approve` did to bring a missing enrollment request from the Git remote.
+#[derive(Debug, PartialEq, Eq)]
+enum GitFetch {
+    Pulled,
+    Skipped(String),
+}
+
+/// Pulls `origin` into a clean config repo and verifies the pulled fleet
+/// state with the same rules as `muster sync --pull` (ADR-0005): a rollback,
+/// a forged vault, an unrelated history or an unsigned governance change is
+/// refused and the pull undone (Security error). A dirty repo or a failed
+/// fetch is not pulled and reported as the reason.
+fn pull_for_request(ctx: &mut Context) -> Result<GitFetch, MusterError> {
+    if git::status(&ctx.config_dir)?.changed != 0 {
+        return Ok(GitFetch::Skipped(
+            "the config repo has uncommitted changes".into(),
+        ));
+    }
+    ctx.progress("Pulling config repo for enrollment requests…");
+    let previous = git::head_commit_opt(&ctx.config_dir);
+    let own_scaffold_pin = crate::trust::pin_covers_own_scaffold(ctx);
+    let pulled = match git::pull(&ctx.config_dir) {
+        Ok(pulled) => pulled,
+        Err(e) => return Ok(GitFetch::Skipped(e.to_string())),
+    };
+    let joined = matches!(pulled, git::Pulled::Joined { .. });
+    crate::trust::verify_pulled(ctx, previous.as_deref(), joined, false, own_scaffold_pin)?;
+    if ctx.governance_pending {
+        return Err(MusterError::Security(
+            "`muster approve` refused: the pulled repo holds a governance change that has not \
+             gathered enough admin signatures, and this machine keeps using the last accepted \
+             state. An admin reviews it with `muster trust cosign`"
+                .into(),
+        ));
+    }
+    Ok(GitFetch::Pulled)
 }
 
 /// The value of an assignment flag (`--role`, `--profile`, `--member`). The

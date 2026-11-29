@@ -397,7 +397,9 @@ fn check_config(ctx: &Context, initialized: bool) -> (Check, Option<Manifest>) {
             format!("no Muster configuration at {}", path.display()),
         )
         .with_path(path.display().to_string())
-        .with_suggestion("run `muster init` (new fleet) or `muster sync --remote <url> --pull` then `muster enroll` (join an existing fleet)");
+        .with_suggestion(
+            "run `muster init` (new fleet) or `muster join <url>` (join an existing fleet)",
+        );
         return (Check::new("config", vec![diag]), None);
     }
     match Manifest::load(&ctx.config_dir) {
@@ -444,7 +446,7 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
             Diagnostic::error("identity_missing", "this machine has no identity")
                 .with_path(identity.display().to_string())
                 .with_suggestion(
-                    "run `muster init` (new fleet) or `muster sync --remote <url> --pull` then `muster enroll` (join an existing fleet)",
+                    "run `muster init` (new fleet) or `muster join <url>` (join an existing fleet)",
                 ),
         );
     }

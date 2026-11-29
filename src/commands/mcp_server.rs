@@ -218,7 +218,12 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
             })
         })
         .collect();
-    Ok(json!({ "servers": servers }))
+    let result = json!({ "servers": servers });
+    Ok(super::text::human(
+        ctx,
+        result,
+        super::text::mcp_server_list,
+    ))
 }
 
 fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
