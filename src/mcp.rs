@@ -290,12 +290,12 @@ struct Server {
 
 /// Map an MCP client name to the adapter id its secrets are granted to.
 pub fn client_agent(name: &str) -> Option<&'static str> {
-    match name.to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => Some("claude"),
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "antigravity" | "agy" => Some("antigravity"),
-        _ => None,
+    if name.eq_ignore_ascii_case("codex-mcp-client") {
+        Some("codex")
+    } else if name.trim() == name {
+        crate::adapters::resolve_agent_id(name)
+    } else {
+        None
     }
 }
 
@@ -412,21 +412,25 @@ impl Server {
                 "{reference} may not be revealed over MCP; list it in muster.toml [mcp_server] reveal to allow it"
             )));
         }
-        let agent = *self.agent.borrow();
-        let granted = agent.is_some_and(|agent| {
-            SecretAccess::new(manifest.secrets.clone(), None).allows(agent, reference.as_str())
-        });
-        if granted {
-            Ok(())
-        } else {
-            Err(MusterError::Security(format!(
-                "{reference} may not be revealed to {} over MCP; add the agent to muster.toml \
-                 [secrets.\"{reference}\"] allow",
-                agent.map_or("an unidentified client".to_string(), |a| format!(
-                    "agent `{a}`"
-                ))
-            )))
+        let Some(agent) = *self.agent.borrow() else {
+            let client = self.first_client_name.borrow();
+            let client = client
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| "(no name received)".into(), |name| format!("{name:?}"));
+            return Err(MusterError::Security(format!(
+                "{reference} may not be revealed over MCP: unrecognized client {client}. Start \
+                 the server with `muster mcp --agent <id>` or run `muster mcp-server builtin --on` \
+                 and then `muster sync`."
+            )));
+        };
+        if !SecretAccess::new(manifest.secrets, None).allows(agent, reference.as_str()) {
+            return Err(MusterError::Security(format!(
+                "{reference} may not be revealed to agent `{agent}` over MCP; add the agent to \
+                 muster.toml [secrets.\"{reference}\"] allow"
+            )));
         }
+        Ok(())
     }
 }
 

@@ -1042,3 +1042,63 @@ fn unknown_agent_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown agent"));
 }
+
+#[test]
+fn secret_reveal_recognizes_real_client_names_and_reports_unknown_names() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", "dummy-not-a-secret");
+    let path = env.config_dir().join("muster.toml");
+    let mut manifest: toml::Value = toml::from_str(&manifest_text(&env)).unwrap();
+    let grants: toml::Value = toml::from_str(
+        r#"
+        [mcp_server]
+        reveal = ["native://ci/deploy_token"]
+        [secrets."native://ci/deploy_token"]
+        allow = ["codex", "pi", "hermes", "opencode"]
+        "#,
+    )
+    .unwrap();
+    let manifest_table = manifest.as_table_mut().unwrap();
+    manifest_table.insert("mcp_server".into(), grants["mcp_server"].clone());
+    manifest_table.insert("secrets".into(), grants["secrets"].clone());
+    std::fs::write(path, toml::to_string_pretty(&manifest).unwrap()).unwrap();
+    env.run(&["trust", "resign", "--yes"]).assert().success();
+
+    for client in [
+        "codex-mcp-client",
+        "pi",
+        "hermes",
+        "pi-coding-agent",
+        "open-code",
+    ] {
+        let mut server = McpServer::spawn(&env);
+        server.initialize_as(client);
+        let response = server.call_tool(
+            2,
+            "secret_reveal",
+            json!({"reference": "native://ci/deploy_token"}),
+        );
+        server.shutdown();
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["ok"], true, "{client}: {envelope}");
+        assert_eq!(envelope["result"], "dummy-not-a-secret");
+    }
+    for client in ["not-codex", " codex"] {
+        let mut server = McpServer::spawn(&env);
+        server.initialize_as(client);
+        let response = server.call_tool(
+            2,
+            "secret_reveal",
+            json!({"reference": "native://ci/deploy_token"}),
+        );
+        server.shutdown();
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["ok"], false, "{client}");
+        let message = envelope["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains(client) && message.contains("--agent"),
+            "{message}"
+        );
+    }
+}
