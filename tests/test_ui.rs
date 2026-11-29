@@ -6,6 +6,28 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// tiny_http switches to chunked transfer encoding for bodies over 32 KiB.
+fn decode_chunked(raw: &str) -> String {
+    let mut rest = raw.as_bytes();
+    let mut body = Vec::new();
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size line");
+        let size_line = std::str::from_utf8(&rest[..line_end]).unwrap();
+        let size_hex = size_line.split(';').next().unwrap().trim();
+        let size = usize::from_str_radix(size_hex, 16).expect("hex chunk size");
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        body.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+    String::from_utf8(body).expect("UTF-8 body")
+}
+
 struct Ui {
     child: Child,
     token: String,
@@ -14,6 +36,8 @@ struct Ui {
 
 impl Ui {
     fn start(env: &support::MusterEnv) -> Self {
+        // Doctor probes agents on PATH; use only this simulated machine's executables.
+        env.link_system_exe("git");
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("muster"));
         command
             .args(["ui", "--no-open", "--port", "0"])
@@ -22,14 +46,7 @@ impl Ui {
             .env("XDG_STATE_HOME", env.home.path().join(".local/state"))
             .env("XDG_DATA_HOME", env.home.path().join(".local/share"))
             .env("XDG_CACHE_HOME", env.home.path().join(".cache"))
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    env.bin.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
+            .env("PATH", &env.bin)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -105,11 +122,38 @@ impl Ui {
             .unwrap()
             .parse()
             .unwrap();
-        (status, head.to_string(), content.to_string())
+        let chunked = head.lines().any(|line| {
+            line.to_ascii_lowercase()
+                .replace(' ', "")
+                .starts_with("transfer-encoding:chunked")
+        });
+        let content = if chunked {
+            decode_chunked(content)
+        } else {
+            content.to_string()
+        };
+        (status, head.to_string(), content)
     }
 
     fn authorized(&mut self, path: &str) -> (u16, String, String) {
         self.request("GET", &format!("{path}?token={}", self.token), None, None)
+    }
+
+    /// Consume the one-time token and return the session cookie for later calls.
+    fn session(&mut self) -> String {
+        let (_, headers, _) = self.authorized("/");
+        headers
+            .lines()
+            .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("session cookie")
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
     }
 }
 
@@ -200,6 +244,44 @@ fn ui_status_api_matches_cli_status() {
 }
 
 #[test]
+fn ui_effective_api_matches_cli_effective() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (_, cli) = env.run_json(&["--format", "json", "effective"]);
+    let mut ui = Ui::start(&env);
+    let (status, _, body) = ui.authorized("/api/effective");
+    assert_eq!(status, 200);
+    let api: Value = serde_json::from_str(&body).expect("effective API JSON");
+    assert_eq!(api["result"], *cli.result());
+}
+
+#[test]
+fn ui_doctor_uses_only_the_simulated_machine_path() {
+    let env = support::MusterEnv::new();
+    env.link_system_exe("git");
+    env.fake_exe("claude", "echo '2.1.0 (Claude Code)'");
+    env.run_isolated(&["--yes", "init"]).assert().success();
+
+    let mut ui = Ui::start(&env);
+    let (status, _, body) = ui.authorized("/api/doctor");
+    assert_eq!(status, 200);
+    let api: Value = serde_json::from_str(&body).expect("doctor API JSON");
+    let diagnostics = api["diagnostics"].as_array().unwrap();
+    for agent in ["codex", "opencode", "antigravity"] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d["code"] == "missing_binary" && d["path"] == agent),
+            "{agent} is absent from the simulated machine"
+        );
+    }
+    assert!(!diagnostics
+        .iter()
+        .any(|d| d["code"] == "missing_binary" && d["path"] == "claude"));
+    assert_eq!(api["ok"], true);
+}
+
+#[test]
 fn ui_secret_reveal_requires_confirmation_and_is_recorded() {
     let env = support::MusterEnv::new();
     env.run(&["--yes", "init"]).assert().success();
@@ -209,19 +291,7 @@ fn ui_secret_reveal_requires_confirmation_and_is_recorded() {
         .assert()
         .success();
     let mut ui = Ui::start(&env);
-    let (_, headers, _) = ui.authorized("/");
-    let cookie = headers
-        .lines()
-        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
-        .unwrap()
-        .split_once(':')
-        .unwrap()
-        .1
-        .trim()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
+    let cookie = ui.session();
     let (status, _, body) = ui.request(
         "POST",
         "/api/secret/reveal",
@@ -247,6 +317,145 @@ fn ui_secret_reveal_requires_confirmation_and_is_recorded() {
         history.contains("reveal") || history.contains("secret"),
         "reveal must appear in history"
     );
+}
+
+#[test]
+fn ui_secret_reveal_rejects_env_scheme() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request(
+        "POST",
+        "/api/secret/reveal",
+        Some(&cookie),
+        Some(r#"{"name":"env://PATH","confirm":true}"#),
+    );
+    assert_eq!(status, 400);
+    assert!(body.contains("cannot reveal"));
+}
+
+#[test]
+fn web_reject_routes_remove_pending_requests_with_session_cookie() {
+    let owner = support::MusterEnv::new();
+    let joiner = support::MusterEnv::new();
+    owner
+        .run(&["--yes", "init", "--machine", "owner-laptop"])
+        .assert()
+        .success();
+    let config = owner.config_dir();
+    let config_str = config.to_str().unwrap();
+    // A pending machine enrollment request, written through the shared repo.
+    joiner
+        .run(&[
+            "--format",
+            "json",
+            "--config",
+            config_str,
+            "enroll",
+            "--name",
+            "web-laptop",
+        ])
+        .assert()
+        .success();
+    // A pending member invitation.
+    owner
+        .run(&[
+            "--format", "json", "--config", config_str, "member", "add", "webbie",
+        ])
+        .assert()
+        .success();
+    assert!(config.join("enroll/web-laptop.toml").exists());
+
+    let mut ui = Ui::start(&owner);
+    let cookie = ui.session();
+
+    // Without confirm the write is refused.
+    let (status, _, _) = ui.request(
+        "POST",
+        "/api/member/reject",
+        Some(&cookie),
+        Some(r#"{"name":"webbie"}"#),
+    );
+    assert_eq!(status, 400);
+    let (status, _, body) = ui.request(
+        "POST",
+        "/api/member/reject",
+        Some(&cookie),
+        Some(r#"{"name":"webbie","confirm":true}"#),
+    );
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_str(&body).expect("member reject JSON");
+    assert_eq!(response["result"]["rejected"], "webbie", "{response}");
+    assert_eq!(response["result"]["kind"], "member", "{response}");
+    assert!(
+        response["cli"].as_str().unwrap().contains("member reject"),
+        "{response}"
+    );
+
+    let (status, _, body) = ui.request(
+        "POST",
+        "/api/reject",
+        Some(&cookie),
+        Some(r#"{"name":"web-laptop","confirm":true}"#),
+    );
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_str(&body).expect("machine reject JSON");
+    assert_eq!(response["result"]["rejected"], "web-laptop", "{response}");
+    assert_eq!(response["result"]["kind"], "machine", "{response}");
+    assert!(
+        response["cli"].as_str().unwrap().contains("muster reject"),
+        "{response}"
+    );
+    assert!(!config.join("enroll/web-laptop.toml").exists());
+
+    let (_, members) = owner.run_json(&["--format", "json", "member", "list"]);
+    assert!(
+        !members.raw.to_string().contains("webbie"),
+        "{}",
+        members.raw
+    );
+}
+
+#[test]
+fn ui_machines_api_lists_pending_enrollment_requests_for_the_panel() {
+    let owner = support::MusterEnv::new();
+    let joiner = support::MusterEnv::new();
+    owner
+        .run(&["--yes", "init", "--machine", "owner-laptop"])
+        .assert()
+        .success();
+    let config = owner.config_dir();
+    let config_str = config.to_str().unwrap();
+    joiner
+        .run(&[
+            "--format",
+            "json",
+            "--config",
+            config_str,
+            "enroll",
+            "--name",
+            "ui-pending-laptop",
+        ])
+        .assert()
+        .success();
+
+    let mut ui = Ui::start(&owner);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request("GET", "/api/machines", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let api: Value = serde_json::from_str(&body).expect("machines API JSON");
+    let pending = api["result"]["pending"]
+        .as_array()
+        .expect("the machines route must serve a pending array");
+    let entry = pending
+        .iter()
+        .find(|p| p["name"] == "ui-pending-laptop")
+        .expect("the pending machine request must be served to the UI");
+    assert_eq!(entry["approvals_received"], 0, "{entry}");
+    assert_eq!(entry["approvals_required"], 1, "{entry}");
+    assert!(entry["platform"].as_str().is_some(), "{entry}");
+    assert!(entry["version"].as_str().is_some(), "{entry}");
 }
 
 #[test]
@@ -306,4 +515,1634 @@ fn ui_dashboard_smoke_and_color_scheme_support() {
         css.contains("prefers-color-scheme"),
         "CSS must support light/dark system theme"
     );
+}
+
+#[test]
+fn web_secret_add_and_rotate_encrypt_values_and_do_not_leak() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let payload =
+        serde_json::json!({"path":"web/token", "value":"web-sentinel-initial", "confirm":true})
+            .to_string();
+    assert_eq!(
+        ui.request("POST", "/api/secret/add", None, Some(&payload))
+            .0,
+        401
+    );
+    let (_, headers, _) = ui.authorized("/");
+    let cookie = headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    for (action, value) in [
+        ("add", "web-sentinel-initial"),
+        ("rotate", "web-sentinel-rotated"),
+    ] {
+        let path = format!("/api/secret/{action}");
+        let unconfirmed = serde_json::json!({"path":"web/token", "value":value}).to_string();
+        let (status, _, response) = ui.request("POST", &path, Some(&cookie), Some(&unconfirmed));
+        assert_eq!(status, 400);
+        assert!(!response.contains(value));
+        let payload =
+            serde_json::json!({"path":"web/token", "value":value, "confirm":true}).to_string();
+        let (status, _, response) = ui.request("POST", &path, Some(&cookie), Some(&payload));
+        assert_eq!(status, 200);
+        assert!(!response.contains(value));
+        let response: Value = serde_json::from_str(&response).unwrap();
+        assert!(response["cli"].as_str().unwrap().contains("--value-stdin"));
+        let (output, revealed) = env.run_json(&[
+            "--format",
+            "json",
+            "--yes",
+            "secret",
+            "get",
+            "native://web/token",
+            "--reveal",
+        ]);
+        assert!(output.status.success());
+        assert!(revealed
+            .result()
+            .as_str()
+            .is_some_and(|actual| actual == value));
+        let encrypted = std::fs::read(env.config_dir().join("vault/web.age")).unwrap();
+        assert!(!String::from_utf8_lossy(&encrypted).contains(value));
+        let (_, _, history) = ui.request("GET", "/api/history", Some(&cookie), None);
+        assert!(!history.contains(value));
+        assert!(history.contains(&format!("secret.{action}")));
+        let audit =
+            std::fs::read_to_string(env.path().join(".local/state/muster/history.jsonl")).unwrap();
+        assert!(!audit.contains(value));
+    }
+}
+
+#[test]
+fn web_secret_writes_reject_stdin_and_oversize_bodies() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let (_, headers, html) = ui.authorized("/");
+    assert!(html.contains("type=\"password\" autocomplete=\"new-password\""));
+    let cookie = headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = serde_json::json!({"name":"token", "group":"web", "value":"test-input", "value-stdin":true, "confirm":true}).to_string();
+    assert_eq!(
+        ui.request("POST", "/api/secret/add", Some(&cookie), Some(&body))
+            .0,
+        400
+    );
+    let body =
+        serde_json::json!({"name":"token", "group":"web", "value":"test-input", "confirm":true})
+            .to_string();
+    assert_eq!(
+        ui.request("POST", "/api/secret/add", Some(&cookie), Some(&body))
+            .0,
+        200
+    );
+    let body = serde_json::json!({"path":"web/token", "value":"x".repeat(65536), "confirm":true})
+        .to_string();
+    assert_eq!(
+        ui.request("POST", "/api/secret/rotate", Some(&cookie), Some(&body))
+            .0,
+        413
+    );
+    assert_eq!(
+        ui.request("GET", "/api/secret/add", Some(&cookie), None).0,
+        405
+    );
+}
+
+// Shared helpers for the edit-route tests below.
+fn ui_session_cookie(ui: &mut Ui) -> String {
+    let (_, headers, _) = ui.authorized("/");
+    headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+fn ui_post(ui: &mut Ui, cookie: &str, path: &str, body: &Value) -> (u16, Value) {
+    let (status, _, content) = ui.request("POST", path, Some(cookie), Some(&body.to_string()));
+    let json: Value = serde_json::from_str(&content).unwrap_or(Value::Null);
+    (status, json)
+}
+
+#[test]
+fn web_profile_edit_previews_diff_then_saves_and_removes() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let manifest = || std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
+    let profile_toml = "[agents.models]\nclaude = \"sonnet\"\n\n[mcp.docs]\nurl = \"https://docs.example/mcp\"\n[mcp.docs.headers]\nAuthorization = \"native://app/docs-token\"\n";
+
+    // Unknown profile: the show route answers 400 until it exists.
+    assert_eq!(
+        ui.request(
+            "GET",
+            "/api/profile?name=dev&toml=true",
+            Some(&cookie),
+            None
+        )
+        .0,
+        400
+    );
+
+    // Preview: dry run returns a diff and writes nothing.
+    let before = manifest();
+    let (status, preview) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/profile/set",
+        &serde_json::json!({"name": "dev", "toml": profile_toml, "dry_run": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert!(preview["result"]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("+[agents.models]"));
+    assert!(preview["cli"]
+        .as_str()
+        .unwrap()
+        .contains("muster profile set dev"));
+    assert!(preview["cli"].as_str().unwrap().contains("--dry-run"));
+    assert_eq!(manifest(), before, "preview must not write");
+
+    // Saving needs confirm: true, like the CLI needs --yes.
+    let (status, refused) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/profile/set",
+        &serde_json::json!({"name": "dev", "toml": profile_toml}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(manifest(), before, "unconfirmed save must not write");
+
+    // Save: applies after confirmation.
+    let (status, saved) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/profile/set",
+        &serde_json::json!({"name": "dev", "toml": profile_toml, "confirm": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(saved["ok"], true, "{saved}");
+    let after = manifest();
+    assert!(after.contains("[profiles.dev"), "{after}");
+    // Secret references are stored as references, verbatim.
+    assert!(after.contains("native://app/docs-token"), "{after}");
+
+    // The edit form loads the profile back as TOML.
+    let (status, _, shown) = ui.request(
+        "GET",
+        "/api/profile?name=dev&toml=true",
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(status, 200);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    assert!(shown["result"]["toml"].as_str().unwrap().contains("sonnet"));
+    let (_, _, list) = ui.request("GET", "/api/profiles", Some(&cookie), None);
+    assert!(list.contains("dev"));
+
+    // Missing parameters are usage errors (exit 2 → 400).
+    let (status, _) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/profile/set",
+        &serde_json::json!({"toml": "x = 1\n"}),
+    );
+    assert_eq!(status, 400);
+
+    // Removal needs the confirmation flag, like the CLI needs --yes.
+    let (status, _) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/profile/rm",
+        &serde_json::json!({"name": "dev"}),
+    );
+    assert_eq!(status, 400);
+    let (status, removed) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/profile/rm",
+        &serde_json::json!({"name": "dev", "confirm": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(removed["result"]["removed"], "dev");
+    assert!(!manifest().contains("[profiles.dev"));
+}
+
+#[test]
+fn web_mcp_server_routes_add_list_and_rm() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let manifest = || std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
+
+    let (status, _, empty) = ui.request("GET", "/api/mcp-servers", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let empty: Value = serde_json::from_str(&empty).unwrap();
+    assert_eq!(empty["result"]["servers"].as_array().unwrap().len(), 0);
+
+    // Preview first: a dry run with a diff and no write.
+    let before = manifest();
+    let (status, preview) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/mcp-server/add",
+        &serde_json::json!({"name": "context", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-context"], "env": ["API_KEY=native://app/api-key"], "dry_run": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert!(preview["result"]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("+command = \"npx\""));
+    assert_eq!(manifest(), before, "preview must not write");
+
+    // Saving needs confirm: true, like the CLI needs --yes.
+    let (status, refused) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/mcp-server/add",
+        &serde_json::json!({"name": "context", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-context"], "env": ["API_KEY=native://app/api-key"]}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(manifest(), before, "unconfirmed save must not write");
+
+    let (status, saved) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/mcp-server/add",
+        &serde_json::json!({"name": "context", "command": "npx", "args": ["-y", "@modelcontextprotocol/server-context"], "env": ["API_KEY=native://app/api-key"], "confirm": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert!(saved["cli"]
+        .as_str()
+        .unwrap()
+        .contains("muster mcp-server add context"));
+    let after = manifest();
+    assert!(after.contains("[mcp.context]"), "{after}");
+    assert!(
+        after.contains("API_KEY = \"native://app/api-key\""),
+        "{after}"
+    );
+
+    let (status, _, listed) = ui.request("GET", "/api/mcp-servers", Some(&cookie), None);
+    assert_eq!(status, 200);
+    assert!(listed.contains("context"));
+    assert!(listed.contains("stdio"));
+
+    // Wrong method and invalid server definitions fail cleanly.
+    assert_eq!(
+        ui.request("GET", "/api/mcp-server/add", Some(&cookie), None)
+            .0,
+        405
+    );
+    let (status, _) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/mcp-server/add",
+        &serde_json::json!({"name": "broken", "confirm": true}),
+    );
+    assert_eq!(status, 422, "neither command nor url is a config error");
+
+    // Removal mirrors the CLI: confirm required, then gone.
+    let (status, _) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/mcp-server/rm",
+        &serde_json::json!({"name": "context"}),
+    );
+    assert_eq!(status, 400);
+    let (status, removed) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/mcp-server/rm",
+        &serde_json::json!({"name": "context", "confirm": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(removed["result"]["removed"], "context");
+    assert!(!manifest().contains("[mcp.context]"));
+}
+
+#[test]
+fn web_schedule_routes_report_enable_and_disable() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+
+    let (status, _, status_body) = ui.request("GET", "/api/schedule", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let status_json: Value = serde_json::from_str(&status_body).unwrap();
+    assert_eq!(status_json["result"]["enabled"], false);
+
+    // The manual backend is deterministic in tests (no systemd or launchd).
+    // Applying needs confirm, like the CLI needs --yes.
+    let (status, refused) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/schedule/enable",
+        &serde_json::json!({"interval": 30, "backend": "manual"}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    let (status, enabled) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/schedule/enable",
+        &serde_json::json!({"interval": 30, "backend": "manual", "confirm": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(enabled["ok"], true, "{enabled}");
+    assert_eq!(enabled["result"]["backend"], "manual");
+    assert!(enabled["cli"]
+        .as_str()
+        .unwrap()
+        .contains("muster schedule enable"));
+
+    let (status, disabled) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/schedule/disable",
+        &serde_json::json!({"confirm": true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(disabled["ok"], true, "{disabled}");
+    let (_, _, status_body) = ui.request("GET", "/api/schedule", Some(&cookie), None);
+    let status_json: Value = serde_json::from_str(&status_body).unwrap();
+    assert_eq!(status_json["result"]["enabled"], false);
+}
+
+#[test]
+fn web_profile_set_rejects_from_file_in_both_spellings() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let manifest = || std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
+    let before = manifest();
+
+    // A local file an attacker would like the panel to read for them.
+    let outside = env.path().join("outside.toml");
+    std::fs::write(&outside, "[agents]\nenabled = [\"claude\"]\n").unwrap();
+
+    // The route takes inline `toml` text only: both `from-file` and the
+    // normalized `from_file` spelling are unknown parameters (400), whatever
+    // the body's `confirm` says, and the file is never read.
+    for key in ["from-file", "from_file"] {
+        let body = serde_json::json!({
+            "name": "dev",
+            key: outside.to_str().unwrap(),
+            "confirm": true,
+        });
+        let (status, reply) = ui_post(&mut ui, &cookie, "/api/profile/set", &body);
+        assert_eq!(status, 400, "{key}: {reply}");
+        assert!(
+            !reply.to_string().contains("claude"),
+            "{key} leaked file content: {reply}"
+        );
+        assert_eq!(manifest(), before, "{key} must not write");
+    }
+
+    // The same file through the CLI keeps working.
+    let (out, set) = env.run_json(&[
+        "--format",
+        "json",
+        "--yes",
+        "profile",
+        "set",
+        "dev",
+        "--from-file",
+        outside.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", set.raw);
+    assert!(manifest().contains("[profiles.dev"), "{}", manifest());
+}
+
+#[test]
+fn web_mcp_server_edit_of_unchanged_values_round_trips_to_an_empty_diff() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let manifest = || std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
+
+    // Values that comma-splitting used to corrupt.
+    let body = serde_json::json!({
+        "name": "context",
+        "command": "npx",
+        "args": ["-y", "--cache=/tmp/a,b", "@modelcontextprotocol/server-context"],
+        "env": ["MSG=hello, world", "API_KEY=native://app/api-key"],
+        "confirm": true,
+    });
+    let (status, saved) = ui_post(&mut ui, &cookie, "/api/mcp-server/add", &body);
+    assert_eq!(status, 200, "{saved}");
+    let stored = manifest();
+
+    // The edit form loads the server back (what the panel puts in the form).
+    let (status, _, listed) = ui.request("GET", "/api/mcp-servers", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    let server = &listed["result"]["servers"][0];
+    assert_eq!(server["name"], "context");
+    assert_eq!(server["server"]["env"]["MSG"], "hello, world");
+    assert_eq!(server["server"]["args"][1], "--cache=/tmp/a,b");
+
+    // Re-adding exactly the shown values (the edit→save flow) must be a
+    // no-op: an empty diff and a byte-identical manifest.
+    let again = serde_json::json!({
+        "name": server["name"],
+        "command": server["server"]["command"],
+        "args": server["server"]["args"],
+        "env": server["server"]["env"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        "dry_run": true,
+    });
+    let (status, preview) = ui_post(&mut ui, &cookie, "/api/mcp-server/add", &again);
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["ok"], true, "{preview}");
+    assert_eq!(preview["result"]["diff"], "", "unchanged edit → empty diff");
+    let mut apply = again;
+    apply["dry_run"] = Value::Bool(false);
+    apply["confirm"] = Value::Bool(true);
+    let (status, applied) = ui_post(&mut ui, &cookie, "/api/mcp-server/add", &apply);
+    assert_eq!(status, 200, "{applied}");
+    assert_eq!(
+        manifest(),
+        stored,
+        "saving an unchanged server must not touch the manifest"
+    );
+}
+
+#[test]
+fn ui_frontend_assets_render_deep_flatten_and_navigation_guard() {
+    let env = support::MusterEnv::new();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let (status, _, js) = ui.request("GET", "/app.js", Some(&cookie), None);
+    assert_eq!(status, 200);
+    assert!(
+        js.contains(".flat(Infinity)"),
+        "render() must deeply flatten blocks with flat(Infinity) so nested arrays do not stringify as [object ...]"
+    );
+    assert!(
+        js.contains("flatMap"),
+        "profiles() must build planBlocks flat"
+    );
+    assert!(
+        js.contains("navToken"),
+        "app.js must track navigation token to guard against tab-switch races"
+    );
+    assert!(
+        js.contains("token !== navToken"),
+        "show() and view renderers must guard with token !== navToken before rendering"
+    );
+}
+
+#[test]
+fn web_provider_routes_add_select_list_remove_but_do_not_launch_login() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let (status, added) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/provider/add",
+        &serde_json::json!({"id":"gateway","kind":"anthropic","base-url":"https://example.invalid","default-model":"example","key":"env://EXAMPLE_KEY","confirm":true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(added["ok"], true);
+    let (status, selected) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/provider/use",
+        &serde_json::json!({"id":"gateway","agent":"claude","confirm":true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(selected["result"]["agent"], "claude");
+    let (status, _, listed) = ui.request("GET", "/api/providers", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["result"]["providers"][0]["key"], "env://EXAMPLE_KEY");
+    assert_eq!(
+        listed["result"]["providers"][0]["selected_agents"],
+        serde_json::json!(["claude"])
+    );
+    let (status, _) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/provider/login",
+        &serde_json::json!({"id":"claude","confirm":true}),
+    );
+    assert_eq!(status, 404);
+    let (status, removed) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/provider/rm",
+        &serde_json::json!({"id":"gateway","confirm":true}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(removed["result"]["removed"], "gateway");
+    let (_, _, listed) = ui.request("GET", "/api/providers", Some(&cookie), None);
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["result"]["providers"], serde_json::json!([]));
+}
+
+#[test]
+fn secret_approval_requires_a_human_and_leases_expire_and_revoke() {
+    use serde_json::json;
+    let env = support::MusterEnv::new();
+    env.run(&["init", "--yes"]).assert().success();
+    let value = "lease-test-private-value";
+    env.run(&["secret", "add", "app/key", "--value-stdin"])
+        .write_stdin(value)
+        .assert()
+        .success();
+    let manifest = env.config_dir().join("muster.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[secrets.'native://app/key']\nallow = ['claude']\napproval = 'each'\napproval_ttl = '15m'\n");
+    std::fs::write(&manifest, &text).unwrap();
+    env.run(&["trust", "resign", "--yes"]).assert().success();
+    let state = env.path().join(".local/state/muster");
+    let store_path = state.join("secret-leases.json");
+    let reveal = [
+        "secret",
+        "get",
+        "native://app/key",
+        "--agent",
+        "claude",
+        "--reveal",
+        "--yes",
+        "--format",
+        "json",
+    ];
+    for _ in 0..2 {
+        let (out, envelope) = env.run_json(&reveal);
+        assert_eq!(out.status.code(), Some(5));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(value));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(value));
+        assert!(envelope
+            .diagnostics()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "secret_approval_required"
+                && d["suggestion"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("muster secret approve ")));
+    }
+    let (_, requests) = env.run_json(&["secret", "requests", "--format", "json"]);
+    assert_eq!(requests.result().as_array().unwrap().len(), 1);
+    let first = requests.result()[0]["id"].as_str().unwrap();
+    env.run(&["secret", "approve", first, "--yes"])
+        .assert()
+        .code(5);
+    let denied = env
+        .run(&[
+            "secret",
+            "get",
+            "native://app/key",
+            "--agent",
+            "codex",
+            "--reveal",
+            "--yes",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(denied.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&denied.stdout).contains("secret_not_allowed_for_agent"));
+    assert!(!String::from_utf8_lossy(&denied.stdout).contains(value));
+
+    let mut ui = Ui::start(&env);
+    let payload = json!({"id": first, "confirm": true}).to_string();
+    assert_eq!(
+        ui.request("POST", "/api/secret/approve", None, Some(&payload))
+            .0,
+        401
+    );
+    let cookie = ui.session();
+    let unconfirmed = json!({"id": first}).to_string();
+    assert_ne!(
+        ui.request(
+            "POST",
+            "/api/secret/approve",
+            Some(&cookie),
+            Some(&unconfirmed)
+        )
+        .0,
+        200
+    );
+    let too_long = json!({"id": first, "ttl":"25h", "confirm":true}).to_string();
+    assert_ne!(
+        ui.request(
+            "POST",
+            "/api/secret/approve",
+            Some(&cookie),
+            Some(&too_long)
+        )
+        .0,
+        200
+    );
+    for cycle in 0..3 {
+        let (_, _, body) = ui.request("GET", "/api/secret/requests", Some(&cookie), None);
+        let pending: Value = serde_json::from_str(&body).unwrap();
+        let id = pending["result"][0]["id"].as_str().unwrap();
+        let payload = json!({"id":id, "confirm":true}).to_string();
+        let (status, _, body) =
+            ui.request("POST", "/api/secret/approve", Some(&cookie), Some(&payload));
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains(value));
+        let approved: Value = serde_json::from_str(&body).unwrap();
+        let lease_id = approved["result"]["id"].as_str().unwrap();
+        let (out, envelope) = env.run_json(&reveal);
+        assert!(out.status.success(), "{}", envelope.raw);
+        assert_eq!(envelope.result(), value);
+        let stored = std::fs::read_to_string(&store_path).unwrap();
+        assert!(!stored.contains(value));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&store_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        if cycle == 0 {
+            std::fs::write(&manifest, text.replace("allow = ['claude']", "allow = []")).unwrap();
+            env.run(&["trust", "resign", "--yes"]).assert().success();
+            let (out, envelope) = env.run_json(&reveal);
+            assert_eq!(out.status.code(), Some(5));
+            assert!(envelope
+                .diagnostics()
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "secret_not_allowed_for_agent"));
+            std::fs::write(&manifest, &text).unwrap();
+            env.run(&["trust", "resign", "--yes"]).assert().success();
+            let mut data: Value = serde_json::from_str(&stored).unwrap();
+            data["leases"][0]["expires_at"] = json!(1);
+            std::fs::write(&store_path, data.to_string()).unwrap();
+        } else if cycle == 1 {
+            env.run(&["secret", "revoke", lease_id, "--yes"])
+                .assert()
+                .success();
+        } else {
+            let payload = json!({"all":true, "confirm":true}).to_string();
+            let (status, _, body) =
+                ui.request("POST", "/api/secret/revoke", Some(&cookie), Some(&payload));
+            assert_eq!(status, 200, "{body}");
+        }
+        let (out, envelope) = env.run_json(&reveal);
+        assert_eq!(out.status.code(), Some(5), "{}", envelope.raw);
+    }
+    let (_, pending) = env.run_json(&["secret", "requests", "--format", "json"]);
+    let id = pending.result()[0]["id"].as_str().unwrap();
+    let payload = json!({"id": id, "confirm": true}).to_string();
+    assert_eq!(
+        ui.request("POST", "/api/secret/deny", Some(&cookie), Some(&payload))
+            .0,
+        200
+    );
+    let (_, requests) = env.run_json(&["secret", "requests", "--format", "json"]);
+    assert_eq!(requests.result(), &json!([]));
+    // `--yes` alone never satisfies a per-use approval policy: an unnamed
+    // caller is refused instead of bypassing the lease.
+    let bare = env
+        .run(&["secret", "get", "native://app/key", "--reveal", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(bare.status.code(), Some(5));
+    assert!(!String::from_utf8_lossy(&bare.stdout).contains(value));
+    let events = muster::audit::events(&state).unwrap();
+    for action in [
+        "secret.request",
+        "secret.approve",
+        "secret.reveal",
+        "secret.revoke",
+        "secret.deny",
+    ] {
+        let matching: Vec<_> = events.iter().filter(|e| e["action"] == action).collect();
+        assert!(!matching.is_empty(), "missing {action}");
+        assert!(matching.iter().all(|e| e["actor"].is_string()));
+    }
+    assert!(events
+        .iter()
+        .any(|e| e["action"] == "secret.request" && e["actor"] == "claude"));
+    assert!(events
+        .iter()
+        .any(|e| e["action"] == "secret.reveal" && e["actor"] == "claude"));
+    assert!(!serde_json::to_string(&events).unwrap().contains(value));
+}
+
+#[test]
+fn ui_why_api_matches_cli() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    std::fs::write(env.config_dir().join("AGENTS.md"), "Searchable rule\n").unwrap();
+    let (_, cli) = env.run_json(&["--format", "json", "why", "Searchable"]);
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request("GET", "/api/why?text=Searchable", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let api: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(api["result"], *cli.result());
+}
+
+#[test]
+fn web_toggle_routes_match_cli() {
+    let env = support::MusterEnv::new();
+    std::fs::create_dir_all(env.config_dir()).unwrap();
+    std::fs::write(env.config_dir().join("muster.toml"), "version = 1\n").unwrap();
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let manifest = || std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
+
+    // Unconfirmed calls are refused like the CLI without --yes, and write nothing.
+    let before = manifest();
+    for path in ["/api/disable", "/api/enable"] {
+        let (status, body) = ui_post(
+            &mut ui,
+            &cookie,
+            path,
+            &serde_json::json!({"item":"skill:pdf"}),
+        );
+        assert_eq!(status, 400, "{path}: {body}");
+        assert_eq!(
+            manifest(),
+            before,
+            "{path}: unconfirmed toggle must not write"
+        );
+    }
+    // `project` is not accepted: the panel may not toggle arbitrary paths.
+    let (status, body) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/disable",
+        &serde_json::json!({"item":"skill:pdf", "project":"/tmp", "confirm":true}),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["diagnostics"]
+            .to_string()
+            .contains("unknown parameter"),
+        "{body}"
+    );
+    assert_eq!(manifest(), before, "project must stay hidden");
+
+    let (status, body) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/disable",
+        &serde_json::json!({"item":"skill:pdf", "confirm":true}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["action"], "disable");
+    let (status, body) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/enable",
+        &serde_json::json!({"item":"skill:pdf", "confirm":true}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["action"], "enable");
+}
+
+#[test]
+fn usage_api_matches_cli() {
+    let env = support::MusterEnv::new();
+    let dir = env.path().join(".claude/projects/example");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("session.jsonl"), "{\"type\":\"assistant\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"sessionId\":\"session\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Skill\",\"input\":{\"skill\":\"review\"}}]}}\n").unwrap();
+    let (_, cli) = env.run_json(&["--format", "json", "usage"]);
+    assert_eq!(cli.result()["items"][0]["name"], "review");
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request("GET", "/api/usage", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["result"], *cli.result());
+}
+
+#[test]
+fn usage_api_rejects_project_and_max_file_bytes() {
+    let env = support::MusterEnv::new();
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    for query in ["project=/tmp", "max-file-bytes=1"] {
+        let (status, _, body) =
+            ui.request("GET", &format!("/api/usage?{query}"), Some(&cookie), None);
+        assert_eq!(status, 400, "{query}: {body}");
+        assert!(body.contains("unknown parameter"), "{query}: {body}");
+    }
+}
+
+#[test]
+fn ui_sessions_persist_across_restarts_on_the_same_port() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request("GET", "/api/status", Some(&cookie), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"ok\":true"));
+
+    let port: u16 = ui.address.split(':').nth(1).unwrap().parse().unwrap();
+    let _ = ui.child.kill();
+    let _ = ui.child.wait();
+
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("muster"));
+    command
+        .args(["ui", "--no-open", "--port", &port.to_string()])
+        .env("HOME", env.home.path())
+        .env("XDG_CONFIG_HOME", env.home.path().join(".config"))
+        .env("XDG_STATE_HOME", env.home.path().join(".local/state"))
+        .env("XDG_DATA_HOME", env.home.path().join(".local/share"))
+        .env("XDG_CACHE_HOME", env.home.path().join(".cache"))
+        .env("PATH", &env.bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, _) in std::env::vars() {
+        if key.starts_with("MUSTER_") {
+            command.env_remove(key);
+        }
+    }
+    let mut child = command.spawn().expect("restart muster ui");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read startup line");
+
+    let mut restarted = Ui {
+        child,
+        token: String::new(),
+        address: format!("127.0.0.1:{port}"),
+    };
+    let (status, _, body) = restarted.request("GET", "/api/status", Some(&cookie), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"ok\":true"));
+}
+
+#[test]
+fn ui_second_invocation_hands_off_fresh_login_to_running_server() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&env);
+    let port: u16 = ui.address.split(':').nth(1).unwrap().parse().unwrap();
+
+    let mut second = Command::new(assert_cmd::cargo::cargo_bin("muster"));
+    second
+        .args(["ui", "--no-open", "--port", &port.to_string()])
+        .env("HOME", env.home.path())
+        .env("XDG_CONFIG_HOME", env.home.path().join(".config"))
+        .env("XDG_STATE_HOME", env.home.path().join(".local/state"))
+        .env("XDG_DATA_HOME", env.home.path().join(".local/share"))
+        .env("XDG_CACHE_HOME", env.home.path().join(".cache"))
+        .env("PATH", &env.bin);
+    for (key, _) in std::env::vars() {
+        if key.starts_with("MUSTER_") {
+            second.env_remove(key);
+        }
+    }
+    let output = second.output().expect("second invocation");
+    assert!(
+        output.status.success(),
+        "exit={:?}, stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let handed_token = stdout
+        .split("token=")
+        .nth(1)
+        .expect("URL token")
+        .trim()
+        .to_string();
+
+    let (status, headers, _) = ui.request("GET", &format!("/?token={handed_token}"), None, None);
+    assert_eq!(status, 200);
+    let cookie = headers
+        .lines()
+        .find(|h| h.to_ascii_lowercase().starts_with("set-cookie:"))
+        .expect("Set-Cookie header on handed-off login")
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let (status, _, body) = ui.request("GET", "/api/status", Some(&cookie), None);
+    assert_eq!(status, 200);
+    assert!(body.contains("\"ok\":true"));
+
+    let (status, _, _) = ui.request("GET", &format!("/?token={handed_token}"), None, None);
+    assert_eq!(status, 401);
+}
+
+#[test]
+fn web_skill_file_edit_and_pin_enforce_confirmation_and_confinement() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    env.run(&[
+        "--yes",
+        "skill",
+        "add",
+        "demo",
+        "--description",
+        "A demo skill",
+    ])
+    .assert()
+    .success();
+
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+
+    // List files
+    let (status, _, body) = ui.request("GET", "/api/skills/files?name=demo", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["result"]["name"], "demo");
+    assert_eq!(json["result"]["files"][0]["path"], "SKILL.md");
+
+    // Read SKILL.md
+    let (status, _, body) = ui.request(
+        "GET",
+        "/api/skills/file?name=demo&path=SKILL.md",
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(status, 200);
+    let json: Value = serde_json::from_str(&body).unwrap();
+    assert!(json["result"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("name: demo"));
+
+    // Traversal is blocked with 400, whether or not the target exists
+    for path in ["../../muster.toml", "../../nonexistent-file"] {
+        let (status, _, body) = ui.request(
+            "GET",
+            &format!("/api/skills/file?name=demo&path={path}"),
+            Some(&cookie),
+            None,
+        );
+        assert_eq!(status, 400, "{path}: {body}");
+        assert!(body.contains("path escapes the skill directory"), "{body}");
+    }
+
+    // Write without confirm is refused with 400
+    let (status, refused) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/file",
+        &serde_json::json!({
+            "name": "demo",
+            "path": "SKILL.md",
+            "content": "---\nname: demo\ndescription: Modified\n---\nbody\n",
+        }),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(refused["ok"], false);
+
+    // Write with confirm: true succeeds
+    let (status, written) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/file",
+        &serde_json::json!({
+            "name": "demo",
+            "path": "SKILL.md",
+            "content": "---\nname: demo\ndescription: Modified\n---\nbody\n",
+            "confirm": true,
+        }),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(written["ok"], true);
+
+    // Editing an own skill re-pins it, so it is not flagged modified
+    let (status, _, body) = ui.request("GET", "/api/skills", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let json: Value = serde_json::from_str(&body).unwrap();
+    let skill = json["result"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "demo")
+        .unwrap();
+    assert_eq!(skill["modified"], false);
+
+    // Pinning re-hashes and clears modified state
+    let (status, pinned) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/pin",
+        &serde_json::json!({ "name": "demo", "confirm": true }),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(pinned["ok"], true);
+
+    let (status, _, body) = ui.request("GET", "/api/skills", Some(&cookie), None);
+    assert_eq!(status, 200);
+    let json: Value = serde_json::from_str(&body).unwrap();
+    let skill = json["result"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "demo")
+        .unwrap();
+    assert_eq!(skill["modified"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn web_skill_files_reject_symlink_escapes_with_400() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    env.run(&["--yes", "skill", "add", "my-skill", "--description", "d"])
+        .assert()
+        .success();
+    let skills = env.config_dir().join("skills");
+    std::os::unix::fs::symlink("/", skills.join("esc")).unwrap();
+    std::os::unix::fs::symlink("/nonexistent", skills.join("my-skill/dangling")).unwrap();
+
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+
+    // A skill directory symlinked to `/` is refused on read and write.
+    let (status, _, body) = ui.request(
+        "GET",
+        "/api/skills/file?name=esc&path=etc/passwd",
+        Some(&cookie),
+        None,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("path escapes the skill directory"), "{body}");
+    let (status, refused) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/file",
+        &serde_json::json!({"name": "esc", "path": "tmp-muster-probe", "content": "x", "confirm": true}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert!(!std::path::Path::new("/tmp-muster-probe").exists());
+
+    // A dangling symlink inside a skill is never written through.
+    let (status, refused) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/file",
+        &serde_json::json!({"name": "my-skill", "path": "dangling", "content": "x", "confirm": true}),
+    );
+    assert_eq!(status, 400, "{refused}");
+    assert!(!std::path::Path::new("/nonexistent").exists());
+}
+
+#[test]
+fn web_skill_import_matches_cli_and_rejects_path_param() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+
+    let claude_skills = env.home.path().join(".claude/skills/local-tool");
+    std::fs::create_dir_all(&claude_skills).unwrap();
+    let skill_md = "---
+name: local-tool
+description: Test tool
+---
+Hello.
+";
+    std::fs::write(claude_skills.join("SKILL.md"), skill_md).unwrap();
+
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+
+    for key in ["path", "dir", "file", "source_path"] {
+        let (status, reply) = ui_post(
+            &mut ui,
+            &cookie,
+            "/api/skills/import",
+            &serde_json::json!({
+                "name": "local-tool",
+                key: "/etc/passwd",
+                "confirm": true,
+            }),
+        );
+        assert_eq!(status, 400, "{key}: {reply}");
+        assert!(
+            reply
+                .to_string()
+                .contains(&format!("unknown parameter '{key}'")),
+            "{key}: {reply}"
+        );
+    }
+
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/import",
+        &serde_json::json!({
+            "name": "local-tool",
+            "confirm": true,
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["result"]["name"], "local-tool");
+    assert_eq!(reply["result"]["origin"], "local");
+    assert!(
+        reply["cli"]
+            .as_str()
+            .is_some_and(|cli| cli.contains("muster skill import local-tool")),
+        "action response must include CLI equivalent: {reply}"
+    );
+
+    assert!(env.config_dir().join("skills/local-tool/SKILL.md").exists());
+}
+
+#[test]
+fn web_skill_import_all_and_auto_update_routes_match_cli() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let dir = env.home.path().join(".claude/skills/local-tool");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: local-tool\ndescription: Test tool\n---\nHello.\n",
+    )
+    .unwrap();
+
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/import",
+        &serde_json::json!({"all": true, "dry_run": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["result"]["imported"][0]["name"], "local-tool");
+    assert!(!env.config_dir().join("skills/local-tool").exists());
+
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/import",
+        &serde_json::json!({"all": true, "confirm": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply["cli"]
+            .as_str()
+            .is_some_and(|cli| cli.contains("muster skill import --all")),
+        "{reply}"
+    );
+    assert!(env.config_dir().join("skills/local-tool/SKILL.md").exists());
+
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/auto-update",
+        &serde_json::json!({"state": "on", "confirm": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["result"]["auto_update"], true);
+    assert!(
+        reply["cli"]
+            .as_str()
+            .is_some_and(|cli| cli.contains("muster skill auto-update on")),
+        "{reply}"
+    );
+    let manifest = std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
+    assert!(manifest.contains("auto_update = true"), "{manifest}");
+
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/skills/auto-update",
+        &serde_json::json!({"state": "off", "path": "/etc", "confirm": true}),
+    );
+    assert_eq!(status, 400, "{reply}");
+}
+
+#[test]
+fn ui_sync_on_first_use_surfaces_the_security_error_and_accepts_expect_signer() {
+    let remote_dir = tempfile::TempDir::new().unwrap();
+    let remote = remote_dir.path().join("central.git");
+    let git_ok = |args: &[&str]| {
+        assert!(Command::new("git").args(args).status().unwrap().success());
+    };
+    git_ok(&[
+        "init",
+        "--bare",
+        "--quiet",
+        "--initial-branch=main",
+        remote.to_str().unwrap(),
+    ]);
+    let alice = support::MusterEnv::new();
+    alice.run(&["--yes", "init"]).assert().success();
+    alice
+        .run(&["sync", "--remote", remote.to_str().unwrap()])
+        .assert()
+        .success();
+    let signer = support::fleet_signer(&alice.config_dir());
+
+    // A machine that cloned the repo by hand and has never pinned a fleet.
+    let bob = support::MusterEnv::new();
+    git_ok(&[
+        "clone",
+        "--quiet",
+        remote.to_str().unwrap(),
+        bob.config_dir().to_str().unwrap(),
+    ]);
+    let mut ui = Ui::start(&bob);
+    let cookie = ui.session();
+
+    let (status, _, body) = ui.request("POST", "/api/sync", Some(&cookie), Some("{}"));
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("--expect-signer"), "{body}");
+    assert!(
+        body.contains("SHA256:"),
+        "the fingerprint is surfaced: {body}"
+    );
+    assert!(!bob.path().join(".local/state/muster/trust.json").exists());
+
+    let request = format!("{{\"expect_signer\": \"{signer}\"}}");
+    let (status, _, body) = ui.request("POST", "/api/sync", Some(&cookie), Some(&request));
+    assert_eq!(status, 200, "{body}");
+    assert!(bob.path().join(".local/state/muster/trust.json").exists());
+}
+
+fn web_json(
+    ui: &mut Ui,
+    method: &str,
+    path: &str,
+    cookie: &str,
+    body: Option<&str>,
+) -> (u16, Value) {
+    let (status, _, text) = ui.request(method, path, Some(cookie), body);
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+#[test]
+fn history_is_a_registry_command_matching_the_web_route() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    env.run(&["--yes", "secret", "add", "hist/one", "--value-stdin"])
+        .write_stdin("history-dummy-1")
+        .assert()
+        .success();
+    let (out, cli) = env.run_json(&["--format", "json", "history"]);
+    assert!(out.status.success(), "{}", cli.raw);
+    assert_eq!(cli.command(), "history");
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, web) = web_json(&mut ui, "GET", "/api/history", &cookie, None);
+    assert_eq!(status, 200);
+    assert_eq!(web["command"], "history");
+    assert_eq!(web["result"], *cli.result());
+    assert_eq!(web["cli"], "muster rollback <generation>");
+    assert!(web["result"]["events"].as_array().is_some());
+    assert!(web["result"]["generations"].as_array().is_some());
+}
+
+#[test]
+fn web_secret_write_matches_cli_stdin_write() {
+    let cli_env = support::MusterEnv::new();
+    cli_env.run(&["--yes", "init"]).assert().success();
+    cli_env
+        .run(&["--yes", "secret", "add", "same/token", "--value-stdin"])
+        .write_stdin("parity-dummy-1")
+        .assert()
+        .success();
+    let web_env = support::MusterEnv::new();
+    web_env.run(&["--yes", "init"]).assert().success();
+    let mut ui = Ui::start(&web_env);
+    let cookie = ui.session();
+    let body = r#"{"path":"same/token","value":"parity-dummy-1","confirm":true}"#;
+    let (status, web) = web_json(&mut ui, "POST", "/api/secret/add", &cookie, Some(body));
+    assert_eq!(status, 200);
+    let audit = |env: &support::MusterEnv| -> Vec<(String, String)> {
+        std::fs::read_to_string(env.path().join(".local/state/muster/history.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|v| {
+                (
+                    v["action"].as_str().unwrap().to_owned(),
+                    v["subject"].as_str().unwrap().to_owned(),
+                )
+            })
+            .filter(|(a, _)| a == "secret.add")
+            .collect()
+    };
+    assert_eq!(audit(&cli_env), audit(&web_env));
+    assert_eq!(web["result"]["reference"], "native://same/token");
+    // Same handler, same diagnostics: a duplicate add fails identically.
+    let (status, again) = web_json(&mut ui, "POST", "/api/secret/add", &cookie, Some(body));
+    assert_eq!(status, 400);
+    let dup = cli_env
+        .run(&[
+            "--format",
+            "json",
+            "--yes",
+            "secret",
+            "add",
+            "same/token",
+            "--value-stdin",
+        ])
+        .write_stdin("parity-dummy-1")
+        .output()
+        .unwrap();
+    let dup: Value = serde_json::from_slice(&dup.stdout).unwrap();
+    assert_eq!(again["diagnostics"], dup["diagnostics"]);
+}
+
+#[test]
+fn secret_value_never_appears_in_schema_history_or_cli_line() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (_, schema) = env.run_json(&["--format", "json", "schema"]);
+    let add = schema.result()["commands"]
+        .as_array()
+        .cloned()
+        .or_else(|| schema.result().as_array().cloned())
+        .unwrap()
+        .into_iter()
+        .find(|c| c["name"] == "secret.add")
+        .unwrap();
+    assert!(add["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "value" && p["kind"] == "secret"));
+    // The CLI has no --value flag: values never travel in argv.
+    env.run(&["secret", "add", "x/y", "--value", "nope"])
+        .assert()
+        .failure();
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let sentinel = "registry-sentinel-777";
+    let body = format!(r#"{{"path":"leak/check","value":"{sentinel}","confirm":true}}"#);
+    let (_, _, text) = ui.request("POST", "/api/secret/add", Some(&cookie), Some(&body));
+    assert!(!text.contains(sentinel));
+    for path in ["/api/history", "/api/secrets"] {
+        let (_, _, text) = ui.request("GET", path, Some(&cookie), None);
+        assert!(!text.contains(sentinel));
+    }
+    // Invalid shapes keep their status.
+    for (body, expected) in [
+        (r#"{"path":"a/b","confirm":true}"#, 400),
+        (r#"{"path":"a/b","value":5,"confirm":true}"#, 400),
+        (r#"{"path":"a/b","value":"v"}"#, 400),
+    ] {
+        let (status, _, text) = ui.request("POST", "/api/secret/add", Some(&cookie), Some(body));
+        assert_eq!(status, expected, "{body}");
+        assert!(!text.contains("\"v\""));
+    }
+}
+
+#[test]
+fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() {
+    // 1. Uninitialized HOME: /api/onboarding returns HTTP 200 with initialized=false
+    //    and requires authentication (401 without session, 405 on POST).
+    let env = support::MusterEnv::new();
+    let mut ui = Ui::start(&env);
+    assert_eq!(ui.request("GET", "/api/onboarding", None, None).0, 401);
+    let cookie = ui.session();
+    assert_eq!(
+        ui.request("POST", "/api/onboarding", Some(&cookie), Some("{}"))
+            .0,
+        405
+    );
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let uninit: Value = serde_json::from_str(&body).expect("onboarding JSON");
+    assert_eq!(uninit["ok"], true, "{uninit}");
+    let r = &uninit["result"];
+    assert_eq!(r["initialized"], false);
+    assert_eq!(r["config_path"], env.config_dir().display().to_string());
+    assert_eq!(r["has_remote"], false);
+    assert!(r["remote_url"].is_null());
+    assert!(r["signer_fingerprint"].is_null());
+    assert_eq!(r["machine_count"], 0);
+    assert_eq!(r["team_mode"], false);
+    assert_eq!(r["has_synced"], false);
+    assert_eq!(r["schedule_enabled"], false);
+    assert_eq!(r["unmanaged_skills_count"], 0);
+    assert_eq!(r["has_agent_config"], false);
+
+    // 2. Freshly initialized solo fleet: initialized=true, machine_count=1,
+    //    signer_fingerprint populated, no remote, no team mode, no agent config yet.
+    let (_, init_out) = env.run_json(&["--format", "json", "--yes", "init"]);
+    let recovery_key = init_out.result()["recovery_key"]
+        .as_str()
+        .expect("init returns recovery key")
+        .to_owned();
+    let signing_key_hex =
+        std::fs::read_to_string(env.path().join(".local/state/muster/signing.key"))
+            .expect("signing key exists")
+            .trim()
+            .to_owned();
+
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let solo: Value = serde_json::from_str(&body).expect("solo onboarding JSON");
+    let r = &solo["result"];
+    assert_eq!(r["initialized"], true);
+    assert_eq!(r["has_remote"], false);
+    assert!(r["remote_url"].is_null());
+    let fp = r["signer_fingerprint"]
+        .as_str()
+        .expect("signer_fingerprint present after init");
+    assert!(fp.starts_with("SHA256:") && fp.len() == 7 + 64, "{fp}");
+    assert_eq!(r["machine_count"], 1);
+    assert_eq!(r["team_mode"], false);
+    assert_eq!(r["has_synced"], false);
+    assert_eq!(r["unmanaged_skills_count"], 0);
+    assert_eq!(r["has_agent_config"], false);
+    assert!(
+        !body.contains(&recovery_key),
+        "recovery key must never leak"
+    );
+    assert!(
+        !body.contains("AGE-SECRET-KEY"),
+        "age secret must never leak"
+    );
+    assert!(
+        !body.contains(&signing_key_hex),
+        "private signing key must never leak"
+    );
+
+    // 3. A failed first sync to a nonexistent remote writes sync-status.json with
+    //    result="error"; /api/onboarding must still report has_synced=false.
+    env.run(&[
+        "--yes",
+        "sync",
+        "--remote",
+        "file:///nonexistent-muster-onboarding-remote-does-not-exist",
+    ])
+    .assert()
+    .failure();
+    assert!(env
+        .path()
+        .join(".local/state/muster/sync-status.json")
+        .is_file());
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let after_failed_sync: Value = serde_json::from_str(&body).expect("failed sync JSON");
+    assert_eq!(after_failed_sync["result"]["has_remote"], true);
+    assert_eq!(
+        after_failed_sync["result"]["has_synced"], false,
+        "failed sync must not mark has_synced true"
+    );
+
+    // Clear the unreachable remote before running a local sync.
+    let status_git = Command::new("git")
+        .args([
+            "-C",
+            env.config_dir().to_str().unwrap(),
+            "remote",
+            "remove",
+            "origin",
+        ])
+        .status()
+        .expect("git remote remove");
+    assert!(status_git.success());
+
+    // 4. Configure a secret, create an unmanaged skill on disk, add AGENTS.md,
+    //    sync locally, configure a remote with credentials, and invite a team member.
+    let secret_sentinel = "onboarding-vault-secret-999";
+    env.run(&["--yes", "secret", "add", "app/token", "--value-stdin"])
+        .write_stdin(secret_sentinel)
+        .assert()
+        .success();
+
+    // Unmanaged skill on disk for Claude.
+    let unmanaged_dir = env.home.path().join(".claude/skills/disk-helper");
+    std::fs::create_dir_all(&unmanaged_dir).unwrap();
+    std::fs::write(
+        unmanaged_dir.join("SKILL.md"),
+        "---\nname: disk-helper\ndescription: helper on disk\n---\nBody\n",
+    )
+    .unwrap();
+
+    // Shared instructions file in config repo.
+    std::fs::write(env.config_dir().join("AGENTS.md"), "# Shared rules\n").unwrap();
+
+    // Run local sync so sync-status.json reports result="ok" and generation 1 exists.
+    env.run(&["--yes", "sync"]).assert().success();
+
+    // Add a remote-helper URL with embedded userinfo and query token.
+    let cred_password = "super-secret-git-token-xyz";
+    let status_git = Command::new("git")
+        .args([
+            "-C",
+            env.config_dir().to_str().unwrap(),
+            "remote",
+            "add",
+            "origin",
+            &format!(
+                "https::https://alice:{cred_password}@example.invalid/org/fleet.git?token=leakme"
+            ),
+        ])
+        .status()
+        .expect("git remote add");
+    assert!(status_git.success());
+
+    // Invite a team member to activate team mode.
+    env.run(&["--yes", "member", "add", "bob"])
+        .assert()
+        .success();
+
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let team: Value = serde_json::from_str(&body).expect("team onboarding JSON");
+    let r = &team["result"];
+    assert_eq!(r["initialized"], true);
+    assert_eq!(r["has_remote"], true);
+    assert_eq!(
+        r["remote_url"],
+        "https::https://example.invalid/org/fleet.git"
+    );
+    assert_eq!(r["team_mode"], true);
+    assert_eq!(r["has_synced"], true);
+    assert_eq!(r["has_agent_config"], true);
+    assert!(
+        r["unmanaged_skills_count"].as_u64().unwrap_or(0) >= 1,
+        "expected unmanaged skill on disk: {r}"
+    );
+    assert!(!body.contains(cred_password), "remote password leaked");
+    assert!(!body.contains("leakme"), "remote query token leaked");
+    assert!(!body.contains(secret_sentinel), "vault secret leaked");
+    assert!(!body.contains(&recovery_key), "recovery key leaked");
+    assert!(!body.contains("AGE-SECRET-KEY"), "age secret key leaked");
+    assert!(!body.contains(&signing_key_hex), "signing key leaked");
+
+    // 5. Verify SCP-like SSH remotes with '@' and ':' in the path and `ssh+git://`
+    //    remotes preserve their exact account/host/path verbatim.
+    for remote in [
+        "git@example.invalid:repo@release.git",
+        "example.invalid:repo@release:tag.git",
+        "ssh+git://git@example.invalid/org/repo.git",
+    ] {
+        let status_git = Command::new("git")
+            .args([
+                "-C",
+                env.config_dir().to_str().unwrap(),
+                "remote",
+                "set-url",
+                "origin",
+                remote,
+            ])
+            .status()
+            .expect("git remote set-url");
+        assert!(status_git.success());
+        let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+        assert_eq!(status, 200, "{body}");
+        let res: Value = serde_json::from_str(&body).expect("ssh onboarding JSON");
+        assert_eq!(res["result"]["remote_url"], remote);
+    }
 }

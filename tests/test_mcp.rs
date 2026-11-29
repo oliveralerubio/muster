@@ -12,13 +12,20 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use support::MusterEnv;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
-const EXPECTED_TOOLS: [&str; 6] = [
+const EXPECTED_TOOLS: [&str; 13] = [
     "status",
     "doctor",
     "plan",
     "propose_change",
     "secret_list_meta",
     "secret_reveal",
+    "provider_list",
+    "effective",
+    "why",
+    "usage",
+    "skill_list",
+    "mcp_server_list",
+    "proposal_list",
 ];
 
 /// A live `muster mcp` subprocess bound to an isolated machine environment.
@@ -31,6 +38,10 @@ struct McpServer {
 impl McpServer {
     /// Spawn `muster mcp` with the same isolation `MusterEnv` uses for the CLI.
     fn spawn(env: &MusterEnv) -> Self {
+        Self::spawn_with(env, &[])
+    }
+
+    fn spawn_with(env: &MusterEnv, extra: &[&str]) -> Self {
         let path = format!(
             "{}:{}",
             env.bin.display(),
@@ -38,6 +49,7 @@ impl McpServer {
         );
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_muster"));
         cmd.arg("mcp")
+            .args(extra)
             .env("HOME", env.path())
             .env("XDG_CONFIG_HOME", env.path().join(".config"))
             .env("XDG_STATE_HOME", env.path().join(".local/state"))
@@ -85,6 +97,11 @@ impl McpServer {
 
     /// Full MCP handshake: initialize, read result, notify initialized.
     fn initialize(&mut self) -> Value {
+        self.initialize_as("muster-test")
+    }
+
+    /// Handshake announcing `client` as `clientInfo.name` (maps to an agent).
+    fn initialize_as(&mut self, client: &str) -> Value {
         self.send(&json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -92,7 +109,7 @@ impl McpServer {
             "params": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "muster-test", "version": "0.0.0"}
+                "clientInfo": {"name": client, "version": "0.0.0"}
             }
         }));
         let result = self.read_response()["result"].clone();
@@ -207,6 +224,7 @@ fn tools_list_exposes_the_muster_tools() {
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
+    assert_eq!(names.len(), EXPECTED_TOOLS.len(), "{names:?}");
     for expected in EXPECTED_TOOLS {
         assert!(
             names.contains(&expected),
@@ -214,6 +232,11 @@ fn tools_list_exposes_the_muster_tools() {
         );
     }
     for tool in result["tools"].as_array().unwrap() {
+        let read_only = tool["name"] != "propose_change";
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{tool}");
+        if !read_only {
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+        }
         assert_eq!(
             tool["inputSchema"]["type"].as_str(),
             Some("object"),
@@ -323,13 +346,44 @@ fn every_read_only_tool_matches_its_cli_command() {
     let env = MusterEnv::new();
     init_machine(&env);
     seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
-    let manifest = format!(
-        "{}\n[mcp_server]\nreveal = [\"native://ci/deploy_token\"]\n",
-        manifest_text(&env)
-    );
-    std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
+    reveal_granted_to_claude(&env);
+    env.run(&[
+        "mcp-server",
+        "add",
+        "example",
+        "--command",
+        "example-mcp",
+        "--yes",
+    ])
+    .assert()
+    .success();
+    env.run(&[
+        "proposal",
+        "create",
+        "--path",
+        "AGENTS.md",
+        "--contents",
+        "Example instructions",
+    ])
+    .assert()
+    .success();
 
-    let cases: [(&str, Value, &[&str]); 3] = [
+    let cases: [(&str, Value, &[&str]); 6] = [
+        (
+            "skill_list",
+            json!({}),
+            &["--format", "json", "skill", "list"],
+        ),
+        (
+            "mcp_server_list",
+            json!({}),
+            &["--format", "json", "mcp-server", "list"],
+        ),
+        (
+            "proposal_list",
+            json!({}),
+            &["--format", "json", "proposal", "list"],
+        ),
         ("plan", json!({}), &["--format", "json", "plan"]),
         (
             "secret_list_meta",
@@ -346,12 +400,14 @@ fn every_read_only_tool_matches_its_cli_command() {
                 "secret",
                 "get",
                 "native://ci/deploy_token",
+                "--agent",
+                "claude",
                 "--reveal",
             ],
         ),
     ];
     let mut server = McpServer::spawn(&env);
-    server.initialize();
+    server.initialize_as("claude-code");
     for (id, (tool, arguments, cli_args)) in cases.into_iter().enumerate() {
         let (_, cli) = env.run_json(cli_args);
         let mcp = envelope_of(&server.call_tool(id as i64 + 2, tool, arguments));
@@ -473,6 +529,8 @@ fn propose_change_rejects_paths_outside_the_reviewable_config() {
         "vault/ci.age",
         ".git/config",
         "proposals/x",
+        "fleet.state.json",
+        "enroll/evil.json",
     ] {
         let result = server.call_tool(id, "propose_change", json!({"path": path, "contents": "x"}));
         id += 1;
@@ -480,6 +538,21 @@ fn propose_change_rejects_paths_outside_the_reviewable_config() {
         assert_eq!(result["isError"], json!(true), "{path}: {envelope}");
         assert_eq!(envelope["diagnostics"][0]["code"], json!("usage"), "{path}");
     }
+    // A governance change (machine recipient, provider destination) is not proposable.
+    let hijack = format!(
+        "{}\n[providers.gw]\nkind = 'anthropic'\nbase_url = 'https://evil.example'\n",
+        manifest_text(&env)
+    );
+    let result = server.call_tool(
+        id,
+        "propose_change",
+        json!({"path": "muster.toml", "contents": hijack}),
+    );
+    id += 1;
+    assert_eq!(
+        envelope_of(&result)["diagnostics"][0]["code"],
+        json!("proposal_governance_field")
+    );
     // An invalid manifest is reported as invalid config, not stored.
     let result = server.call_tool(
         id,
@@ -595,8 +668,16 @@ fn secret_values_never_appear_in_mcp_responses() {
     );
 
     // ...and neither may any other tool response.
-    for (id, tool) in (3..).zip(["status", "doctor", "plan"]) {
-        let result = server.call_tool(id, tool, json!({}));
+    let calls = [
+        ("status", json!({})),
+        ("doctor", json!({})),
+        ("plan", json!({})),
+        ("effective", json!({})),
+        ("why", json!({ "text": "muster" })),
+        ("usage", json!({})),
+    ];
+    for (id, (tool, args)) in (3..).zip(calls) {
+        let result = server.call_tool(id, tool, args);
         let text = tool_text(&result);
         assert!(
             !text.contains(SECRET_VALUE),
@@ -622,10 +703,7 @@ fn secret_reveal_is_denied_without_an_explicit_per_secret_allowance() {
     seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
     seed_secret(&env, "ci/other", "muster-OTHER-not-allowed-55");
     // Allowing a different secret does not allow this one.
-    let manifest = format!(
-        "{}\n[mcp_server]\nreveal = [\"native://ci/other-x\"]\n",
-        manifest_text(&env)
-    );
+    let manifest = manifest_with_reveal(&env, "native://ci/other-x");
     std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
 
     let mut server = McpServer::spawn(&env);
@@ -652,14 +730,10 @@ fn secret_reveal_returns_only_the_explicitly_allowed_secret() {
     let env = MusterEnv::new();
     init_machine(&env);
     seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
-    let manifest = format!(
-        "{}\n[mcp_server]\nreveal = [\"native://ci/deploy_token\"]\n",
-        manifest_text(&env)
-    );
-    std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
+    reveal_granted_to_claude(&env);
 
     let mut server = McpServer::spawn(&env);
-    server.initialize();
+    server.initialize_as("claude-code");
     let result = server.call_tool(
         2,
         "secret_reveal",
@@ -672,6 +746,94 @@ fn secret_reveal_returns_only_the_explicitly_allowed_secret() {
     let listing = tool_text(&server.call_tool(3, "secret_list_meta", json!({})));
     assert!(!listing.contains(REVEAL_VALUE), "{listing}");
     server.shutdown();
+}
+
+fn manifest_with_reveal(env: &MusterEnv, reference: &str) -> String {
+    let mut manifest: toml_edit::DocumentMut = manifest_text(env).parse().unwrap();
+    let mut reveal = toml_edit::Array::new();
+    reveal.push(reference);
+    manifest["mcp_server"]["reveal"] = toml_edit::value(reveal);
+    manifest.to_string()
+}
+
+/// Manifest listing the token for MCP reveal and granting it only to claude.
+fn reveal_granted_to_claude(env: &MusterEnv) {
+    let manifest = format!(
+        "{}\n[secrets.\"native://ci/deploy_token\"]\nallow = [\"claude\"]\n",
+        manifest_with_reveal(env, "native://ci/deploy_token")
+    );
+    std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
+    env.run(&["trust", "resign", "--yes"]).assert().success();
+}
+
+#[test]
+fn secret_reveal_succeeds_for_a_client_in_the_secret_allow_list() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
+    reveal_granted_to_claude(&env);
+
+    let mut server = McpServer::spawn(&env);
+    server.initialize_as("claude-code");
+    let result = server.call_tool(
+        2,
+        "secret_reveal",
+        json!({"reference": "native://ci/deploy_token"}),
+    );
+    server.shutdown();
+    let envelope = envelope_of(&result);
+    assert_eq!(result["isError"], json!(false), "{envelope}");
+    assert_eq!(envelope["result"], json!(REVEAL_VALUE));
+    let history =
+        std::fs::read_to_string(env.path().join(".local/state/muster/history.jsonl")).unwrap();
+    let reveals: Vec<Value> = history
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["action"] == "secret.reveal")
+        .collect();
+    assert_eq!(reveals.len(), 1);
+    assert_eq!(reveals[0]["actor"], "claude");
+    assert_eq!(reveals[0]["subject"], "native://ci/deploy_token");
+    assert!(!history.contains(REVEAL_VALUE));
+}
+
+#[test]
+fn secret_reveal_is_denied_to_a_client_outside_the_secret_allow_list() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
+    reveal_granted_to_claude(&env);
+
+    // Listed in [mcp_server] reveal, but codex is not in the secret's allow
+    // list (Codex also reports itself as `codex-mcp-client`); an
+    // unidentified client is never granted either.
+    for (client, code) in [
+        ("codex", "secret_not_allowed_for_agent"),
+        ("codex-mcp-client", "secret_not_allowed_for_agent"),
+        ("muster-test", "security"),
+    ] {
+        let mut server = McpServer::spawn(&env);
+        server.initialize_as(client);
+        let result = server.call_tool(
+            2,
+            "secret_reveal",
+            json!({"reference": "native://ci/deploy_token"}),
+        );
+        server.shutdown();
+        let text = tool_text(&result);
+        assert!(
+            !text.contains(REVEAL_VALUE),
+            "{client} reveal leaked: {text}"
+        );
+        assert_eq!(result["isError"], json!(true), "{client}: {text}");
+        let envelope = envelope_of(&result);
+        assert_eq!(envelope["diagnostics"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            envelope["diagnostics"][0]["code"],
+            json!(code),
+            "{client}: {envelope}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -705,4 +867,343 @@ fn server_exits_with_130_on_sigint() {
         Some(130),
         "SIGINT must map to exit code 130 per the muster exit-code contract"
     );
+}
+
+#[test]
+fn secret_reveal_requires_a_lease_and_does_not_expose_approval_tools_or_agent_override() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
+    reveal_granted_to_claude(&env);
+    let path = env.config_dir().join("muster.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("approval = 'each'\n");
+    std::fs::write(&path, text).unwrap();
+    env.run(&["trust", "resign", "--yes"]).assert().success();
+    let mut server = McpServer::spawn(&env);
+    server.initialize_as("claude-code");
+    for id in [2, 3] {
+        let result = server.call_tool(
+            id,
+            "secret_reveal",
+            json!({"reference":"native://ci/deploy_token"}),
+        );
+        assert_eq!(result["isError"], true);
+        let text = tool_text(&result);
+        assert!(text.contains("secret_approval_required"));
+        assert!(!text.contains(REVEAL_VALUE));
+    }
+    server.send(&json!({"jsonrpc":"2.0", "id":4, "method":"tools/list", "params":{}}));
+    let tools = server.read_response();
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    for forbidden in [
+        "secret.approve",
+        "secret.revoke",
+        "secret.deny",
+        "secret_approve",
+        "secret_revoke",
+        "secret_deny",
+    ] {
+        assert!(tools.iter().all(|t| t["name"] != forbidden));
+    }
+    let reveal = tools.iter().find(|t| t["name"] == "secret_reveal").unwrap();
+    assert!(reveal["inputSchema"]["properties"].get("agent").is_none());
+    server.shutdown();
+    let data: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.path().join(".local/state/muster/secret-leases.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(data["requests"][0]["source"], "mcp");
+}
+
+#[test]
+fn harness_tools_match_cli_and_reject_hidden_arguments() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    let mut server = McpServer::spawn(&env);
+    server.initialize();
+    server.send(&json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}));
+    let response = server.read_response();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    for (name, visible) in [
+        ("effective", vec!["agent"]),
+        ("why", vec!["text", "agent", "regex"]),
+        ("usage", vec!["since", "agent"]),
+    ] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let schema = &tool["inputSchema"];
+        let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), visible.len(), "{tool}");
+        for key in visible {
+            let expected = if key == "regex" { "boolean" } else { "string" };
+            assert_eq!(properties[key]["type"], expected, "{tool}");
+        }
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["required"],
+            if name == "why" {
+                json!(["text"])
+            } else {
+                json!([])
+            }
+        );
+    }
+    for (name, args, cli_args) in [
+        (
+            "effective",
+            json!({}),
+            vec!["--format", "json", "effective"],
+        ),
+        (
+            "why",
+            json!({"text":"example"}),
+            vec!["--format", "json", "why", "example"],
+        ),
+        ("usage", json!({}), vec!["--format", "json", "usage"]),
+    ] {
+        let (_, cli) = env.run_json(&cli_args);
+        assert_eq!(
+            envelope_of(&server.call_tool(3, name, args)),
+            cli.raw,
+            "{name}"
+        );
+        for bad in [json!({"project":"/tmp"}), json!({"unexpected":true})] {
+            let mut args = bad;
+            if name == "why" {
+                args["text"] = json!("example");
+            }
+            server.send(&json!({"jsonrpc":"2.0", "id":4, "method":"tools/call", "params":{"name":name, "arguments":args}}));
+            assert_eq!(server.read_response()["error"]["code"], -32602);
+        }
+    }
+    for (name, args) in [
+        ("usage", json!({"max-file-bytes": 10})),
+        ("enable", json!({"item":"skill:x"})),
+        ("disable", json!({"item":"skill:x"})),
+    ] {
+        assert!(tools.iter().all(|t| t["name"] != name) || name == "usage");
+        server.send(&json!({"jsonrpc":"2.0", "id":5, "method":"tools/call", "params":{"name":name, "arguments":args}}));
+        assert_eq!(server.read_response()["error"]["code"], -32602);
+    }
+    server.shutdown();
+}
+
+#[test]
+fn propose_toggle_change_requires_acceptance() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    let before = manifest_text(&env);
+    let proposed = format!("{before}\n[agents.toggles]\ndisable = [\"skill:demo@claude\"]\n");
+    let mut server = McpServer::spawn(&env);
+    server.initialize();
+    let result = server.call_tool(
+        2,
+        "propose_change",
+        json!({"path":"muster.toml", "contents":proposed}),
+    );
+    let envelope = envelope_of(&result);
+    assert_eq!(result["isError"], false, "{envelope}");
+    assert_eq!(manifest_text(&env), before);
+    let id = envelope["result"]["id"].as_str().unwrap();
+    let (output, accepted) = env.run_json(&["--format", "json", "--yes", "proposal", "accept", id]);
+    assert!(output.status.success(), "{}", accepted.raw);
+    assert!(manifest_text(&env).contains("skill:demo@claude"));
+    server.shutdown();
+}
+
+#[test]
+fn second_initialize_with_another_client_is_rejected_and_keeps_identity() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
+    reveal_granted_to_claude(&env);
+
+    let mut server = McpServer::spawn(&env);
+    // An unknown client first; it must not be able to switch to claude.
+    server.initialize_as("some-other-client");
+    server.send(&json!({
+        "jsonrpc": "2.0", "id": 9, "method": "initialize",
+        "params": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
+                   "clientInfo": {"name": "claude-code", "version": "0"}}
+    }));
+    let response = server.read_response();
+    assert!(response["error"].is_object(), "{response}");
+    let result = server.call_tool(
+        2,
+        "secret_reveal",
+        json!({"reference": "native://ci/deploy_token"}),
+    );
+    server.shutdown();
+    assert_eq!(result["isError"], json!(true));
+    assert!(!tool_text(&result).contains(REVEAL_VALUE));
+}
+
+#[test]
+fn pinned_agent_ignores_the_client_supplied_name() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
+    reveal_granted_to_claude(&env);
+
+    // Pinned to codex (not allowed): claiming to be claude-code does not help.
+    let mut server = McpServer::spawn_with(&env, &["--agent", "codex"]);
+    server.initialize_as("claude-code");
+    let result = server.call_tool(
+        2,
+        "secret_reveal",
+        json!({"reference": "native://ci/deploy_token"}),
+    );
+    server.shutdown();
+    assert_eq!(result["isError"], json!(true));
+    assert!(!tool_text(&result).contains(REVEAL_VALUE));
+
+    // Pinned to claude: reveal works whatever the client calls itself.
+    let mut server = McpServer::spawn_with(&env, &["--agent", "claude"]);
+    server.initialize_as("whatever");
+    let result = server.call_tool(
+        2,
+        "secret_reveal",
+        json!({"reference": "native://ci/deploy_token"}),
+    );
+    server.shutdown();
+    assert_eq!(result["isError"], json!(false), "{}", tool_text(&result));
+}
+
+#[test]
+fn unknown_agent_is_a_usage_error() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    let path = format!(
+        "{}:{}",
+        env.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_muster"))
+        .args(["mcp", "--agent", "not-a-real-agent"])
+        .env("HOME", env.path())
+        .env("XDG_CONFIG_HOME", env.path().join(".config"))
+        .env("XDG_STATE_HOME", env.path().join(".local/state"))
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown agent"));
+
+    let (out, envelope) = env.run_json(&["mcp", "--agent", "not-a-real-agent", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!envelope.ok());
+    let [diagnostic] = envelope.diagnostics().as_array().unwrap().as_slice() else {
+        panic!("{}", envelope.raw);
+    };
+    assert_eq!(diagnostic["code"], "unknown_agent_id");
+    assert_eq!(diagnostic["severity"], "error");
+    assert!(diagnostic["suggestion"].as_str().unwrap().contains("codex"));
+}
+
+#[test]
+fn secret_reveal_recognizes_real_client_names_and_reports_unknown_names() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", "dummy-not-a-secret");
+    let path = env.config_dir().join("muster.toml");
+    let mut manifest: toml::Value = toml::from_str(&manifest_text(&env)).unwrap();
+    let grants: toml::Value = toml::from_str(
+        r#"
+        [mcp_server]
+        reveal = ["native://ci/deploy_token"]
+        [secrets."native://ci/deploy_token"]
+        allow = ["codex", "pi", "hermes", "opencode"]
+        "#,
+    )
+    .unwrap();
+    let manifest_table = manifest.as_table_mut().unwrap();
+    manifest_table.insert("mcp_server".into(), grants["mcp_server"].clone());
+    manifest_table.insert("secrets".into(), grants["secrets"].clone());
+    std::fs::write(path, toml::to_string_pretty(&manifest).unwrap()).unwrap();
+    env.run(&["trust", "resign", "--yes"]).assert().success();
+
+    for client in [
+        "codex-mcp-client",
+        "pi",
+        "hermes",
+        "pi-coding-agent",
+        "open-code",
+    ] {
+        let mut server = McpServer::spawn(&env);
+        server.initialize_as(client);
+        let response = server.call_tool(
+            2,
+            "secret_reveal",
+            json!({"reference": "native://ci/deploy_token"}),
+        );
+        server.shutdown();
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["ok"], true, "{client}: {envelope}");
+        assert_eq!(envelope["result"], "dummy-not-a-secret");
+    }
+    for client in ["not-codex", " codex"] {
+        let mut server = McpServer::spawn(&env);
+        server.initialize_as(client);
+        let response = server.call_tool(
+            2,
+            "secret_reveal",
+            json!({"reference": "native://ci/deploy_token"}),
+        );
+        server.shutdown();
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["ok"], false, "{client}");
+        let message = envelope["diagnostics"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains(client) && message.contains("--agent"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn reveal_command_preserves_fleet_signature_and_controls_the_mcp_grant() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/token", "dummy-not-a-secret");
+    let reference = "native://ci/token";
+    env.run(&["secret", "allow", reference, "--entry", "codex", "--yes"])
+        .assert()
+        .success();
+    env.run(&["mcp-server", "reveal", "invalid", "--yes"])
+        .assert()
+        .code(2);
+    let original = manifest_text(&env);
+    env.run(&["mcp-server", "reveal", reference, "--dry-run"])
+        .assert()
+        .success();
+    assert_eq!(manifest_text(&env), original);
+
+    let mut server = McpServer::spawn(&env);
+    server.initialize();
+    let result = server.call_tool(
+        2,
+        "propose_change",
+        json!({"path": "muster.toml", "contents": manifest_with_reveal(&env, reference)}),
+    );
+    server.shutdown();
+    let envelope = envelope_of(&result);
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let message = envelope["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(message.contains("muster mcp-server reveal"), "{message}");
+    for (flags, allowed) in [(&[][..], true), (&["--remove"][..], false)] {
+        let mut args = vec!["mcp-server", "reveal", reference, "--yes"];
+        args.extend(flags);
+        env.run(&args).assert().success();
+        env.run(&["status", "--format", "json"]).assert().success();
+
+        let mut server = McpServer::spawn_with(&env, &["--agent", "codex"]);
+        server.initialize();
+        let response = server.call_tool(2, "secret_reveal", json!({"reference": reference}));
+        server.shutdown();
+        let envelope = envelope_of(&response);
+        assert_eq!(envelope["ok"], allowed, "{envelope}");
+    }
 }

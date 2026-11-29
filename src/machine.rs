@@ -7,9 +7,6 @@ use crate::errors::MusterError;
 
 const NAME_FILE: &str = "machine";
 
-/// Agent CLIs Muster knows how to manage.
-pub const KNOWN_AGENTS: &[&str] = &["claude", "codex", "opencode"];
-
 /// `<os>-<arch>`, e.g. `linux-x86_64`.
 pub fn platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
@@ -64,18 +61,44 @@ pub fn load_name(state_dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Timestamp of this machine's last sync, from `<state_dir>/sync-status.json`.
+pub fn local_last_sync(state_dir: &Path) -> Option<String> {
+    let bytes = fs::read(state_dir.join("sync-status.json")).ok()?;
+    let status: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    status["ts"]
+        .as_str()
+        .filter(|ts| !ts.is_empty())
+        .map(str::to_owned)
+}
+
+/// Newest sync timestamp known for a machine: for the current machine, the
+/// newer of the manifest record and local `<state_dir>/sync-status.json`.
+pub fn effective_last_sync(
+    manifest_sync: Option<&str>,
+    local_sync: Option<&str>,
+    is_current: bool,
+) -> Option<String> {
+    match (manifest_sync, is_current.then_some(local_sync).flatten()) {
+        (Some(a), Some(b)) => Some(std::cmp::max(a, b).to_owned()),
+        (Some(a), None) => Some(a.to_owned()),
+        (None, Some(b)) => Some(b.to_owned()),
+        (None, None) => None,
+    }
+}
+
 pub fn save_name(state_dir: &Path, name: &str) -> Result<(), MusterError> {
     let path = state_dir.join(NAME_FILE);
     fs::write(&path, format!("{name}\n"))
         .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))
 }
 
-/// Known agent CLIs found as executables on `PATH`.
+/// Ids of the available agents whose CLI is found as an executable on `PATH`.
 pub fn detect_agents() -> Vec<String> {
-    KNOWN_AGENTS
+    crate::adapters::ADAPTERS
         .iter()
-        .filter(|agent| find_executable(agent).is_some())
-        .map(|agent| agent.to_string())
+        .filter(|a| a.available())
+        .filter(|a| find_executable(a.binary).is_some())
+        .map(|a| a.id.to_string())
         .collect()
 }
 

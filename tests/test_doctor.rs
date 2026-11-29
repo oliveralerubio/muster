@@ -40,6 +40,10 @@ fn healthy_machine() -> MusterEnv {
     env.fake_exe("claude", "echo '2.1.0 (Claude Code)'");
     env.fake_exe("codex", "echo 'codex-cli 1.4.2'");
     env.fake_exe("opencode", "echo '0.5.0'");
+    env.fake_exe("agy", "echo 'agy 1.3.0'");
+    env.fake_exe("pi", "echo '1.5.0'");
+    env.fake_exe("cursor", "echo '2026.11.22'");
+    env.fake_exe("copilot", "echo 'GitHub Copilot CLI 1.0.117'");
     env.run_isolated(&["--format", "json", "--yes", "init"])
         .assert()
         .code(0);
@@ -110,7 +114,10 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 
 fn commit_all(env: &MusterEnv) {
     git(&env.config_dir(), &["add", "-A"]);
-    git(&env.config_dir(), &["commit", "--quiet", "-m", "baseline"]);
+    git(
+        &env.config_dir(),
+        &["commit", "--quiet", "--allow-empty", "-m", "baseline"],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -553,4 +560,24 @@ fn checks_secret_references_through_their_providers() {
     let unauthorized = with_code(&envelope, "provider_unauthorized");
     assert_eq!(unauthorized.len(), 1, "{}", envelope.diagnostics());
     assert!(suggestion(unauthorized[0]).contains("sign in"));
+}
+
+#[test]
+fn doctor_checks_secret_lease_permissions_and_reports_pending_requests() {
+    let env = healthy_machine();
+    let path = state_dir(&env).join("secret-leases.json");
+    std::fs::write(&path, r#"{"requests":[{"id":"pending-1","reference":"env://KEY","agent":"claude","requested_at":1,"source":"cli"}],"leases":[]}"#).unwrap();
+    chmod(&path, 0o644);
+    let (_, envelope) = doctor(&env, &[]);
+    assert!(with_code(&envelope, "insecure_permissions")
+        .iter()
+        .any(|d| d["path"].as_str().unwrap().ends_with("secret-leases.json")));
+    assert!(with_code(&envelope, "secret_requests_pending")
+        .iter()
+        .any(|d| d["severity"] == "info"));
+    let (_, envelope) = doctor_fix(&env, &["--yes"]);
+    assert_eq!(mode(&path), 0o600);
+    assert!(with_code(&envelope, "insecure_permissions")
+        .iter()
+        .all(|d| !d["path"].as_str().unwrap().ends_with("secret-leases.json")));
 }

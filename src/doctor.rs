@@ -2,8 +2,9 @@
 //! with `code`, `message`, `severity`, optional `path` and a `suggestion`.
 //!
 //! Checks (in result order): `git`, `config`, `permissions`, `agents`,
-//! `repo`, `vault`, `adapters` (render health + drift, via the engine) and
-//! `keys` (secret references through `Provider::check`/`resolve`). A check
+//! `repo`, `vault`, `adapters` (render health + drift, via the engine),
+//! `keys` (secret references through `Provider::check`/`resolve`) and
+//! `api_keys` (opt-in provider metadata, skipped with `--offline`). A check
 //! whose prerequisites are missing is `skipped`.
 //!
 //! `--fix` applies non-destructive repairs (chmod) right away. Destructive
@@ -17,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::adapters;
 use crate::context::Context;
-use crate::engine::{self, layer, Options, Plan, Target};
+use crate::engine::{self, Options, Plan, Target};
 use crate::errors::MusterError;
 use crate::git;
 use crate::identity::Identity;
@@ -27,6 +28,8 @@ use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::secrets::{self, Scheme, SecretRef};
 use crate::vault::Vault;
+
+mod api_keys;
 
 /// Diagnostic codes owned by the `keys` check; the engine reports the same
 /// failures while planning, so they are dropped from `adapters`.
@@ -49,7 +52,26 @@ const KEY_CODES: &[&str] = &[
 /// ```
 /// Diagnostics go to the envelope. Any error diagnostic marks the run failed
 /// (`ok: false`, exit 1) while keeping this result.
-pub fn run(ctx: &mut Context, fix: bool) -> Result<Value, MusterError> {
+pub fn run(
+    ctx: &mut Context,
+    fix: bool,
+    check_keys: bool,
+    offline: bool,
+) -> Result<Value, MusterError> {
+    // Governance waiting for admin co-signatures, or a signed state that failed
+    // verification, is not accepted: doctor only reports, and never plans,
+    // renders, decrypts or resolves secrets from it.
+    if fix && (ctx.governance_pending || ctx.fleet_state_invalid) {
+        return Err(MusterError::Security(
+            "`muster doctor --fix` refused: the repo's signed fleet state is invalid or holds a \
+             governance change that has not gathered enough admin signatures. Doctor only \
+             reports until an admin completes it (`muster trust cosign`) or the repo is restored"
+                .into(),
+        ));
+    }
+    if fix {
+        engine::recover(ctx)?;
+    }
     let mut checkup = examine(ctx);
     let mut fixes: Vec<Value> = checkup
         .repairs
@@ -74,15 +96,77 @@ pub fn run(ctx: &mut Context, fix: bool) -> Result<Value, MusterError> {
         checkup = examine(ctx);
     }
 
-    let diagnostics = checkup.diagnostics();
-    let count = |s: Severity| diagnostics.iter().filter(|d| d.severity == s).count();
-    let errors = count(Severity::Error);
+    // Run the optional network check once, even when repairs re-examine local state.
+    checkup.checks.push(api_keys::check(check_keys, offline));
+    checkup
+        .checks
+        .push(if ctx.governance_pending || ctx.fleet_state_invalid {
+            Check::skipped("provider_api_keys")
+        } else {
+            api_keys::check_declared(ctx, check_keys, offline)
+        });
+    let pre_errors = ctx
+        .diagnostics()
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    let mut diagnostics = checkup.diagnostics();
+    let count = |list: &[Diagnostic], s: Severity| list.iter().filter(|d| d.severity == s).count();
+    let errors = count(&diagnostics, Severity::Error) + pre_errors;
+    let warnings = count(&diagnostics, Severity::Warning);
+    if fix && !ctx.dry_run {
+        let applied_actions: Vec<String> = fixes
+            .iter()
+            .filter(|f| f["applied"] == true)
+            .filter_map(|f| {
+                let action = f["action"].as_str()?;
+                let consequence = f["consequence"].as_str().unwrap_or("");
+                if consequence.is_empty() {
+                    Some(action.to_string())
+                } else {
+                    Some(format!("{action} ({consequence})"))
+                }
+            })
+            .collect();
+        if !applied_actions.is_empty() {
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Info,
+                    "fixes_applied",
+                    format!(
+                        "applied {} repair(s): {}",
+                        applied_actions.len(),
+                        applied_actions.join("; ")
+                    ),
+                )
+                .with_suggestion("run `muster doctor` to verify remaining checks"),
+            );
+        } else if errors > 0 || warnings > 0 {
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Info,
+                    "no_automatic_fixes",
+                    "no automatic repairs available for the remaining issues (only `insecure_permissions` and `drift` can be auto-repaired by `doctor --fix`)",
+                )
+                .with_suggestion("follow the hint on each diagnostic above to resolve the remaining issues"),
+            );
+        }
+    }
+    let info = count(&diagnostics, Severity::Info);
+    let status = if errors > 0 {
+        "error"
+    } else if warnings > 0 {
+        "warning"
+    } else {
+        "ok"
+    };
     let result = json!({
         "healthy": errors == 0,
+        "status": status,
         "summary": {
             "errors": errors,
-            "warnings": count(Severity::Warning),
-            "info": count(Severity::Info),
+            "warnings": warnings,
+            "info": info,
         },
         "checks": checkup
             .checks
@@ -159,11 +243,13 @@ impl Repair {
                 "code": "insecure_permissions",
                 "path": path,
                 "action": format!("chmod {mode:04o} {}", path.display()),
+                "consequence": "restricts file access to the current OS user only (non-destructive)",
             }),
             Self::Resync => json!({
                 "code": "drift",
                 "path": null,
                 "action": "re-apply the managed configuration (muster sync)",
+                "consequence": "overwrites manual edits to managed keys in agent config files; unmanaged keys are preserved (destructive)",
             }),
         };
         value["destructive"] = json!(self.destructive());
@@ -193,6 +279,7 @@ impl Checkup {
 }
 
 fn examine(ctx: &mut Context) -> Checkup {
+    let held = ctx.governance_pending || ctx.fleet_state_invalid;
     let mut repairs = Vec::new();
     let git_ok = git::version().is_some();
     let initialized = ctx.config_dir.join(manifest::FILE_NAME).is_file();
@@ -219,6 +306,7 @@ fn examine(ctx: &mut Context) -> Checkup {
     });
     let mut plan = None;
     checks.push(match &manifest {
+        _ if held => Check::skipped("adapters"),
         Some(_) => {
             let (check, planned) = check_adapters(ctx);
             if check
@@ -235,8 +323,14 @@ fn examine(ctx: &mut Context) -> Checkup {
         None => Check::skipped("adapters"),
     });
     checks.push(match &manifest {
+        _ if held => Check::skipped("keys"),
         Some(m) => check_keys(ctx, m),
         None => Check::skipped("keys"),
+    });
+    checks.push(match &manifest {
+        _ if held => Check::skipped("providers"),
+        Some(m) => check_ai_providers(ctx, m),
+        None => Check::skipped("providers"),
     });
     Checkup {
         checks,
@@ -303,11 +397,26 @@ fn check_config(ctx: &Context, initialized: bool) -> (Check, Option<Manifest>) {
             format!("no Muster configuration at {}", path.display()),
         )
         .with_path(path.display().to_string())
-        .with_suggestion("run `muster init` (new fleet) or `muster enroll` (join an existing one)");
+        .with_suggestion(
+            "run `muster init` (new fleet) or `muster join <url>` (join an existing fleet)",
+        );
         return (Check::new("config", vec![diag]), None);
     }
     match Manifest::load(&ctx.config_dir) {
-        Ok(manifest) => (Check::new("config", Vec::new()), Some(manifest)),
+        Ok(manifest) => {
+            let diagnostics = (!manifest.registers_builtin_mcp())
+                .then(|| {
+                    Diagnostic::new(
+                        Severity::Info,
+                        "mcp_builtin_not_registered",
+                        "Muster's built-in MCP server is disabled",
+                    )
+                    .with_suggestion("muster mcp-server builtin --on")
+                })
+                .into_iter()
+                .collect();
+            (Check::new("config", diagnostics), Some(manifest))
+        }
         Err(e) => {
             let diag = Diagnostic::error("config_invalid", e.to_string())
                 .with_path(path.display().to_string())
@@ -337,9 +446,46 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
             Diagnostic::error("identity_missing", "this machine has no identity")
                 .with_path(identity.display().to_string())
                 .with_suggestion(
-                    "run `muster init` (new fleet) or `muster enroll` (join an existing one)",
+                    "run `muster init` (new fleet) or `muster join <url>` (join an existing fleet)",
                 ),
         );
+    }
+    let leases = ctx.state_dir.join(crate::secret_leases::FILE);
+    if leases.is_file() {
+        expect_mode(&leases, 0o600, &mut diags, repairs);
+    }
+    let recovery_key = ctx.state_dir.join(crate::commands::init::RECOVERY_KEY_FILE);
+    if let Ok(meta) = recovery_key.symlink_metadata() {
+        if meta.file_type().is_file() {
+            expect_mode(&recovery_key, 0o600, &mut diags, repairs);
+        }
+        diags.push(
+            Diagnostic::new(
+                Severity::Warning,
+                "recovery_key_on_disk",
+                format!(
+                    "recovery key is still on disk at {}",
+                    recovery_key.display()
+                ),
+            )
+            .with_path(recovery_key.display().to_string())
+            .with_suggestion(crate::commands::init::RECOVERY_KEY_MOVE_SUGGESTION),
+        );
+    }
+    match crate::secret_leases::Store::open(&ctx.state_dir) {
+        Ok(store) if !store.data.requests.is_empty() => diags.push(
+            Diagnostic::new(
+                Severity::Info,
+                "secret_requests_pending",
+                format!(
+                    "{} secret requests await approval",
+                    store.data.requests.len()
+                ),
+            )
+            .with_suggestion("muster secret requests"),
+        ),
+        Err(err) => diags.push(err.to_diagnostic()),
+        _ => {}
     }
     // Agent files holding resolved secrets (from the last generation).
     for path in engine::private_files(&ctx.state_dir).unwrap_or_default() {
@@ -389,11 +535,7 @@ fn expect_mode(_: &Path, _: u32, _: &mut Vec<Diagnostic>, _: &mut Vec<Repair>) {
 // ---------------------------------------------------------------------------
 
 fn check_agents(ctx: &Context, manifest: &Manifest) -> Check {
-    let merged = layer::merge(&layer::global_layers(
-        &ctx.config_dir,
-        manifest,
-        crate::machine::load_name(&ctx.state_dir).as_deref(),
-    ));
+    let merged = crate::engine::layer::global_merge(&ctx.config_dir, &ctx.state_dir, manifest);
     let declared: Vec<String> = merged
         .agents
         .enabled
@@ -405,7 +547,28 @@ fn check_agents(ctx: &Context, manifest: &Manifest) -> Check {
                 .collect()
         });
     let mut diags = Vec::new();
+    let pins = match crate::installer::Lock::load_or_default(&ctx.config_dir) {
+        Ok(lock) => Some(lock),
+        Err(error) => {
+            diags.push(Diagnostic::error("invalid_agent_lock", error.to_string()));
+            None
+        }
+    };
     for id in &declared {
+        if pins
+            .as_ref()
+            .is_some_and(|lock| !lock.agents.contains_key(id))
+        {
+            diags.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "agent_unpinned",
+                    format!("agent `{id}` is configured but has no pin in muster.lock"),
+                )
+                .with_path(id.clone())
+                .with_suggestion("pin the agent version in muster.lock"),
+            );
+        }
         // Unknown ids are reported by the `adapters` check (invalid config).
         let Some(adapter) = adapters::find(id) else {
             continue;
@@ -427,16 +590,25 @@ fn check_agents(ctx: &Context, manifest: &Manifest) -> Check {
             );
             continue;
         }
-        let Some(exe) = machine::find_executable(id) else {
+        let binary = pins
+            .as_ref()
+            .and_then(|lock| lock.agents.get(id))
+            .map(|pin| crate::installer::default_bin(id, pin))
+            .unwrap_or(adapter.binary);
+        let local = crate::installer::bin_dir().ok().map(|dir| dir.join(binary));
+        let executable = local
+            .filter(|path| path.is_file())
+            .or_else(|| machine::find_executable(binary));
+        let Some(exe) = executable else {
             diags.push(
                 Diagnostic::new(
                     Severity::Warning,
                     "missing_binary",
-                    format!("{} is enabled but `{id}` is not on PATH", adapter.name),
+                    format!("{} is enabled but `{binary}` is not on PATH", adapter.name),
                 )
                 .with_path(id.clone())
                 .with_suggestion(format!(
-                    "install {} (`{id}`, version {} or newer) or remove `{id}` from [agents] enabled",
+                    "install {} (`{binary}`, version {} or newer) or remove `{id}` from [agents] enabled",
                     adapter.name, adapter.min_version
                 )),
             );
@@ -569,6 +741,29 @@ fn check_repo(ctx: &Context) -> Check {
         )),
         None => {}
     }
+    if let Ok(Some(pin)) = crate::fleet_state::TrustAnchor::load(&ctx.state_dir) {
+        if pin.tofu {
+            let fingerprint = crate::fleet_state::FleetState::load(&ctx.config_dir)
+                .ok()
+                .flatten()
+                .map(|s| crate::signing::fingerprint(&s.payload.signer))
+                .unwrap_or_else(|| "unknown".into());
+            diags.push(
+                Diagnostic::new(
+                    Severity::Info,
+                    "trust_pin_unconfirmed",
+                    format!(
+                        "trust_pin_unconfirmed: verify signer fingerprint out-of-band: \
+                         {fingerprint}"
+                    ),
+                )
+                .with_suggestion(
+                    "ask the admin who approved you for the fingerprint, then run \
+                     `muster sync --pull --expect-signer <fingerprint>` to confirm the pin",
+                ),
+            );
+        }
+    }
     Check::new("repo", diags)
 }
 
@@ -578,7 +773,11 @@ fn check_vault(ctx: &Context) -> Check {
     if !dir.is_dir() {
         return Check::new("vault", Vec::new());
     }
-    let identity = Identity::load(&ctx.state_dir).ok();
+    let identity = if ctx.fleet_state_invalid {
+        None
+    } else {
+        Identity::load(&ctx.state_dir).ok()
+    };
     let problems = Vault::open(&ctx.config_dir).and_then(|v| v.verify(identity.as_ref()));
     let diags = match problems {
         Ok(problems) => problems
@@ -677,11 +876,7 @@ fn engine_suggestion(code: &str) -> &'static str {
 /// Every secret reference in MCP `env`/`headers`: one provider check per
 /// scheme, then one resolution per reference (values dropped at once).
 fn check_keys(ctx: &Context, manifest: &Manifest) -> Check {
-    let merged = layer::merge(&layer::global_layers(
-        &ctx.config_dir,
-        manifest,
-        crate::machine::load_name(&ctx.state_dir).as_deref(),
-    ));
+    let merged = crate::engine::layer::global_merge(&ctx.config_dir, &ctx.state_dir, manifest);
     let mut diags = Vec::new();
     let mut by_scheme: BTreeMap<Scheme, Vec<(String, SecretRef)>> = BTreeMap::new();
     for (server, config) in &merged.mcp {
@@ -704,9 +899,9 @@ fn check_keys(ctx: &Context, manifest: &Manifest) -> Check {
         }
     }
 
-    let mut providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
     for (scheme, references) in by_scheme {
-        let provider = providers.provider(scheme);
+        let provider = secret_providers.provider(scheme);
         let description = provider.describe();
         let hint = |code: &str| key_suggestion(code, description.name, description.binary);
         if let Err(e) = provider.check() {
@@ -764,6 +959,67 @@ fn key_suggestion(code: &str, provider: &str, binary: Option<&str>) -> String {
     }
 }
 
+/// Resolve each configured endpoint on this machine, without retaining values
+/// or reporting external secret CLI output. Network validation is separate.
+fn check_ai_providers(ctx: &Context, manifest: &Manifest) -> Check {
+    let merged = crate::engine::layer::global_merge(&ctx.config_dir, &ctx.state_dir, manifest);
+    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let mut diagnostics = Vec::new();
+    for (id, ai_provider) in &merged.ai_providers {
+        if let Some(reference) = &ai_provider.key {
+            if secret_providers.resolve(reference).is_err() {
+                diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "secret_reference_unresolved",
+                        format!("provider `{id}` key cannot be resolved on this machine"),
+                    )
+                    .with_path(format!("providers.{id}"))
+                    .with_suggestion("make the referenced secret available on this machine"),
+                );
+            }
+        }
+    }
+    for (agent, id) in &merged.agents.ai_providers {
+        if merged
+            .agents
+            .enabled
+            .as_ref()
+            .is_some_and(|enabled| !enabled.contains(agent))
+        {
+            continue;
+        }
+        let Some(ai_provider) = merged.ai_providers.get(id) else {
+            continue;
+        };
+        let Some(adapter) = adapters::find(agent) else {
+            continue;
+        };
+        diagnostics.extend(adapter.provider_diagnostics(id, ai_provider));
+        if ai_provider.key.is_some() || !adapter.subscription_login(ai_provider.kind) {
+            continue;
+        }
+        let Some((status, _)) = crate::commands::provider::login_commands(agent) else {
+            continue;
+        };
+        if machine::find_executable(adapter.binary)
+            .is_some_and(|binary| crate::commands::provider::logged_in(&binary, status))
+        {
+            continue;
+        }
+        diagnostics.push(
+            Diagnostic::new(
+                Severity::Warning,
+                "provider_login_required",
+                format!("agent `{agent}` needs a subscription login on this machine"),
+            )
+            .with_path(format!("providers.{id}"))
+            .with_suggestion(format!("run `muster provider login {agent}`")),
+        );
+    }
+    Check::new("providers", diagnostics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_version;
@@ -778,5 +1034,10 @@ mod tests {
         assert_eq!(parse_version("no version here"), None);
         assert_eq!(parse_version("1.2.3.4"), None);
         assert!(parse_version("0.9.3").unwrap() < parse_version("1.0.0").unwrap());
+        let codex = crate::adapters::find("codex").unwrap();
+        assert!(
+            parse_version("codex-cli 0.166.0").unwrap()
+                >= parse_version(codex.min_version).unwrap()
+        );
     }
 }

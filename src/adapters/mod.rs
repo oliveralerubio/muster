@@ -8,10 +8,16 @@
 //! [`Adapter::render`] and write the results. Render only rewrites the keys it
 //! manages and keeps everything else in the file.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod config;
+pub mod copilot;
+pub mod cursor;
+pub mod hermes;
 pub mod opencode;
+pub mod pi;
+pub(crate) mod yaml;
 
 use std::collections::BTreeMap;
 
@@ -20,7 +26,7 @@ use serde_json::{Map, Value};
 
 use crate::errors::MusterError;
 use crate::output::{Diagnostic, Severity};
-use crate::secrets::SecretValue;
+use crate::secrets::{SecretAccess, SecretValue};
 use config::{AgentsConfig, McpServer, Transport};
 
 /// Where a managed path is rooted.
@@ -45,6 +51,7 @@ pub enum Scope {
 pub enum FileFormat {
     Json,
     Toml,
+    Yaml,
     Markdown,
     /// Whole file owned by Muster (managed dotfiles).
     Text,
@@ -73,8 +80,12 @@ pub enum Capability {
     McpStdio,
     McpRemote,
     Models,
+    AiProviders,
     Permissions,
     Hooks,
+    Skills,
+    Subagents,
+    Packages,
 }
 
 impl Capability {
@@ -84,8 +95,12 @@ impl Capability {
             Self::McpStdio => "stdio MCP servers",
             Self::McpRemote => "remote MCP servers",
             Self::Models => "models",
+            Self::AiProviders => "providers",
             Self::Permissions => "permissions",
             Self::Hooks => "hooks",
+            Self::Skills => "skills",
+            Self::Subagents => "subagents",
+            Self::Packages => "packages",
         }
     }
 }
@@ -96,13 +111,50 @@ impl Capability {
 /// calls a provider).
 #[derive(Debug, Clone, Copy)]
 pub struct Desired<'a> {
+    /// Absolute config repository path used by runtime secret helpers.
+    pub config_dir: &'a std::path::Path,
     pub agents: &'a AgentsConfig,
+    pub ai_providers: &'a BTreeMap<String, config::AiProvider>,
     pub mcp: &'a BTreeMap<String, McpServer>,
     /// Contents of the canonical AGENTS.md, when declared and present.
     pub instructions: Option<&'a str>,
     /// Resolved secrets injected into MCP env and headers; render stays pure.
     pub secrets: &'a BTreeMap<String, SecretValue>,
+    /// Which agents may receive which of those secrets (deny by default).
+    pub access: &'a SecretAccess,
+    /// Agent Skills read from `[agents.skills]`: skill name -> file path
+    /// relative to the skill directory (`SKILL.md`, `refs/x.md`) -> contents.
+    pub skills: &'a Skills,
+    /// Custom subagents read from `[agents.subagents]`: file stem -> subagent.
+    pub subagents: &'a Subagents,
 }
+
+/// Skill name -> relative file path -> contents.
+pub type Skills = BTreeMap<String, BTreeMap<String, String>>;
+
+/// One canonical subagent: `<source>/<name>.md`, YAML frontmatter with
+/// `name`/`description` (required) and `tools`/`model` (optional), Markdown
+/// body as the system prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Subagent {
+    pub name: String,
+    pub description: String,
+    pub tools: Vec<String>,
+    pub model: Option<String>,
+    /// Frontmatter keys beyond the canonical `name`/`description`/`tools`/
+    /// `model`; adapters that rewrite the file (Codex, OpenCode) cannot
+    /// carry them over and warn `subagent_field_untranslated` (the adapters
+    /// that install the file byte-exact preserve them silently).
+    pub extra_fields: Vec<String>,
+    /// Markdown after the frontmatter (the system prompt).
+    pub body: String,
+    /// The whole source file, installed byte-exact by adapters whose native
+    /// format matches the canonical one.
+    pub source: String,
+}
+
+/// Subagent name (file stem) -> subagent.
+pub type Subagents = BTreeMap<String, Subagent>;
 
 impl Desired<'_> {
     /// Features this configuration uses (drives "not supported" diagnostics).
@@ -128,6 +180,9 @@ impl Desired<'_> {
         {
             used.push(Capability::McpRemote);
         }
+        if !self.agents.ai_providers.is_empty() {
+            used.push(Capability::AiProviders);
+        }
         if !self.agents.models.is_empty() {
             used.push(Capability::Models);
         }
@@ -136,6 +191,15 @@ impl Desired<'_> {
         }
         if !self.agents.hooks.is_empty() {
             used.push(Capability::Hooks);
+        }
+        if !self.skills.is_empty() {
+            used.push(Capability::Skills);
+        }
+        if !self.subagents.is_empty() {
+            used.push(Capability::Subagents);
+        }
+        if !self.agents.packages.is_empty() {
+            used.push(Capability::Packages);
         }
         used
     }
@@ -162,24 +226,69 @@ impl std::fmt::Debug for RenderedFile {
     }
 }
 
+/// A whole file Muster owns at a path computed at render time (one file of
+/// an installed skill), outside the adapter's static [`ManagedFile`] list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedTreeFile {
+    pub base: Base,
+    /// Path relative to `base`.
+    pub path: String,
+    /// Path relative to a project root; `None` = user scope only.
+    pub project: Option<String>,
+    pub contents: String,
+}
+
 #[derive(Debug, Default)]
 pub struct RenderPlan {
     pub files: Vec<RenderedFile>,
+    /// Whole files at render-time paths (always [`FileFormat::Text`]).
+    pub tree: Vec<RenderedTreeFile>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
+type ProjectRenderFn = fn(&Desired, &Current, Option<&str>, &mut RenderPlan);
+
 type RenderFn = fn(&Desired, &Current, &mut RenderPlan) -> Result<(), MusterError>;
 
+/// Native directories searched for installed context, in each target scope.
+#[derive(Clone, Copy)]
+pub struct ContextRoots {
+    pub base: Base,
+    pub skills: &'static str,
+    pub project_skills: &'static str,
+    pub subagents: Option<&'static str>,
+    pub project_subagents: Option<&'static str>,
+}
+
 /// One agent adapter. `render: None` means listed but not implemented.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub struct Adapter {
     pub id: &'static str,
     pub name: &'static str,
+    /// Executable name on `PATH` (detection, doctor, installer default).
+    pub binary: &'static str,
     pub experimental: bool,
     pub platforms: &'static [&'static str],
     pub min_version: &'static str,
     pub capabilities: &'static [Capability],
     pub files: &'static [ManagedFile],
+    #[serde(skip)]
+    pub context_roots: ContextRoots,
+    /// Whether project instructions share their destination with other agents.
+    #[serde(skip)]
+    pub shared_project_instructions: bool,
+    #[serde(skip)]
+    render_project: Option<ProjectRenderFn>,
+    #[serde(skip)]
+    pub provider_kinds: &'static [config::AiProviderKind],
+    #[serde(skip)]
+    pub runtime_key_helper: bool,
+    #[serde(skip)]
+    pub login_kind: Option<config::AiProviderKind>,
+    #[serde(skip)]
+    pub provider_diagnostics: fn(&str, &config::AiProvider) -> Vec<Diagnostic>,
+    #[serde(skip)]
+    sensitive_values: fn(&std::path::Path, &str) -> BTreeMap<String, SecretValue>,
     #[serde(skip)]
     render: Option<RenderFn>,
 }
@@ -187,6 +296,84 @@ pub struct Adapter {
 impl Adapter {
     pub fn available(&self) -> bool {
         self.render.is_some()
+    }
+
+    pub(crate) fn reads_shared_project_mcp(&self) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.project == Some(SHARED_PROJECT_MCP))
+    }
+
+    pub fn supports(&self, capability: Capability) -> bool {
+        self.capabilities.contains(&capability)
+    }
+
+    pub(crate) fn supports_ai_provider(&self, kind: config::AiProviderKind) -> bool {
+        self.provider_kinds.contains(&kind)
+    }
+
+    pub fn uses_runtime_key_helper(&self, provider: &config::AiProvider) -> bool {
+        self.runtime_key_helper && provider.api_key_helper == Some(true)
+    }
+
+    pub fn subscription_login(&self, kind: config::AiProviderKind) -> bool {
+        self.login_kind == Some(kind)
+    }
+
+    pub fn provider_diagnostics(&self, id: &str, provider: &config::AiProvider) -> Vec<Diagnostic> {
+        (self.provider_diagnostics)(id, provider)
+    }
+
+    pub fn sensitive_values(
+        &self,
+        path: &std::path::Path,
+        contents: &str,
+    ) -> BTreeMap<String, SecretValue> {
+        (self.sensitive_values)(path, contents)
+    }
+
+    /// Compose canonical instructions with the overlay this destination can accept.
+    pub fn instruction_text(
+        &self,
+        canonical: Option<&str>,
+        overlay: Option<&str>,
+        project: bool,
+        enabled_agents: usize,
+    ) -> Option<String> {
+        let overlay = if project && (!self.shared_project_instructions || enabled_agents > 1) {
+            None
+        } else {
+            overlay
+        };
+        match (canonical, overlay) {
+            (Some(shared), Some(extra)) => Some(format!(
+                "{}\n\n## AGENTS.{}.md\n\n{}",
+                shared.trim_end(),
+                self.id,
+                extra
+            )),
+            (None, Some(extra)) => Some(format!("## AGENTS.{}.md\n\n{}", self.id, extra)),
+            _ => canonical.map(str::to_owned),
+        }
+    }
+
+    /// Render with project scope and a separate instruction overlay when needed.
+    /// The ordinary render entry point retains user-scope behavior for callers
+    /// that only need to discover native files and ownership.
+    pub fn render_scoped(
+        &self,
+        desired: &Desired,
+        current: &Current,
+        project: bool,
+        overlay: Option<&str>,
+    ) -> Result<RenderPlan, MusterError> {
+        let mut plan = self.render(desired, current)?;
+        if project {
+            if let Some(render) = self.render_project {
+                render(desired, current, overlay, &mut plan);
+            }
+        }
+        Ok(plan)
     }
 
     pub fn file(&self, path: &str) -> &'static ManagedFile {
@@ -205,7 +392,13 @@ impl Adapter {
         })?;
         let mut plan = RenderPlan::default();
         for feature in desired.features() {
-            if !self.capabilities.contains(&feature) {
+            if !self.supports(feature)
+                && match feature {
+                    Capability::AiProviders => desired.agents.ai_providers.contains_key(self.id),
+                    Capability::Packages => desired.agents.packages.contains_key(self.id),
+                    _ => true,
+                }
+            {
                 plan.diagnostics.push(
                     Diagnostic::new(
                         Severity::Warning,
@@ -225,27 +418,130 @@ impl Adapter {
     }
 }
 
-static GEMINI: Adapter = Adapter {
-    id: "gemini",
-    name: "Gemini CLI",
-    experimental: true,
-    platforms: &["linux", "macos", "windows"],
-    min_version: "",
-    capabilities: &[],
-    files: &[],
-    render: None,
-};
+pub(crate) const SHARED_PROJECT_MCP: &str = ".mcp.json";
 
 /// Every adapter Muster knows, stable ones first.
 pub static ADAPTERS: &[&Adapter] = &[
     &claude::ADAPTER,
     &codex::ADAPTER,
     &opencode::ADAPTER,
-    &GEMINI,
+    &antigravity::ADAPTER,
+    &pi::ADAPTER,
+    &cursor::ADAPTER,
+    &copilot::ADAPTER,
+    &hermes::ADAPTER,
 ];
 
 pub fn find(id: &str) -> Option<&'static Adapter> {
     ADAPTERS.iter().copied().find(|a| a.id == id)
+}
+
+/// Product names and spellings people use for an adapter id.
+const AGENT_ALIASES: &[(&str, &str)] = &[
+    ("claude-code", "claude"),
+    ("claudecode", "claude"),
+    ("claude_code", "claude"),
+    ("codex-cli", "codex"),
+    ("codexcli", "codex"),
+    ("open-code", "opencode"),
+    ("agy", "antigravity"),
+    ("pi-coding-agent", "pi"),
+    ("cursor-ide", "cursor"),
+    ("cursor-agent", "cursor"),
+    ("github-copilot", "copilot"),
+    ("gh-copilot", "copilot"),
+    ("hermes-agent", "hermes"),
+];
+
+/// The one place an agent name becomes an adapter id: a known id or a
+/// product-name alias, case-insensitive and trimmed.
+pub fn resolve_agent_id(input: &str) -> Option<&'static str> {
+    let lower = input.trim().to_ascii_lowercase();
+    if let Some(adapter) = find(&lower) {
+        return Some(adapter.id);
+    }
+    AGENT_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == lower)
+        .map(|(_, id)| *id)
+}
+
+/// Known adapter ids, comma separated, for messages.
+pub fn known_agent_ids() -> String {
+    ADAPTERS.iter().map(|a| a.id).collect::<Vec<_>>().join(", ")
+}
+
+/// The message for an unrecognised `--agent` value.
+pub fn unknown_agent_message(input: &str) -> String {
+    format!(
+        "unknown agent id \"{input}\"; known ids: {}",
+        known_agent_ids()
+    )
+}
+
+pub(crate) fn unknown_agent_error(message: impl Into<String>) -> MusterError {
+    MusterError::Usage(message.into()).with_diagnostic(
+        "unknown_agent_id",
+        Some(format!(
+            "Use one of these agent ids: {}.",
+            known_agent_ids()
+        )),
+    )
+}
+
+/// Agents the environment says are running this process, each with the
+/// variable that revealed it. Pure over `get` so it can be tested.
+pub fn detect_calling_agent_signals(
+    get: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let set = |name: &str| get(name).is_some_and(|v| !v.is_empty());
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let mut add = |id: &'static str, signal: &str| {
+        if !found.iter().any(|(existing, _)| *existing == id) {
+            found.push((id, signal.to_owned()));
+        }
+    };
+    if get("CLAUDECODE").as_deref() == Some("1") {
+        add("claude", "CLAUDECODE");
+    }
+    if set("CLAUDE_CODE_ENTRYPOINT") {
+        add("claude", "CLAUDE_CODE_ENTRYPOINT");
+    }
+    // CODEX_COMPANION_* is set by the Codex plugin inside Claude Code: not a signal.
+    if set("CODEX_THREAD_ID") {
+        add("codex", "CODEX_THREAD_ID");
+    }
+    if set("OPENCODE_SESSION_ID") {
+        add("opencode", "OPENCODE_SESSION_ID");
+    }
+    if set("ANTIGRAVITY_AGENT") {
+        add("antigravity", "ANTIGRAVITY_AGENT");
+    }
+    if set("PI_CODING_AGENT") {
+        add("pi", "PI_CODING_AGENT");
+    }
+    if set("CURSOR_AGENT") {
+        add("cursor", "CURSOR_AGENT");
+    }
+    if set("COPILOT_CLI") {
+        add("copilot", "COPILOT_CLI");
+    }
+    if let Some(value) = get("AI_AGENT") {
+        let lower = value.trim().to_ascii_lowercase();
+        let token = lower.split('_').next().unwrap_or("");
+        if let Some(id) = resolve_agent_id(token) {
+            add(id, "AI_AGENT");
+        }
+    }
+    found
+}
+
+/// Adapter ids of the agents detected in the process environment.
+pub fn detect_calling_agents(get: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    detect_calling_agent_signals(get)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Adapters applied when `[agents] enabled` is not set.
@@ -267,12 +563,76 @@ pub fn is_secret_reference(value: &str) -> bool {
     crate::secrets::is_reference(value)
 }
 
-/// `map` with secret references replaced by their resolved values; a reference
-/// that could not be resolved drops its key with a warning.
+/// One whole file per skill file: `<global_dir>/<skill>/<rel>` under `base`,
+/// and `<project_dir>/<skill>/<rel>` under a project root.
+fn push_skills(
+    desired: &Desired,
+    base: Base,
+    global_dir: &str,
+    project_dir: &str,
+    plan: &mut RenderPlan,
+) {
+    for (skill, files) in desired.skills {
+        for (rel, contents) in files {
+            plan.tree.push(RenderedTreeFile {
+                base,
+                path: format!("{global_dir}/{skill}/{rel}"),
+                project: Some(format!("{project_dir}/{skill}/{rel}")),
+                contents: contents.clone(),
+            });
+        }
+    }
+}
+
+/// One whole file per subagent, installed byte-exact (adapters whose native
+/// subagent format matches the canonical Markdown one), with its native suffix.
+fn push_subagents_raw(
+    desired: &Desired,
+    base: Base,
+    global_dir: &str,
+    project_dir: &str,
+    suffix: &str,
+    plan: &mut RenderPlan,
+) {
+    for subagent in desired.subagents.values() {
+        plan.tree.push(RenderedTreeFile {
+            base,
+            path: format!("{global_dir}/{}{suffix}", subagent.name),
+            project: Some(format!("{project_dir}/{}{suffix}", subagent.name)),
+            contents: subagent.source.clone(),
+        });
+    }
+}
+
+/// US 24: warn once per subagent about a canonical field this adapter cannot
+/// translate. Diagnostic, never an error; the rest of the file is written.
+fn untranslated_field(
+    adapter: &Adapter,
+    subagent: &str,
+    field: &str,
+    why: &str,
+    plan: &mut RenderPlan,
+) {
+    plan.diagnostics.push(
+        Diagnostic::new(
+            Severity::Warning,
+            "subagent_field_untranslated",
+            format!(
+                "{}: subagent `{subagent}` field `{field}`: {why}; not written for this agent",
+                adapter.name
+            ),
+        )
+        .with_path(format!("{}.md", subagent)),
+    );
+}
+
+/// `map` with secret references replaced by their resolved values. A
+/// reference this agent is not allowed to receive, or that could not be
+/// resolved, drops its key with a warning (never the value or the reference).
 fn resolve_mcp_map(
     map: &BTreeMap<String, String>,
-    secrets: &BTreeMap<String, SecretValue>,
-    adapter: &str,
+    desired: &Desired,
+    adapter: &Adapter,
     server: &str,
     plan: &mut RenderPlan,
 ) -> BTreeMap<String, String> {
@@ -280,23 +640,94 @@ fn resolve_mcp_map(
     for (key, value) in map {
         if !is_secret_reference(value) {
             kept.insert(key.clone(), value.clone());
-        } else if let Some(secret) = secrets.get(value) {
-            kept.insert(key.clone(), secret.expose().to_owned());
-        } else {
-            plan.diagnostics.push(
-                Diagnostic::new(
-                    Severity::Warning,
-                    "secret_reference_unresolved",
-                    format!(
-                        "{adapter}: MCP server `{server}` key `{key}` references a secret \
-                         that could not be resolved, so it was not written"
-                    ),
-                )
-                .with_path(format!("mcp.{server}")),
-            );
+            continue;
         }
+        let (code, why) = if let Some(denied) = desired.access.mcp_denied_agent(adapter.id, value) {
+            (
+                "secret_not_allowed_for_agent",
+                format!(
+                    "{value} is not allowed for agent `{}` (allowed: {}; add it to \
+                     [secrets.\"{value}\"] allow in muster.toml)",
+                    denied,
+                    desired.access.allowed_list(value)
+                ),
+            )
+        } else if let Some(secret) = desired.secrets.get(value) {
+            kept.insert(key.clone(), secret.expose().to_owned());
+            continue;
+        } else {
+            (
+                "secret_reference_unresolved",
+                "it references a secret that could not be resolved".to_string(),
+            )
+        };
+        plan.diagnostics.push(
+            Diagnostic::new(
+                Severity::Warning,
+                code,
+                format!(
+                    "{}: MCP server `{server}` key `{key}`: {why}, so it was not written",
+                    adapter.name
+                ),
+            )
+            .with_path(format!("mcp.{server}")),
+        );
     }
     kept
+}
+
+fn render_json_mcp(
+    adapter: &Adapter,
+    file: &'static ManagedFile,
+    remote_type: Option<&str>,
+    desired: &Desired,
+    current: &Current,
+    plan: &mut RenderPlan,
+) -> Result<(), MusterError> {
+    let mut object = json_object(current.get(file.path), file.path)?;
+    let servers = child_object(&mut object, "mcpServers");
+
+    for (name, server) in desired.mcp {
+        let mut entry = Map::new();
+        match transport(name, server)? {
+            Transport::Stdio { command } => {
+                entry.insert("command".into(), Value::String(command.to_string()));
+                if !server.args.is_empty() {
+                    let args: Vec<Value> = server.args.iter().cloned().map(Value::String).collect();
+                    entry.insert("args".into(), Value::Array(args));
+                }
+                let env = resolve_mcp_map(&server.env, desired, adapter, name, plan);
+                if !env.is_empty() {
+                    let map: Map<String, Value> = env
+                        .into_iter()
+                        .map(|(k, v)| (k, Value::String(v)))
+                        .collect();
+                    entry.insert("env".into(), Value::Object(map));
+                }
+            }
+            Transport::Remote { url } => {
+                if let Some(kind) = remote_type {
+                    entry.insert("type".into(), kind.into());
+                }
+                entry.insert("url".into(), Value::String(url.to_string()));
+                let headers = resolve_mcp_map(&server.headers, desired, adapter, name, plan);
+                if !headers.is_empty() {
+                    let map: Map<String, Value> = headers
+                        .into_iter()
+                        .map(|(k, v)| (k, Value::String(v)))
+                        .collect();
+                    entry.insert("headers".into(), Value::Object(map));
+                }
+            }
+        }
+        servers.insert(name.clone(), Value::Object(entry));
+    }
+
+    plan.files.push(RenderedFile {
+        file,
+        contents: json_text(object),
+    });
+    Ok(())
 }
 
 fn transport<'a>(name: &str, server: &'a McpServer) -> Result<Transport<'a>, MusterError> {
@@ -349,7 +780,7 @@ const BLOCK_END: &str = "<!-- END MUSTER MANAGED BLOCK -->";
 
 /// Replace (or append) Muster's managed block in a Markdown file, keeping the
 /// rest of the file as the user wrote it.
-fn markdown_block(current: Option<&String>, body: &str) -> String {
+pub(crate) fn markdown_block(current: Option<&String>, body: &str) -> String {
     let block = format!("{BLOCK_BEGIN}\n{}\n{BLOCK_END}\n", body.trim_end());
     let Some(text) = current.filter(|t| !t.trim().is_empty()) else {
         return block;
@@ -394,9 +825,196 @@ fn pascal_case(snake: &str) -> String {
         .collect()
 }
 
+/// Authorized AI endpoint shared by the native renderers. Never log this view.
+struct ResolvedAiProvider<'a> {
+    id: &'a str,
+    kind: config::AiProviderKind,
+    base_url: Option<&'a str>,
+    key: Option<&'a SecretValue>,
+    env_key: Option<&'a str>,
+    helper_reference: Option<&'a str>,
+    default_model: Option<&'a str>,
+}
+
+/// The selected endpoint, after enforcing per-agent secret access. A missing
+/// credential skips the entire endpoint rather than accidentally using old auth.
+fn selected_ai_provider<'a>(
+    desired: &'a Desired<'_>,
+    adapter: &Adapter,
+    plan: &mut RenderPlan,
+) -> Option<ResolvedAiProvider<'a>> {
+    let id = desired.agents.ai_providers.get(adapter.id)?;
+    let provider = desired.ai_providers.get(id)?;
+    if !adapter.supports_ai_provider(provider.kind) {
+        plan.diagnostics.push(
+            Diagnostic::new(
+                Severity::Warning,
+                "provider_kind_unsupported",
+                format!(
+                    "{} cannot render provider `{id}` with this kind",
+                    adapter.name
+                ),
+            )
+            .with_path(format!("providers.{id}")),
+        );
+        return None;
+    }
+    let runtime_helper = adapter.uses_runtime_key_helper(provider);
+    if let Some(reference) = &provider.key {
+        let code = if !desired.access.allows(adapter.id, reference) {
+            Some("secret_not_allowed_for_agent")
+        } else if !runtime_helper && !desired.secrets.contains_key(reference) {
+            Some("secret_reference_unresolved")
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            plan.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    code,
+                    format!(
+                        "{}: provider `{id}` skipped: key unavailable or not allowed",
+                        adapter.name
+                    ),
+                )
+                .with_path(format!("providers.{id}")),
+            );
+            return None;
+        }
+    }
+    Some(ResolvedAiProvider {
+        id,
+        kind: provider.kind,
+        base_url: provider.base_url.as_deref(),
+        key: provider
+            .key
+            .as_ref()
+            .and_then(|key| desired.secrets.get(key)),
+        env_key: provider
+            .key
+            .as_deref()
+            .and_then(|key| key.strip_prefix("env://")),
+        helper_reference: runtime_helper.then_some(provider.key.as_deref()).flatten(),
+        default_model: provider.default_model.as_deref(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_rules_belong_to_adapters() {
+        use config::{AiProvider, AiProviderKind};
+        let provider = AiProvider {
+            kind: AiProviderKind::Anthropic,
+            base_url: None,
+            default_model: None,
+            key: Some("native://test/key".into()),
+            api_key_helper: Some(true),
+        };
+        assert!(claude::ADAPTER.uses_runtime_key_helper(&provider));
+        assert!(!codex::ADAPTER.uses_runtime_key_helper(&provider));
+        assert!(!codex::ADAPTER.supports_ai_provider(AiProviderKind::Anthropic));
+        assert!(claude::ADAPTER.supports_ai_provider(AiProviderKind::Anthropic));
+        assert!(claude::ADAPTER
+            .provider_diagnostics("test", &provider)
+            .is_empty());
+        assert_eq!(
+            opencode::ADAPTER.provider_diagnostics("test", &provider)[0].code,
+            "provider_plaintext_key"
+        );
+        assert!(claude::ADAPTER.subscription_login(AiProviderKind::Anthropic));
+        assert!(!claude::ADAPTER.subscription_login(AiProviderKind::Openai));
+    }
+
+    #[test]
+    fn native_credentials_are_declared_by_the_adapter() {
+        let values = claude::ADAPTER.sensitive_values(std::path::Path::new("/home/.claude/settings.json"),
+            r#"{"env":{"ANTHROPIC_API_KEY":"old-key","ANTHROPIC_AUTH_TOKEN":"old-token","OTHER":"public"}}"#);
+        assert_eq!(values.len(), 2);
+        assert_eq!(
+            values["claude-settings://ANTHROPIC_API_KEY"].expose(),
+            "old-key"
+        );
+        assert!(claude::ADAPTER
+            .sensitive_values(std::path::Path::new("/home/other.json"), "{}")
+            .is_empty());
+        assert!(codex::ADAPTER
+            .sensitive_values(std::path::Path::new("/home/.claude/settings.json"), "{}")
+            .is_empty());
+    }
+
+    #[test]
+    fn native_context_roots_belong_to_adapters() {
+        assert_eq!(opencode::ADAPTER.context_roots.base, Base::XdgConfig);
+        assert_eq!(opencode::ADAPTER.context_roots.skills, "opencode/skills");
+        assert_eq!(
+            opencode::ADAPTER.context_roots.project_skills,
+            ".opencode/skills"
+        );
+        assert_eq!(
+            antigravity::ADAPTER.context_roots.project_subagents,
+            Some(".agents/agents")
+        );
+        assert_eq!(hermes::ADAPTER.context_roots.subagents, None);
+    }
+
+    #[test]
+    fn project_instruction_destinations_belong_to_adapters() {
+        assert!(!claude::ADAPTER.shared_project_instructions);
+        assert!(codex::ADAPTER.shared_project_instructions);
+        assert!(hermes::ADAPTER.shared_project_instructions);
+        let desired = Desired {
+            config_dir: std::path::Path::new("/config"),
+            agents: &Default::default(),
+            ai_providers: &Default::default(),
+            mcp: &Default::default(),
+            instructions: Some("shared"),
+            secrets: &Default::default(),
+            access: &Default::default(),
+            skills: &Default::default(),
+            subagents: &Default::default(),
+        };
+        let plan = claude::ADAPTER
+            .render_scoped(&desired, &Current::new(), true, Some("overlay"))
+            .unwrap();
+        assert!(plan
+            .files
+            .iter()
+            .any(|f| f.file.project == Some("CLAUDE.md")
+                && f.contents
+                    .contains("@AGENTS.md\n\n## AGENTS.claude.md\n\noverlay")));
+    }
+
+    #[test]
+    fn project_scope_diagnostics_belong_to_adapters() {
+        let mut agents = config::AgentsConfig::default();
+        agents.models.insert("hermes".into(), "test-model".into());
+        let desired = Desired {
+            config_dir: std::path::Path::new("/config"),
+            agents: &agents,
+            ai_providers: &Default::default(),
+            mcp: &Default::default(),
+            instructions: None,
+            secrets: &Default::default(),
+            access: &Default::default(),
+            skills: &Default::default(),
+            subagents: &Default::default(),
+        };
+        assert!(hermes::ADAPTER
+            .render(&desired, &Current::new())
+            .unwrap()
+            .diagnostics
+            .is_empty());
+        let plan = hermes::ADAPTER
+            .render_scoped(&desired, &Current::new(), true, None)
+            .unwrap();
+        assert_eq!(plan.diagnostics.len(), 1);
+        assert_eq!(plan.diagnostics[0].code, "unsupported_feature");
+        assert_eq!(plan.diagnostics[0].message, "Hermes Agent MCP servers and model settings are user-scoped only; skipped for this project");
+    }
 
     #[test]
     fn markdown_block_replaces_only_its_own_block() {
@@ -416,5 +1034,86 @@ mod tests {
     fn pascal_case_maps_hook_events() {
         assert_eq!(pascal_case("pre_tool_use"), "PreToolUse");
         assert_eq!(pascal_case("stop"), "Stop");
+    }
+}
+
+#[cfg(test)]
+mod agent_id_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn detect(vars: &[(&str, &str)]) -> Vec<&'static str> {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        detect_calling_agents(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn resolves_ids_and_aliases_case_insensitively() {
+        assert_eq!(resolve_agent_id("claude"), Some("claude"));
+        assert_eq!(resolve_agent_id("Claude-Code"), Some("claude"));
+        assert_eq!(resolve_agent_id("claudecode"), Some("claude"));
+        assert_eq!(resolve_agent_id("agy"), Some("antigravity"));
+        assert_eq!(resolve_agent_id("codex-cli"), Some("codex"));
+        assert_eq!(resolve_agent_id("pi-coding-agent"), Some("pi"));
+        assert_eq!(resolve_agent_id("Cursor-IDE"), Some("cursor"));
+        assert_eq!(resolve_agent_id("cursor-agent"), Some("cursor"));
+        assert_eq!(resolve_agent_id("GitHub-Copilot"), Some("copilot"));
+        assert_eq!(resolve_agent_id("gh-copilot"), Some("copilot"));
+        assert_eq!(resolve_agent_id("nope"), None);
+        assert_eq!(resolve_agent_id("claude-code-x"), None);
+    }
+
+    #[test]
+    fn unknown_message_lists_known_ids() {
+        assert_eq!(
+            unknown_agent_message("claude-code-x"),
+            "unknown agent id \"claude-code-x\"; known ids: claude, codex, opencode, antigravity, pi, cursor, copilot, hermes"
+        );
+    }
+
+    #[test]
+    fn detects_single_agents() {
+        assert_eq!(detect(&[("CLAUDECODE", "1")]), ["claude"]);
+        assert_eq!(detect(&[("CLAUDE_CODE_ENTRYPOINT", "cli")]), ["claude"]);
+        assert_eq!(detect(&[("CODEX_THREAD_ID", "t")]), ["codex"]);
+        assert_eq!(detect(&[("OPENCODE_SESSION_ID", "s")]), ["opencode"]);
+        assert_eq!(detect(&[("AI_AGENT", "opencode")]), ["opencode"]);
+        assert_eq!(detect(&[("ANTIGRAVITY_AGENT", "1")]), ["antigravity"]);
+        assert_eq!(detect(&[("PI_CODING_AGENT", "true")]), ["pi"]);
+        assert_eq!(detect(&[("CURSOR_AGENT", "1")]), ["cursor"]);
+        assert_eq!(detect(&[("COPILOT_CLI", "true")]), ["copilot"]);
+        assert!(detect(&[("CURSOR_AGENT", ""), ("COPILOT_CLI", "")]).is_empty());
+        assert_eq!(
+            detect(&[("AI_AGENT", "claude-code_2-1-332_agent")]),
+            ["claude"]
+        );
+    }
+
+    #[test]
+    fn deduplicates_and_ignores_noise() {
+        assert_eq!(
+            detect(&[
+                ("CLAUDECODE", "1"),
+                ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+                ("AI_AGENT", "claude-code_1_agent"),
+            ]),
+            ["claude"]
+        );
+        assert!(detect(&[("CODEX_COMPANION_FOO", "x")]).is_empty());
+        assert!(detect(&[("CLAUDECODE", "0")]).is_empty());
+        assert!(detect(&[("AI_AGENT", "mystery_1")]).is_empty());
+        assert!(detect(&[("AI_AGENT", "opencode-helper")]).is_empty());
+        assert!(detect(&[]).is_empty());
+    }
+
+    #[test]
+    fn nested_agents_are_all_reported() {
+        assert_eq!(
+            detect(&[("CLAUDECODE", "1"), ("CODEX_THREAD_ID", "t")]),
+            ["claude", "codex"]
+        );
     }
 }

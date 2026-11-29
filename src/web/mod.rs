@@ -9,13 +9,23 @@
 //!   its command through `cli::execute`, exactly like the CLI, and returns the
 //!   envelope plus `cli`, the equivalent command line. Reads are GET, changes
 //!   POST; confirmations need `{"confirm": true}` (the CLI's `--yes`).
+//!   Profile and MCP-server edits post the same TOML text and KEY=VALUE lists
+//!   the CLI accepts; the command stores them verbatim, so secret references
+//!   stay references and no secret value ever needs to be sent.
 //! - `POST /api/secret/reveal {"name", "confirm": true}` is the only path that
 //!   returns a secret value, and it is recorded in the local history first.
+//! - `POST /api/secret/add|rotate` accepts `path`, `value` and `confirm: true`.
+//!   The value is moved into the registry's zeroizing secret slot (the CLI fills
+//!   the same slot from stdin via `--value-stdin`) and the normal `secret.add` /
+//!   `secret.rotate` handler runs; it never reaches ordinary parameters, the
+//!   `cli` footer, responses or history.
 
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -24,6 +34,7 @@ use crate::context::{Context, Globals};
 use crate::errors::MusterError;
 use crate::output::{Envelope, Format};
 use crate::registry::{self, CommandSpec, ParamKind, Params};
+use crate::secrets::SecretValue;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const STYLE_CSS: &str = include_str!("assets/style.css");
@@ -31,17 +42,40 @@ const APP_JS: &str = include_str!("assets/app.js");
 
 const COOKIE: &str = "muster_session";
 const MAX_BODY: u64 = 64 * 1024;
+/// `POST /api/skills/file` carries a whole file (up to 256 KB, JSON-escaped).
+const MAX_FILE_BODY: u64 = 600 * 1024;
+
+/// Port `muster ui` uses unless `--port` says otherwise, so a browser tab
+/// keeps pointing at the same address across restarts.
+pub const DEFAULT_PORT: u16 = 47821;
+
+/// State files (all 0600, in the state dir):
+/// - `ui-instance.json`: port and config of the running server, so a second
+///   `muster ui` can find it instead of failing with "address in use".
+/// - `ui-login-token`: a one-time login a second invocation leaves for the
+///   running server (valid for `HANDOFF_TTL`, consumed on use).
+/// - `ui-sessions`: accepted session cookies, so open tabs survive a restart.
+const INSTANCE_FILE: &str = "ui-instance.json";
+const LOGIN_FILE: &str = "ui-login-token";
+const SESSIONS_FILE: &str = "ui-sessions";
+const HANDOFF_TTL: Duration = Duration::from_secs(600);
+const MAX_SESSIONS: usize = 32;
+const SESSION_MAX_AGE: u64 = 30 * 24 * 60 * 60;
 
 /// One API route: `GET|POST /api/<path>` runs `command`. Commands that read
-/// secrets from stdin, bootstrap identities or start servers (`init`,
-/// `secret add|rotate`, `ui`, `mcp`) are deliberately absent; secret values
-/// only leave through the audited `secret/reveal` route.
+/// stdin, bootstrap identities or start servers (`init`, `ui`, `mcp`) are
+/// absent. Secret writes use a dedicated body-only path; values only leave
+/// through the audited `secret/reveal` route.
 struct Route {
     path: &'static str,
     command: &'static str,
     post: bool,
-    /// Parameters this route does not accept (e.g. `doctor --fix` on GET).
+    /// Parameters this route does not accept (e.g. `doctor --fix` on GET, or
+    /// `profile set --from-file`, which must never read local files).
     hidden: &'static [&'static str],
+    /// Footer shown instead of the command's own line, when a different
+    /// command is the useful next step (history points at `rollback`).
+    cli_hint: Option<&'static str>,
 }
 
 const fn get(path: &'static str, command: &'static str) -> Route {
@@ -50,6 +84,7 @@ const fn get(path: &'static str, command: &'static str) -> Route {
         command,
         post: false,
         hidden: &[],
+        cli_hint: None,
     }
 }
 
@@ -59,18 +94,45 @@ const fn post(path: &'static str, command: &'static str) -> Route {
         command,
         post: true,
         hidden: &[],
+        cli_hint: None,
     }
 }
 
 const ROUTES: &[Route] = &[
     get("status", "status"),
+    get("why", "why"),
+    get("effective", "effective"),
+    get("agents", "agents"),
     get("machines", "machine.list"),
     get("members", "member.list"),
     get("groups", "group.list"),
     get("profiles", "profile.list"),
+    get("providers", "provider.list"),
+    Route {
+        hidden: &["value-stdin", "prompt", "reason"],
+        ..post("provider/add", "provider.add")
+    },
+    post("provider/rm", "provider.rm"),
+    post("provider/use", "provider.use"),
+    get("profile", "profile.show"),
     get("secrets", "secret.list"),
+    // Edits an allow policy through the same signed-publication circuit as
+    // the CLI (`secret.allow` → `trust::commit`); the panel never writes
+    // muster.toml directly.
+    post("secret/allow", "secret.allow"),
+    get("secret/requests", "secret.requests"),
+    get("secret/leases", "secret.leases"),
+    post("secret/approve", "secret.approve"),
+    post("secret/deny", "secret.deny"),
+    post("secret/revoke", "secret.revoke"),
+    Route {
+        cli_hint: Some("muster rollback <generation>"),
+        ..get("history", "history")
+    },
     get("plan", "plan"),
     get("proposals", "proposal.list"),
+    get("mcp-servers", "mcp-server.list"),
+    get("schedule", "schedule.status"),
     Route {
         hidden: &["fix"],
         ..get("doctor", "doctor")
@@ -79,29 +141,108 @@ const ROUTES: &[Route] = &[
     post("sync", "sync"),
     post("rollback", "rollback"),
     post("approve", "approve"),
+    post("reject", "reject"),
     post("revoke", "revoke"),
     post("machine/assign", "machine.assign"),
+    post("machine/sync", "machine.sync"),
     post("machine/rm", "machine.rm"),
     post("member/add", "member.add"),
     post("member/approve", "member.approve"),
+    post("member/reject", "member.reject"),
     post("member/role", "member.role"),
     post("member/profile", "member.profile"),
     post("member/rm", "member.rm"),
     post("group/create", "group.create"),
     post("group/grant", "group.grant"),
     post("group/revoke", "group.revoke"),
+    // `--from-file` would let a POST read arbitrary local files; the panel
+    // edits profiles only through the inline `--toml` text.
+    Route {
+        hidden: &["from-file"],
+        ..post("profile/set", "profile.set")
+    },
+    post("profile/rm", "profile.rm"),
+    post("mcp-server/add", "mcp-server.add"),
+    post("mcp-server/rm", "mcp-server.rm"),
     post("secret/rm", "secret.rm"),
+    Route {
+        hidden: &["value-stdin", "prompt", "reason"],
+        ..post("secret/add", "secret.add")
+    },
+    Route {
+        hidden: &["value-stdin", "prompt", "reason"],
+        ..post("secret/rotate", "secret.rotate")
+    },
     post("proposal/create", "proposal.create"),
     post("proposal/accept", "proposal.accept"),
+    get("skills", "skill.list"),
+    // `--project` and `--max-file-bytes` would let the panel probe arbitrary
+    // directories and force unbounded transcript reads.
+    Route {
+        hidden: &["project", "max-file-bytes"],
+        ..get("usage", "usage")
+    },
+    post("skills/check", "skill.check"),
+    post("skills/add", "skill.add"),
+    post("skills/update", "skill.update"),
+    post("skills/rm", "skill.rm"),
+    post("skills/pin", "skill.pin"),
+    post("skills/customize", "skill.customize"),
+    post("skills/auto-update", "skill.auto-update"),
+    // The panel names an agent and a skill; the command resolves the folder
+    // itself, so a request can never point it at an arbitrary directory.
+    post("skills/import", "skill.import"),
+    get("skills/files", "skill.files"),
+    get("skills/file", "skill.file.get"),
+    post("skills/file", "skill.file.set"),
+    get("secret/check", "secret.check"),
+    post("schedule/enable", "schedule.enable"),
+    post("schedule/disable", "schedule.disable"),
+    // `--project` would let the panel edit any directory's `muster.toml`;
+    // the panel toggles only the shared configuration.
+    Route {
+        hidden: &["project"],
+        ..post("enable", "enable")
+    },
+    Route {
+        hidden: &["project"],
+        ..post("disable", "disable")
+    },
 ];
+/// Reference schemes the panel may reveal. `env://` is excluded: it would read
+/// the panel process's own environment.
+const REVEAL_SCHEMES: &[&str] = &["native", "op", "bws", "doppler", "infisical"];
+
 /// Body keys that map to global flags rather than command parameters.
 const CONFIRM: &str = "confirm";
 const DRY_RUN: &str = "dry_run";
 
 /// Serve until SIGINT (or end of input on an interactive stdin).
-pub fn serve(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
-    let server = Server::http(("127.0.0.1", port))
-        .map_err(|e| MusterError::Operational(format!("cannot listen on 127.0.0.1:{port}: {e}")))?;
+///
+/// `port` is `None` for "the default": `DEFAULT_PORT`, falling back to a random
+/// port when another program holds it. If a `muster ui` for this same config
+/// already serves the port, nothing new is started: a fresh one-time login for
+/// the running server is printed (and opened) instead.
+pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<(), MusterError> {
+    let wanted = port.unwrap_or(DEFAULT_PORT);
+    let server = match Server::http(("127.0.0.1", wanted)) {
+        Ok(server) => server,
+        Err(bind_error) => {
+            if running_instance(&ctx.state_dir, &ctx.config_dir, wanted) {
+                return hand_off(ctx, wanted, open);
+            }
+            if port.is_some() {
+                return Err(MusterError::Operational(format!(
+                    "cannot listen on 127.0.0.1:{wanted}: {bind_error}"
+                )));
+            }
+            ctx.progress(&format!(
+                "Port {wanted} is in use by another program; using a random port."
+            ));
+            Server::http(("127.0.0.1", 0u16))
+                .map_err(|e| MusterError::Operational(format!("cannot listen on 127.0.0.1: {e}")))?
+        }
+    };
     let port = server
         .server_addr()
         .to_ip()
@@ -109,15 +250,12 @@ pub fn serve(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
         .ok_or_else(|| MusterError::Operational("server has no TCP address".into()))?;
     let token = random_hex()?;
     let url = format!("http://127.0.0.1:{port}/?token={token}");
+    let _ = write_private(
+        &ctx.state_dir.join(INSTANCE_FILE),
+        &json!({ "port": port, "pid": std::process::id(), "config": ctx.config_dir }).to_string(),
+    );
 
-    let line = match ctx.format {
-        Format::Json => json!({ "url": url, "port": port, "token": token }).to_string(),
-        Format::Text => url.clone(),
-    };
-    let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{line}");
-    let _ = stdout.flush();
-    drop(stdout);
+    announce(ctx, &url, port, &token, false);
     ctx.progress("Muster UI is running; press Ctrl-C to stop.");
     if open {
         open_browser(&url);
@@ -140,7 +278,7 @@ pub fn serve(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
         state_dir: ctx.state_dir.clone(),
         port,
         token: Some(token),
-        sessions: Vec::new(),
+        sessions: load_sessions(&ctx.state_dir),
     };
     while !stop.load(Ordering::SeqCst) {
         match server.recv() {
@@ -148,7 +286,100 @@ pub fn serve(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
             Err(_) => break,
         }
     }
+    let _ = std::fs::remove_file(ctx.state_dir.join(INSTANCE_FILE));
     Ok(())
+}
+
+/// Print the login line (`url` alone as text, an object as JSON).
+fn announce(ctx: &Context, url: &str, port: u16, token: &str, handoff: bool) {
+    let line = match ctx.format {
+        Format::Json => {
+            json!({ "url": url, "port": port, "token": token, "handoff": handoff }).to_string()
+        }
+        Format::Text => url.to_owned(),
+    };
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}");
+    let _ = stdout.flush();
+}
+
+/// A server for this config is answering on `port` (not merely a busy port):
+/// the instance file names this port and config, and the listener says it is
+/// a `muster ui`.
+fn running_instance(state_dir: &Path, config_dir: &Path, port: u16) -> bool {
+    let Ok(text) = std::fs::read_to_string(state_dir.join(INSTANCE_FILE)) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    info["port"].as_u64() == Some(u64::from(port))
+        && info["config"].as_str().map(Path::new) == Some(config_dir)
+        && probe_muster(port)
+}
+
+/// Ask the listener on `port` (without credentials) whether it is a Muster UI.
+fn probe_muster(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let mut reply = String::new();
+    stream.write_all(request.as_bytes()).is_ok()
+        && stream.read_to_string(&mut reply).is_ok()
+        && reply.contains("`muster ui`")
+}
+
+/// Leave a one-time login for the running server and print/open its URL.
+fn hand_off(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
+    let token = random_hex()?;
+    std::fs::create_dir_all(&ctx.state_dir)
+        .and_then(|()| write_private(&ctx.state_dir.join(LOGIN_FILE), &token))
+        .map_err(|e| MusterError::Operational(format!("cannot hand off the login: {e}")))?;
+    let url = format!("http://127.0.0.1:{port}/?token={token}");
+    announce(ctx, &url, port, &token, true);
+    ctx.progress(&format!(
+        "Muster UI is already running on port {port}; this is a fresh login for it."
+    ));
+    if open {
+        open_browser(&url);
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` with mode 0600, atomically.
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(contents.as_bytes())?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Sessions saved by an earlier run (32 lowercase hex characters per line).
+fn load_sessions(state_dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(state_dir.join(SESSIONS_FILE)).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.len() == 32 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect()
 }
 
 struct Ui {
@@ -216,22 +447,20 @@ impl Ui {
         let mut cookie = None;
         if !self.has_session(request) {
             let presented = query.iter().find(|(k, _)| k == "token").map(|(_, v)| v);
-            match (&self.token, presented) {
-                (Some(token), Some(given))
-                    if method == Method::Get && constant_time_eq(token, given) =>
-                {
-                    self.token = None;
-                    let session = match random_hex() {
-                        Ok(session) => session,
-                        Err(e) => return Reply::error(500, &e.to_string()),
-                    };
-                    cookie = Some(format!(
-                        "{COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict"
-                    ));
-                    self.sessions.push(session);
-                }
-                _ => return Reply::error(401, "unauthorized: open the URL printed by `muster ui`"),
+            let valid =
+                method == Method::Get && presented.is_some_and(|given| self.take_token(given));
+            if !valid {
+                return Reply::error(401, "unauthorized: open the URL printed by `muster ui`");
             }
+            let session = match random_hex() {
+                Ok(session) => session,
+                Err(e) => return Reply::error(500, &e.to_string()),
+            };
+            cookie = Some(format!(
+                "{COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_MAX_AGE}"
+            ));
+            self.sessions.push(session);
+            self.persist_sessions();
         }
         let mut reply = self.route(request, &method, &path, &query);
         reply.cookie = cookie;
@@ -262,7 +491,14 @@ impl Ui {
                             .collect();
                         self.api(&name, false, body)
                     }
-                    Method::Post => match read_json(request) {
+                    Method::Post => match read_json(
+                        request,
+                        if name == "skills/file" {
+                            MAX_FILE_BODY
+                        } else {
+                            MAX_BODY
+                        },
+                    ) {
                         Ok(body) => self.api(&name, true, body),
                         Err(reply) => reply,
                     },
@@ -274,13 +510,18 @@ impl Ui {
     }
 
     fn api(&mut self, name: &str, post: bool, body: Map<String, Value>) -> Reply {
-        match (name, post) {
-            ("history", false) => return self.history(),
-            ("secret/reveal", true) => return self.reveal(body),
-            _ => {}
+        if name == "onboarding" {
+            return if !post {
+                self.onboarding()
+            } else {
+                Reply::error(405, "wrong method for /api/onboarding")
+            };
+        }
+        if name == "secret/reveal" && post {
+            return self.reveal(body);
         }
         let Some(route) = ROUTES.iter().find(|r| r.path == name && r.post == post) else {
-            let other = ROUTES.iter().any(|r| r.path == name) || name == "history";
+            let other = ROUTES.iter().any(|r| r.path == name);
             return if other || name == "secret/reveal" {
                 Reply::error(405, &format!("wrong method for /api/{name}"))
             } else {
@@ -288,11 +529,21 @@ impl Ui {
             };
         };
         let spec = registry::find(route.command).expect("routes map to registered commands");
-        let (params, flags) = match parse_params(spec, route.hidden, body) {
+        let mut body = body;
+        let secret = match take_secret_input(spec, &mut body) {
+            Ok(secret) => secret,
+            Err(reply) => return reply,
+        };
+        let (mut params, flags) = match parse_params(spec, route.hidden, body) {
             Ok(parsed) => parsed,
             Err(e) => return self.failure(spec, &cli_line(spec, &[], Flags::default()), e),
         };
-        self.execute(spec, &params, flags)
+        if secret.is_some() {
+            // The footer shows the CLI equivalent, which reads the value on stdin.
+            params.push(("value-stdin".into(), Value::Bool(true)));
+        }
+        let hint = route.cli_hint;
+        self.execute_as(spec, &params, flags, secret, hint)
     }
 
     /// Run a command exactly like the CLI does (`cli::execute`, never prompting:
@@ -303,10 +554,24 @@ impl Ui {
         params: &[(String, Value)],
         flags: Flags,
     ) -> Reply {
-        let cli = cli_line(spec, params, flags);
+        self.execute_as(spec, params, flags, None, None)
+    }
+
+    fn execute_as(
+        &self,
+        spec: &'static CommandSpec,
+        params: &[(String, Value)],
+        flags: Flags,
+        secret: Option<SecretValue>,
+        cli_hint: Option<&str>,
+    ) -> Reply {
+        let cli = cli_hint.map_or_else(|| cli_line(spec, params, flags), str::to_owned);
         let mut typed = Params::default();
         for (k, v) in params {
             typed.set(k.clone(), v.clone());
+        }
+        if let Some(secret) = secret {
+            typed.set_secret(secret);
         }
         let globals = Globals {
             config: Some(self.config_dir.clone()),
@@ -315,6 +580,8 @@ impl Ui {
             dry_run: flags.dry_run,
             quiet: true,
             verbose: false,
+            audit_actor: None,
+            web_approval: flags.confirm,
         };
         let (envelope, code) = crate::cli::execute(spec, globals, &typed, false);
         // A command that ran but reported problems (e.g. doctor) keeps its result.
@@ -338,10 +605,104 @@ impl Ui {
         )
     }
 
+    /// Read-only onboarding metadata that works before and after `muster init`.
+    /// Never exposes private keys, recovery keys, or embedded remote credentials.
+    fn onboarding(&self) -> Reply {
+        let manifest_path = self.config_dir.join(crate::manifest::FILE_NAME);
+        let initialized = manifest_path.is_file();
+        let config_path = self.config_dir.display().to_string();
+        let schedule_enabled = crate::commands::schedule::is_enabled();
+
+        if !initialized {
+            return envelope(
+                "onboarding",
+                true,
+                json!({
+                    "initialized": false,
+                    "config_path": config_path,
+                    "has_remote": false,
+                    "remote_url": Value::Null,
+                    "signer_fingerprint": Value::Null,
+                    "machine_count": 0,
+                    "team_mode": false,
+                    "has_synced": false,
+                    "schedule_enabled": schedule_enabled,
+                    "unmanaged_skills_count": 0,
+                    "has_agent_config": false,
+                }),
+                Vec::new(),
+                "muster init",
+                200,
+            );
+        }
+
+        let remote_url = crate::git::remote_url(&self.config_dir)
+            .ok()
+            .map(|u| scrub_remote_url(&u))
+            .filter(|u| !u.is_empty());
+        let has_remote = remote_url.is_some();
+        let signer_fingerprint = crate::fleet_state::FleetState::load(&self.config_dir)
+            .ok()
+            .flatten()
+            .map(|state| crate::signing::fingerprint(&state.payload.signer));
+        let has_synced = sync_status_succeeded(&self.state_dir)
+            || crate::engine::generations(&self.state_dir).is_ok_and(|g| !g.is_empty());
+
+        let (machine_count, team_mode, unmanaged_skills_count, has_agent_config) =
+            match crate::manifest::Manifest::load(&self.config_dir) {
+                Ok(manifest) => {
+                    let (has_managed_skills, unmanaged_count) =
+                        crate::commands::skill::onboarding_skill_stats(
+                            &self.config_dir,
+                            &self.state_dir,
+                            &manifest,
+                        );
+                    let has_agent_config =
+                        has_managed_skills || has_agent_config(&self.config_dir, &manifest);
+                    (
+                        manifest.machines.len(),
+                        !manifest.members.is_empty(),
+                        unmanaged_count,
+                        has_agent_config,
+                    )
+                }
+                Err(_) => (0, false, 0, false),
+            };
+
+        envelope(
+            "onboarding",
+            true,
+            json!({
+                "initialized": true,
+                "config_path": config_path,
+                "has_remote": has_remote,
+                "remote_url": remote_url,
+                "signer_fingerprint": signer_fingerprint,
+                "machine_count": machine_count,
+                "team_mode": team_mode,
+                "has_synced": has_synced,
+                "schedule_enabled": schedule_enabled,
+                "unmanaged_skills_count": unmanaged_skills_count,
+                "has_agent_config": has_agent_config,
+            }),
+            Vec::new(),
+            "muster status",
+            200,
+        )
+    }
+
     fn reveal(&mut self, body: Map<String, Value>) -> Reply {
         let spec = registry::find("secret.get").expect("secret.get is registered");
         let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-        let reference = if name.contains("://") {
+        let reference = if let Some((scheme, _)) = name.split_once("://") {
+            if !REVEAL_SCHEMES.contains(&scheme) {
+                let params = vec![("reference".to_owned(), Value::from(name))];
+                let err = MusterError::Usage(format!(
+                    "the panel cannot reveal '{scheme}://' references; allowed: {}",
+                    REVEAL_SCHEMES.join(", ")
+                ));
+                return self.failure(spec, &cli_line(spec, &params, Flags::default()), err);
+            }
             name.to_owned()
         } else {
             format!("native://{name}")
@@ -368,28 +729,42 @@ impl Ui {
         self.execute(spec, &params, flags)
     }
 
-    fn history(&self) -> Reply {
-        let cli = "muster rollback <generation>";
-        let result = crate::engine::generations(&self.state_dir).and_then(|generations| {
-            Ok(json!({
-                "generations": generations,
-                "events": crate::audit::events(&self.state_dir)?,
-            }))
-        });
-        match result {
-            Ok(result) => envelope("history", true, result, Vec::new(), cli, 200),
-            Err(e) => {
-                let status = http_status(e.exit_code());
-                envelope(
-                    "history",
-                    false,
-                    Value::Null,
-                    vec![e.to_diagnostic()],
-                    cli,
-                    status,
-                )
-            }
+    /// Consume a login token: the one printed at startup, or the one a second
+    /// `muster ui` left in `ui-login-token` (fresh, single use).
+    fn take_token(&mut self, given: &str) -> bool {
+        if self
+            .token
+            .as_deref()
+            .is_some_and(|token| constant_time_eq(token, given))
+        {
+            self.token = None;
+            return true;
         }
+        let path = self.state_dir.join(LOGIN_FILE);
+        let fresh = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age <= HANDOFF_TTL);
+        let matches = fresh
+            && std::fs::read_to_string(&path)
+                .is_ok_and(|saved| constant_time_eq(saved.trim(), given));
+        if matches {
+            let _ = std::fs::remove_file(&path);
+        }
+        matches
+    }
+
+    /// Keep the newest sessions on disk so tabs survive a restart.
+    fn persist_sessions(&mut self) {
+        if self.sessions.len() > MAX_SESSIONS {
+            let excess = self.sessions.len() - MAX_SESSIONS;
+            self.sessions.drain(..excess);
+        }
+        let _ = write_private(
+            &self.state_dir.join(SESSIONS_FILE),
+            &(self.sessions.join("\n") + "\n"),
+        );
     }
 
     fn has_session(&self, request: &Request) -> bool {
@@ -447,7 +822,11 @@ fn parse_params(
             DRY_RUN | "dry-run" => flags.dry_run = as_bool(&value, &key)?,
             _ => {
                 let canonical = key.replace('_', "-");
-                let known = spec.params.iter().any(|p| p.name == canonical);
+                // Secret params are filled out of band (`take_secret_input`), never here.
+                let known = spec
+                    .params
+                    .iter()
+                    .any(|p| p.name == canonical && p.kind != ParamKind::Secret);
                 // `*-stdin` would read the server's own stdin, never a request.
                 if !known || hidden.contains(&canonical.as_str()) || canonical.ends_with("-stdin") {
                     return Err(MusterError::Usage(format!(
@@ -460,7 +839,7 @@ fn parse_params(
         }
     }
     let mut params = Vec::new();
-    for p in spec.params {
+    for p in spec.params.iter().filter(|p| p.kind != ParamKind::Secret) {
         let Some(value) = given.remove(p.name) else {
             if p.required {
                 return Err(MusterError::Usage(format!(
@@ -473,6 +852,7 @@ fn parse_params(
         let bad = || MusterError::Usage(format!("parameter '{}' must be a {:?}", p.name, p.kind));
         let value = match (p.kind, value) {
             (ParamKind::String, Value::String(s)) => Value::String(s),
+            (ParamKind::String, Value::Bool(b)) => Value::String(b.to_string()),
             (ParamKind::Bool, v) => Value::Bool(as_bool(&v, p.name)?),
             (ParamKind::Int, Value::Number(n)) if n.is_i64() => Value::Number(n),
             (ParamKind::Int, Value::String(s)) => Value::from(s.parse::<i64>().map_err(|_| bad())?),
@@ -485,6 +865,44 @@ fn parse_params(
         params.push((p.name.to_owned(), value));
     }
     Ok((params, flags))
+}
+
+/// Pull a spec's secret input out of the request body into zeroizing storage
+/// before anything else looks at the body. `Ok(None)` for specs without one.
+/// Errors are plain 400 replies that never echo the body.
+fn take_secret_input(
+    spec: &CommandSpec,
+    body: &mut Map<String, Value>,
+) -> Result<Option<SecretValue>, Reply> {
+    let Some(param) = spec.params.iter().find(|p| p.kind == ParamKind::Secret) else {
+        return Ok(None);
+    };
+    let value = match body.remove(param.name) {
+        Some(Value::String(value)) => SecretValue::new(value),
+        _ => {
+            return Err(Reply::error(
+                400,
+                &format!("{} must be a string", param.name),
+            ))
+        }
+    };
+    if body.get(CONFIRM).and_then(Value::as_bool) != Some(true) {
+        return Err(Reply::error(400, "secret writes require confirm: true"));
+    }
+    // The panel's form sends `group` + `name`; the command takes `group/name`.
+    if !body.contains_key("path") {
+        if let Some(name) = body.remove("name") {
+            let path = match (body.remove("group"), name) {
+                (Some(Value::String(group)), Value::String(name)) => {
+                    Value::String(format!("{group}/{name}"))
+                }
+                (None, name) => name,
+                _ => return Err(Reply::error(400, "name and group must be strings")),
+            };
+            body.insert("path".into(), path);
+        }
+    }
+    Ok(Some(value))
 }
 
 fn as_bool(value: &Value, key: &str) -> Result<bool, MusterError> {
@@ -510,14 +928,25 @@ fn cli_line(spec: &CommandSpec, params: &[(String, Value)], flags: Flags) -> Str
             Value::Bool(false) => {}
             Value::Array(items) => {
                 for item in items {
-                    words.push(flag.clone());
-                    words.push(shell_quote(&scalar(item)));
+                    let text = scalar(item);
+                    if text.starts_with('-') {
+                        // `--args -y` reads `-y` as a flag: attach the value.
+                        words.push(format!("{flag}={}", shell_quote(&text)));
+                    } else {
+                        words.push(flag.clone());
+                        words.push(shell_quote(&text));
+                    }
                 }
             }
             other if p.positional => words.push(shell_quote(&scalar(other))),
             other => {
                 words.push(flag);
-                words.push(shell_quote(&scalar(other)));
+                let mut text = scalar(other);
+                // File bodies are shown abbreviated; the footer is a hint, not a transcript.
+                if p.name == "content" && text.chars().count() > 80 {
+                    text = text.chars().take(80).collect::<String>() + "…";
+                }
+                words.push(shell_quote(&text));
             }
         }
     }
@@ -580,7 +1009,7 @@ fn http_status(exit_code: i32) -> u16 {
     }
 }
 
-fn read_json(request: &mut Request) -> Result<Map<String, Value>, Reply> {
+fn read_json(request: &mut Request, max: u64) -> Result<Map<String, Value>, Reply> {
     let json_type = request
         .headers()
         .iter()
@@ -589,16 +1018,22 @@ fn read_json(request: &mut Request) -> Result<Map<String, Value>, Reply> {
     if !json_type {
         return Err(Reply::error(415, "POST bodies must be application/json"));
     }
-    let mut text = String::new();
+    let mut text = secrecy::zeroize::Zeroizing::new(Vec::new());
     request
         .as_reader()
-        .take(MAX_BODY)
-        .read_to_string(&mut text)
+        .take(max + 1)
+        .read_to_end(&mut text)
         .map_err(|_| Reply::error(400, "unreadable body"))?;
-    if text.trim().is_empty() {
+    if text.len() as u64 > max {
+        return Err(Reply::error(
+            413,
+            &format!("body exceeds {} KB", max / 1024),
+        ));
+    }
+    if text.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
-    match serde_json::from_str(&text) {
+    match serde_json::from_slice(&text) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err(Reply::error(400, "the body must be a JSON object")),
     }
@@ -675,9 +1110,157 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
+fn has_agent_config(config_dir: &Path, manifest: &crate::manifest::Manifest) -> bool {
+    if !manifest.mcp.is_empty()
+        || !manifest.ai_providers.is_empty()
+        || !manifest.profiles.is_empty()
+    {
+        return true;
+    }
+    let instructions_source = manifest
+        .agents
+        .as_ref()
+        .and_then(|a| a.instructions.as_ref())
+        .map(|i| i.source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::adapters::config::DEFAULT_INSTRUCTIONS_SOURCE);
+    if config_dir.join(instructions_source).is_file() {
+        return true;
+    }
+    manifest.agents.as_ref().is_some_and(|a| {
+        !a.models.is_empty()
+            || !a.packages.is_empty()
+            || !a.ai_providers.is_empty()
+            || !a.settings.is_empty()
+            || !a.hooks.is_empty()
+            || a.permissions.is_some()
+            || a.subagents.is_some()
+            || a.skills
+                .as_ref()
+                .is_some_and(|s| !s.remote.is_empty() || !s.customize.is_empty())
+    })
+}
+
+fn sync_status_succeeded(state_dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(state_dir.join("sync-status.json")) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("result").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|r| r == "ok")
+}
+
+/// Remove embedded credentials (passwords, tokens, query params) from a Git
+/// remote URL before exposing it to the UI.
+///
+/// Handles Git remote-helper prefixes (`<helper>::<url>`) and all `scheme://`
+/// URLs. SCP-like remotes (`[user@]host:path`) have no password syntax in Git
+/// (everything after the first `:` is the repository path) and are kept intact.
+fn scrub_remote_url(raw: &str) -> String {
+    let url = raw.trim();
+    // Git remote-helper syntax: `<helper>::<inner>` (e.g. `https::https://...`).
+    if let Some((helper, inner)) = url.split_once("::") {
+        if !helper.is_empty() && !helper.contains('/') && !helper.contains("://") {
+            return format!("{helper}::{}", scrub_remote_url(inner));
+        }
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(split_at);
+        let is_file = scheme.eq_ignore_ascii_case("file");
+        let is_ssh = scheme.eq_ignore_ascii_case("ssh")
+            || scheme.eq_ignore_ascii_case("git+ssh")
+            || scheme.eq_ignore_ascii_case("ssh+git");
+        // Drop query and fragment parameters on network remotes so `?token=...` never leaks.
+        let clean_tail = if is_file {
+            tail
+        } else {
+            tail.split(['?', '#']).next().unwrap_or("")
+        };
+        if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+            if is_ssh {
+                if let Some((user, _pass)) = userinfo.split_once(':') {
+                    return if user.is_empty() {
+                        format!("{scheme}://{hostport}{clean_tail}")
+                    } else {
+                        format!("{scheme}://{user}@{hostport}{clean_tail}")
+                    };
+                }
+                return format!("{scheme}://{userinfo}@{hostport}{clean_tail}");
+            }
+            // For HTTP(S), FTP(S), and all other non-SSH schemes, drop userinfo completely
+            // so PAT-as-username (`https://ghp_xxx@...`) or FTP credentials never leak.
+            return format!("{scheme}://{hostport}{clean_tail}");
+        }
+        return format!("{scheme}://{authority}{clean_tail}");
+    }
+    url.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_remote_url_strips_embedded_credentials() {
+        assert_eq!(
+            scrub_remote_url("https://user:s3cr3t@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("https://ghp_secretToken123@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("https://user:p@ss:word@github.com:443/org/repo.git?token=abc"),
+            "https://github.com:443/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("https::https://user:pass@github.com/org/repo.git?token=secret"),
+            "https::https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ftp://secret_user@files.example.com/fleet.git?auth=1"),
+            "ftp://files.example.com/fleet.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh://git:pass:word@example.com/org/repo.git"),
+            "ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh://git@example.com/org/repo.git"),
+            "ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git+ssh://git@example.com/org/repo.git"),
+            "git+ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh+git://git@example.invalid/org/repo.git"),
+            "ssh+git://git@example.invalid/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh+git://git:p@ss:word@example.invalid/org/repo.git?x=1"),
+            "ssh+git://git@example.invalid/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git@github.com:org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git@example.invalid:repo@release.git"),
+            "git@example.invalid:repo@release.git"
+        );
+        assert_eq!(
+            scrub_remote_url("example.invalid:repo@release:tag.git"),
+            "example.invalid:repo@release:tag.git"
+        );
+        assert_eq!(
+            scrub_remote_url("/tmp/fleet-remote.git"),
+            "/tmp/fleet-remote.git"
+        );
+    }
 
     #[test]
     fn percent_decoding_handles_escapes_and_stray_percent() {
@@ -690,5 +1273,15 @@ mod tests {
     fn shell_quoting_keeps_plain_words_and_quotes_the_rest() {
         assert_eq!(shell_quote("native://app/api"), "native://app/api");
         assert_eq!(shell_quote("it's x"), r"'it'\''s x'");
+    }
+
+    #[test]
+    fn cli_line_attaches_hyphen_leading_list_values_with_equals() {
+        // `muster mcp-server add --args -y` would parse `-y` as a flag; the
+        // CLI-equivalent line must use `--args=-y` for such values.
+        let args = Value::Array(vec![Value::from("-y"), Value::from("server-name")]);
+        let params = vec![("args".to_owned(), args)];
+        let cli = cli_line(&crate::commands::mcp_server::ADD, &params, Flags::default());
+        assert_eq!(cli, "muster mcp-server add --args=-y --args server-name");
     }
 }

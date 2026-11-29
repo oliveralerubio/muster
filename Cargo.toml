@@ -1,26 +1,53 @@
+[workspace]
+exclude = ["fuzz"]
+resolver = "2"
+
 [package]
 name = "muster"
 version = "0.1.0"
 edition = "2021"
+description = "Sync your machines, AI coding agents and secrets — local-first, team-ready"
+license = "Apache-2.0"
+repository = "https://github.com/oliveralerubio/muster"
+homepage = "https://github.com/oliveralerubio/muster"
+readme = "README.md"
+keywords = ["ai-agents", "claude-code", "mcp", "dotfiles", "secrets"]
+categories = ["command-line-utilities", "config", "development-tools"]
 
 [dependencies]
 clap = { version = "4.5", features = ["env", "error-context", "help", "std", "suggestions", "usage"], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
+regex = "1"
+strsim = "0.11"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 schemars = "1"
+same-file = "1"
 thiserror = "2"
 ctrlc = "3.4"
 toml = "1.1.8"
 age = { version = "0.12", features = ["armor"] }
 secrecy = "0.10"
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 toml_edit = "0.25.17"
 tiny_http = "0.12"
 # SHA-256 of pinned agent CLI artifacts (`agents install`); already in the tree via `age`.
 sha2 = "0.10"
+# Pure-Rust YAML 1.2 parser (no `unsafe-libyaml` dependency) for agent and
+# skill frontmatter.
+yaml-rust2 = "0.13"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+getrandom = "0.2"
+zeroize = "1"
+hkdf = "0.12"
+# Blocking HTTPS client for `muster cloud` (rustls, no OpenSSL).
+ureq = { version = "3.5", default-features = false, features = ["rustls", "json"] }
 
 [dev-dependencies]
 assert_cmd = "2.0"
 insta = "1.49.0"
 predicates = "3.1"
+proptest = "1.5"
 tempfile = "3.10"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

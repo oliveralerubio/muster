@@ -6,8 +6,11 @@
 //! prints with `--format json`. Only read-only commands are exposed, plus
 //! `propose_change` (records a proposal and returns its plan, never applies)
 //! and `secret_reveal` (refused unless the reference is listed in the
-//! manifest's `[mcp_server] reveal`). stdout carries protocol only.
+//! manifest's `[mcp_server] reveal` AND its `[secrets."<ref>"] allow` grants
+//! the calling agent, identified from `initialize` `clientInfo.name`).
+//! stdout carries protocol only.
 
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
 use serde_json::{json, Map, Value};
@@ -16,7 +19,7 @@ use crate::cli;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
 use crate::manifest::Manifest;
-use crate::output::{self, Envelope};
+use crate::output::{self, Envelope, Format};
 use crate::registry::{self, CommandSpec, ParamKind, ParamSpec, Params};
 use crate::secrets::SecretRef;
 
@@ -30,8 +33,14 @@ const INVALID_PARAMS: i64 = -32602;
 
 pub const SPEC: CommandSpec = CommandSpec {
     name: "mcp",
-    about: "Run the MCP server over stdio (tools: status, doctor, plan, secret_list_meta, propose_change, secret_reveal)",
-    params: &[],
+    about: "Run the Muster MCP server over stdio",
+    params: &[ParamSpec {
+        name: "agent",
+        about: "Pin client agent identity (e.g. claude, codex)",
+        kind: ParamKind::String,
+        required: false,
+        positional: false,
+    }],
     mutating: false,
     handler: not_a_handler,
 };
@@ -55,6 +64,12 @@ struct Tool {
 
 const TOOLS: &[Tool] = &[
     Tool {
+        name: "provider_list",
+        command: "provider.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
         name: "status",
         command: "status",
         hidden: &[],
@@ -73,8 +88,44 @@ const TOOLS: &[Tool] = &[
         forced: &[],
     },
     Tool {
+        name: "effective",
+        command: "effective",
+        hidden: &["project"],
+        forced: &[],
+    },
+    Tool {
+        name: "why",
+        command: "why",
+        hidden: &["project"],
+        forced: &[],
+    },
+    Tool {
+        name: "usage",
+        command: "usage",
+        hidden: &["project", "max-file-bytes"],
+        forced: &[],
+    },
+    Tool {
         name: "secret_list_meta",
         command: "secret.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
+        name: "skill_list",
+        command: "skill.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
+        name: "mcp_server_list",
+        command: "mcp-server.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
+        name: "proposal_list",
+        command: "proposal.list",
         hidden: &[],
         forced: &[],
     },
@@ -87,7 +138,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "secret_reveal",
         command: "secret.get",
-        hidden: &["reveal"],
+        hidden: &["reveal", "agent"],
         forced: &["reveal"],
     },
 ];
@@ -118,14 +169,24 @@ impl Tool {
             }
         }
         let about = self.spec().about;
+        let annotations = if self.name == "propose_change" {
+            json!({ "readOnlyHint": false, "destructiveHint": false })
+        } else {
+            json!({ "readOnlyHint": true })
+        };
         let description = if self.name == "secret_reveal" {
-            format!("{about}. Refused unless the reference is listed in muster.toml [mcp_server] reveal")
+            "Reveal a secret on the MCP reveal list if the secret's allow policy grants \
+             access to the calling agent. A secret that requires approval also needs a valid lease."
+                .to_owned()
+        } else if self.name == "propose_change" {
+            format!("{about}. To enable or disable an item, propose muster.toml with the item moved to the corresponding [agents.toggles] enable or disable list. A human accepts the proposal")
         } else {
             about.to_string()
         };
         json!({
             "name": self.name,
             "description": description,
+            "annotations": annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": properties,
@@ -179,6 +240,7 @@ fn json_type(kind: ParamKind) -> &'static str {
         ParamKind::Bool => "boolean",
         ParamKind::Int => "integer",
         ParamKind::List => "array",
+        ParamKind::Secret => "string",
     }
 }
 
@@ -187,6 +249,8 @@ fn type_matches(kind: ParamKind, value: &Value) -> bool {
         ParamKind::String => value.is_string(),
         ParamKind::Bool => value.is_boolean(),
         ParamKind::Int => value.is_i64(),
+        // Secrets never arrive as tool arguments.
+        ParamKind::Secret => false,
         ParamKind::List => value
             .as_array()
             .is_some_and(|items| items.iter().all(Value::is_string)),
@@ -194,8 +258,33 @@ fn type_matches(kind: ParamKind, value: &Value) -> bool {
 }
 
 /// Serve until stdin reaches EOF (exit 0). SIGINT is handled in `main` (130).
-pub fn serve(globals: Globals) -> i32 {
-    let server = Server { globals };
+pub fn serve(globals: Globals, pinned: Option<String>) -> i32 {
+    let pinned_id = if let Some(ref a) = pinned {
+        match client_agent(a).or_else(|| crate::adapters::resolve_agent_id(a)) {
+            Some(id) => Some(id),
+            None => {
+                let err = crate::adapters::unknown_agent_error(format!(
+                    "unknown agent `{a}` for --agent"
+                ));
+                if globals.format == Some(Format::Json) {
+                    let envelope =
+                        Envelope::new(SPEC.name, false, Value::Null, vec![err.to_diagnostic()]);
+                    output::render(&envelope, Format::Json, globals.quiet);
+                } else {
+                    eprintln!("muster mcp: error[usage]: {err}");
+                }
+                return err.exit_code();
+            }
+        }
+    } else {
+        None
+    };
+    let server = Server {
+        globals,
+        pinned_agent: pinned_id,
+        first_client_name: RefCell::new(None),
+        agent: RefCell::new(pinned_id),
+    };
     let mut stdout = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let line = match line {
@@ -223,6 +312,22 @@ pub fn serve(globals: Globals) -> i32 {
 
 struct Server {
     globals: Globals,
+    pinned_agent: Option<&'static str>,
+    first_client_name: RefCell<Option<String>>,
+    /// Adapter id of the connected client (from `initialize` `clientInfo`);
+    /// `None` = unknown client, which no secret allow list grants.
+    agent: RefCell<Option<&'static str>>,
+}
+
+/// Map an MCP client name to the adapter id its secrets are granted to.
+pub fn client_agent(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("codex-mcp-client") {
+        Some("codex")
+    } else if name.trim() == name {
+        crate::adapters::resolve_agent_id(name)
+    } else {
+        None
+    }
 }
 
 impl Server {
@@ -250,7 +355,29 @@ impl Server {
         let id = id?;
         let params = message.get("params").unwrap_or(&Value::Null);
         let outcome = match method {
-            "initialize" => Ok(initialize(params)),
+            "initialize" => {
+                let client = params
+                    .pointer("/clientInfo/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut first = self.first_client_name.borrow_mut();
+                if let Some(existing) = first.as_deref() {
+                    if existing != client {
+                        Err((
+                            INVALID_REQUEST,
+                            format!("cannot re-initialize with a different client identity ('{client}' != '{existing}')"),
+                        ))
+                    } else {
+                        Ok(initialize(params))
+                    }
+                } else {
+                    *first = Some(client.to_owned());
+                    if self.pinned_agent.is_none() {
+                        *self.agent.borrow_mut() = client_agent(client);
+                    }
+                    Ok(initialize(params))
+                }
+            }
             "ping" => Ok(json!({})),
             "tools/list" => {
                 Ok(json!({ "tools": TOOLS.iter().map(Tool::describe).collect::<Vec<_>>() }))
@@ -294,28 +421,49 @@ impl Server {
             }
             // The manifest allow list is the human's prior, explicit approval.
             globals.yes = true;
+            globals.audit_actor = self.agent.borrow().map(str::to_owned);
         }
         cli::execute(spec, globals, arguments, false).0
     }
 
-    /// `Ok` only when the reference is listed in `[mcp_server] reveal`.
+    /// `Ok` only when the reference is listed in `[mcp_server] reveal` and
+    /// its `[secrets."<ref>"] allow` grants the calling agent.
     fn reveal_allowed(&self, arguments: &Params) -> Result<(), MusterError> {
         let reference = SecretRef::parse(arguments.get_string("reference").unwrap_or(""))?;
         let ctx = Context::new(self.globals.clone())?;
         let manifest = Manifest::load(&ctx.config_dir)?;
-        let allowed = manifest.mcp_server.as_ref().is_some_and(|server| {
+        let listed = manifest.mcp_server.as_ref().is_some_and(|server| {
             server
                 .reveal
                 .iter()
                 .any(|r| SecretRef::parse(r).is_ok_and(|r| r.as_str() == reference.as_str()))
         });
-        if allowed {
-            Ok(())
-        } else {
-            Err(MusterError::Security(format!(
-                "{reference} may not be revealed over MCP; list it in muster.toml [mcp_server] reveal to allow it"
-            )))
+        if !listed {
+            return Err(MusterError::Security(format!(
+                "{reference} may not be revealed over MCP. An admin can add it with `muster mcp-server reveal {reference}`"
+            )));
         }
+        let Some(agent) = *self.agent.borrow() else {
+            let client = self.first_client_name.borrow();
+            let client = client
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| "(no name received)".into(), |name| format!("{name:?}"));
+            return Err(MusterError::Security(format!(
+                "{reference} may not be revealed over MCP: unrecognized client {client}. Start \
+                 the server with `muster mcp --agent <id>` or run `muster mcp-server builtin --on` \
+                 and then `muster sync`."
+            )));
+        };
+        let policy = manifest.secrets.get(reference.as_str());
+        if !policy.is_some_and(|p| p.allows(agent, None)) {
+            return Err(crate::secret_leases::not_allowed(
+                reference.as_str(),
+                agent,
+                policy,
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -328,12 +476,35 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "muster", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Read-only tools return the same JSON envelope as `muster --format json <command>`. \
-    Changes go through propose_change: it records a proposal and returns its plan; a human accepts it \
-    (`muster proposal accept <id>`) and applies it with `muster sync`.",
+        "instructions": "Tools return the same JSON envelope as `muster --format json <command>`. \
+    Use skill_list for skills, mcp_server_list for declared servers, and proposal_list for pending proposals. \
+    propose_change records a proposal and returns its plan. A human can accept it with \
+    `muster proposal accept <id>` and apply it with `muster sync`.",
     })
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+#[cfg(test)]
+mod client_identity_security_tests {
+    use super::client_agent;
+
+    #[test]
+    fn client_names_must_match_exactly() {
+        assert_eq!(client_agent("claude-code"), Some("claude"));
+        assert_eq!(client_agent("not-claude-code"), None);
+        assert_eq!(client_agent("codex-impersonator"), None);
+    }
+
+    #[test]
+    fn cursor_and_copilot_client_names_resolve_to_their_adapter_ids() {
+        for name in ["Cursor", "cursor-ide", "cursor-agent"] {
+            assert_eq!(client_agent(name), Some("cursor"));
+        }
+        for name in ["Copilot", "github-copilot", "gh-copilot"] {
+            assert_eq!(client_agent(name), Some("copilot"));
+        }
+    }
 }

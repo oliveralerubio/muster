@@ -48,9 +48,11 @@ pub enum Scheme {
     Op,
     /// Bitwarden Secrets Manager via the `bws` CLI.
     Bws,
-    /// Doppler via the `doppler` CLI.
+    /// Doppler via the `doppler` CLI: `doppler://<project>/<config>/<NAME>`.
     Doppler,
-    /// Infisical via the `infisical` CLI.
+    /// Infisical via the `infisical` CLI:
+    /// `infisical://<project-id>/<environment>/[<folder>/...]<NAME>`.
+    /// The environment is its slug; omitted folders select the root `/`.
     Infisical,
 }
 
@@ -178,6 +180,65 @@ pub fn is_reference(value: &str) -> bool {
     value
         .split_once("://")
         .is_some_and(|(prefix, _)| Scheme::ALL.iter().any(|s| s.as_str() == prefix))
+}
+
+/// Which agent may receive which secret, for one render target: the
+/// manifest's `[secrets."<reference>"] allow` lists plus the project being
+/// rendered (`None` = user scope). Deny by default.
+#[derive(Debug, Clone, Default)]
+pub struct SecretAccess {
+    policies: std::collections::BTreeMap<String, crate::manifest::SecretPolicy>,
+    project: Option<String>,
+    shared_mcp_readers: Vec<&'static str>,
+}
+
+impl SecretAccess {
+    pub fn new(
+        policies: std::collections::BTreeMap<String, crate::manifest::SecretPolicy>,
+        project: Option<String>,
+    ) -> Self {
+        Self {
+            policies,
+            project,
+            shared_mcp_readers: Vec::new(),
+        }
+    }
+
+    pub fn approval_ttl(&self, reference: &str) -> Option<i64> {
+        let policy = self.policies.get(reference)?;
+        (policy.approval == crate::manifest::SecretApproval::Each)
+            .then(|| {
+                crate::secret_leases::parse_ttl(policy.approval_ttl.as_deref().unwrap_or("15m"))
+                    .ok()
+            })
+            .flatten()
+    }
+
+    /// Whether `agent` may receive the secret behind `reference`.
+    pub fn allows(&self, agent: &str, reference: &str) -> bool {
+        self.policies
+            .get(reference)
+            .is_some_and(|p| p.allows(agent, self.project.as_deref()))
+    }
+
+    pub(crate) fn with_shared_mcp_readers(mut self, readers: Vec<&'static str>) -> Self {
+        self.shared_mcp_readers = readers;
+        self
+    }
+
+    pub(crate) fn mcp_denied_agent<'a>(&self, agent: &'a str, reference: &str) -> Option<&'a str> {
+        std::iter::once(agent)
+            .chain(self.shared_mcp_readers.iter().copied())
+            .find(|reader| !self.allows(reader, reference))
+    }
+
+    /// The allow entries of `reference` for messages (`none` when empty).
+    pub fn allowed_list(&self, reference: &str) -> String {
+        self.policies.get(reference).map_or_else(
+            || "none".to_owned(),
+            crate::manifest::SecretPolicy::allowed_text,
+        )
+    }
 }
 
 /// Vault group and secret names: letters, digits, `_`, `-`, `.`; no leading dot.

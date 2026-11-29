@@ -4,14 +4,27 @@
 //! - `~/.codex/config.toml`: `model`, `[mcp_servers.<name>]`. Uses `toml_edit`
 //!   to preserve formatting, comments and unmanaged sections.
 //! - `~/.codex/AGENTS.md`: canonical instructions.
+//! - `~/.agents/skills/<skill>/...` (project `.agents/skills/`, shared with
+//!   Antigravity): Agent Skills declared in `[agents.skills]`.
+//! - `~/.codex/agents/<name>.toml` (project `.codex/agents/`): custom
+//!   subagents declared in `[agents.subagents]`, translated to Codex's TOML
+//!   custom-agent files. Fields with no equivalent (`tools` — Codex custom
+//!   agents cannot restrict tools — and any non-canonical frontmatter key)
+//!   are skipped with a warning.
 
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::{
-    markdown_block, resolve_mcp_map, transport, Adapter, Base, Capability, Current, Desired,
-    FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
+    markdown_block, push_skills, resolve_mcp_map, transport, untranslated_field, Adapter, Base,
+    Capability, Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope,
+    Transport,
 };
 use crate::errors::MusterError;
+
+/// Cross-agent skills directory, the same in `$HOME` and in a project.
+const SKILLS_DIR: &str = ".agents/skills";
+/// Custom subagents directory, the same in `$HOME` and in a project.
+const AGENTS_DIR: &str = ".codex/agents";
 
 const CONFIG: ManagedFile = ManagedFile {
     base: Base::Home,
@@ -34,22 +47,78 @@ const INSTRUCTIONS: ManagedFile = ManagedFile {
 pub static ADAPTER: Adapter = Adapter {
     id: "codex",
     name: "Codex",
+    binary: "codex",
     experimental: false,
     platforms: &["linux", "macos", "windows"],
-    min_version: "1.0.0",
+    min_version: "0.100.0",
     capabilities: &[
         Capability::Instructions,
         Capability::McpStdio,
         Capability::McpRemote,
         Capability::Models,
+        Capability::AiProviders,
+        Capability::Skills,
+        Capability::Subagents,
     ],
     files: &[CONFIG, INSTRUCTIONS],
+    provider_kinds: &[
+        super::config::AiProviderKind::Openai,
+        super::config::AiProviderKind::OpenaiCompatible,
+        super::config::AiProviderKind::Ollama,
+    ],
+    runtime_key_helper: false,
+    login_kind: Some(super::config::AiProviderKind::Openai),
+    provider_diagnostics: |_, _| Vec::new(),
+    sensitive_values: |_, _| Default::default(),
+    context_roots: super::ContextRoots {
+        base: Base::Home,
+        skills: SKILLS_DIR,
+        project_skills: SKILLS_DIR,
+        subagents: Some(AGENTS_DIR),
+        project_subagents: Some(AGENTS_DIR),
+    },
+    shared_project_instructions: true,
+    render_project: None,
     render: Some(render),
 };
 
 fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result<(), MusterError> {
     render_config(desired, current.get(CONFIG.path), plan)?;
     render_instructions(desired, current.get(INSTRUCTIONS.path), plan);
+    push_skills(desired, Base::Home, SKILLS_DIR, SKILLS_DIR, plan);
+    for subagent in desired.subagents.values() {
+        if !subagent.tools.is_empty() {
+            untranslated_field(
+                &ADAPTER,
+                &subagent.name,
+                "tools",
+                "Codex custom agents cannot restrict tools",
+                plan,
+            );
+        }
+        for field in &subagent.extra_fields {
+            untranslated_field(
+                &ADAPTER,
+                &subagent.name,
+                field,
+                "no equivalent in Codex custom-agent files",
+                plan,
+            );
+        }
+        let mut doc = DocumentMut::new();
+        doc["name"] = toml_edit::value(subagent.name.clone());
+        doc["description"] = toml_edit::value(subagent.description.clone());
+        if let Some(model) = &subagent.model {
+            doc["model"] = toml_edit::value(model.clone());
+        }
+        doc["developer_instructions"] = toml_edit::value(subagent.body.clone());
+        plan.tree.push(super::RenderedTreeFile {
+            base: Base::Home,
+            path: format!("{AGENTS_DIR}/{}.toml", subagent.name),
+            project: Some(format!("{AGENTS_DIR}/{}.toml", subagent.name)),
+            contents: doc.to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -69,6 +138,43 @@ fn render_config(
         }
         _ => DocumentMut::new(),
     };
+
+    if let Some(provider) = super::selected_ai_provider(desired, &ADAPTER, plan) {
+        let id = provider.id;
+        doc["model_provider"] = toml_edit::value(id);
+        if let Some(model) = provider.default_model {
+            doc["model"] = toml_edit::value(model);
+        }
+        if doc.get("model_providers").is_none() {
+            doc["model_providers"] = Item::Table(Table::new());
+        }
+        let ai_providers = doc["model_providers"].as_table_like_mut().ok_or_else(|| {
+            MusterError::InvalidConfig {
+                message: "model_providers must be a table".into(),
+                path: Some(CONFIG.path.into()),
+            }
+        })?;
+        if ai_providers.get(id).is_none() {
+            ai_providers.insert(id, Item::Table(Table::new()));
+        }
+        let entry = ai_providers
+            .get_mut(id)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| MusterError::InvalidConfig {
+                message: "provider must be a table".into(),
+                path: Some(CONFIG.path.into()),
+            })?;
+        entry.insert("name", toml_edit::value(id));
+        if let Some(url) = provider.base_url {
+            entry.insert("base_url", toml_edit::value(url));
+        }
+        entry.insert("wire_api", toml_edit::value("chat"));
+        if let Some(var) = provider.env_key {
+            entry.insert("env_key", toml_edit::value(var));
+        } else if let Some(key) = provider.key {
+            entry.insert("experimental_bearer_token", toml_edit::value(key.expose()));
+        }
+    }
 
     if let Some(model) = desired.agents.models.get("codex") {
         doc["model"] = toml_edit::value(model.clone());
@@ -102,8 +208,7 @@ fn render_config(
                             }
                             table.insert("args", Item::Value(Value::Array(arr)));
                         }
-                        let env =
-                            resolve_mcp_map(&server.env, desired.secrets, "Codex", name, plan);
+                        let env = resolve_mcp_map(&server.env, desired, &ADAPTER, name, plan);
                         if !env.is_empty() {
                             let mut inline = InlineTable::new();
                             for (k, v) in env {
@@ -115,7 +220,7 @@ fn render_config(
                     Transport::Remote { url } => {
                         table.insert("url", toml_edit::value(url.to_string()));
                         let headers =
-                            resolve_mcp_map(&server.headers, desired.secrets, "Codex", name, plan);
+                            resolve_mcp_map(&server.headers, desired, &ADAPTER, name, plan);
                         if !headers.is_empty() {
                             let mut inline = InlineTable::new();
                             for (k, v) in headers {

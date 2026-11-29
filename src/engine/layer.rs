@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::adapters::config::{AgentsConfig, McpServer, DEFAULT_INSTRUCTIONS_SOURCE};
+use crate::adapters::config::{
+    AgentsConfig, AiProvider, AiProviderOverride, McpServer, DEFAULT_INSTRUCTIONS_SOURCE,
+};
 use crate::errors::MusterError;
 use crate::manifest::{self, Manifest, Profile};
 use crate::team;
@@ -34,6 +36,7 @@ pub struct Layer {
     pub dir: PathBuf,
     pub agents: AgentsConfig,
     pub mcp: BTreeMap<String, McpServer>,
+    pub ai_providers: BTreeMap<String, AiProviderOverride>,
 }
 
 impl Layer {
@@ -50,6 +53,11 @@ impl Layer {
             dir: dir.to_path_buf(),
             agents: manifest.agents.clone().unwrap_or_default(),
             mcp: manifest.mcp.clone(),
+            ai_providers: manifest
+                .ai_providers
+                .iter()
+                .map(|(id, p)| (id.clone(), p.clone().into()))
+                .collect(),
         }
     }
 
@@ -67,6 +75,7 @@ impl Layer {
             dir: dir.to_path_buf(),
             agents: p.agents.clone().unwrap_or_default(),
             mcp: p.mcp.clone(),
+            ai_providers: p.ai_providers.clone(),
         }
     }
 }
@@ -75,10 +84,23 @@ impl Layer {
 #[derive(Debug, Clone)]
 pub struct Merged {
     pub agents: AgentsConfig,
+    pub toggles: Vec<(&'static str, crate::adapters::config::Toggles)>,
     pub mcp: BTreeMap<String, McpServer>,
+    pub ai_providers: BTreeMap<String, AiProvider>,
     /// Directory the instructions source resolves against (the layer that
     /// declared `[agents.instructions]`, else the first layer).
     pub instructions_dir: PathBuf,
+    /// Directory the skills source resolves against (the layer that declared
+    /// `[agents.skills]`, else the first layer).
+    pub skills_dir: PathBuf,
+    /// Directory the subagents source resolves against (the layer that
+    /// declared `[agents.subagents]`, else the first layer).
+    pub subagents_dir: PathBuf,
+    /// `[agents.skills.customize.*]` merged by skill name across layers.
+    pub customize: BTreeMap<String, crate::adapters::config::SkillCustomization>,
+    /// Layer directories (deduplicated, lowest precedence first) whose
+    /// `skill-overlays/<name>/` folders overlay skills.
+    pub overlay_roots: Vec<PathBuf>,
 }
 
 /// Layers rendered into `machine`'s user-scope files, lowest precedence
@@ -113,6 +135,15 @@ pub fn global_layers(config_dir: &Path, manifest: &Manifest, machine: Option<&st
     layers
 }
 
+/// Effective user-scope configuration for this machine.
+pub fn global_merge(config_dir: &Path, state_dir: &Path, manifest: &Manifest) -> Merged {
+    merge(&global_layers(
+        config_dir,
+        manifest,
+        crate::machine::load_name(state_dir).as_deref(),
+    ))
+}
+
 /// Fingerprint of everything the team approved for `machine` (its merged
 /// layers and the shared instructions). Stable across versions and platforms
 /// (FNV-1a over canonical JSON), so machines compare digests through the repo.
@@ -122,25 +153,50 @@ pub fn digest(config_dir: &Path, manifest: &Manifest, machine: &str) -> String {
         .instructions_path()
         .ok()
         .and_then(|(path, _)| std::fs::read_to_string(path).ok());
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "agents": merged.agents,
+        "toggles": merged.toggles,
         "mcp": merged.mcp,
+        "providers": merged.ai_providers,
         "instructions": instructions,
-    })
-    .to_string();
-    let hash = canonical.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
+    if manifest.registers_builtin_mcp() && !merged.mcp.contains_key(super::BUILTIN_MCP_NAME) {
+        canonical["register_builtin_mcp"] = serde_json::Value::Bool(true);
+    }
+    let hash = canonical
+        .to_string()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
     format!("{hash:016x}")
 }
 
 /// `plan --explain`: the fixed precedence and the layers that apply.
 pub fn explain(layers: &[Layer]) -> serde_json::Value {
+    let mut ai_providers = BTreeMap::new();
+    for layer in layers {
+        let source = serde_json::json!({ "layer": layer.kind, "name": layer.name, "profile": layer.profile });
+        for (id, provider) in &layer.ai_providers {
+            let fields = ai_providers.entry(id).or_insert_with(BTreeMap::new);
+            for (field, present) in [
+                ("kind", provider.kind.is_some()),
+                ("base_url", provider.base_url.is_some()),
+                ("default_model", provider.default_model.is_some()),
+                ("key", provider.key.is_some()),
+                ("api_key_helper", provider.api_key_helper.is_some()),
+            ] {
+                if present {
+                    fields.insert(field, source.clone());
+                }
+            }
+        }
+    }
     let layers: Vec<_> = layers
         .iter()
         .map(|l| serde_json::json!({ "layer": l.kind, "name": l.name, "profile": l.profile }))
         .collect();
-    serde_json::json!({ "precedence": PRECEDENCE, "layers": layers })
+    serde_json::json!({ "precedence": PRECEDENCE, "layers": layers, "providers": ai_providers })
 }
 
 /// The project layer. Agents read user-scope and project-scope files
@@ -168,57 +224,173 @@ pub fn project_layers(project: &Path) -> Result<Vec<Layer>, MusterError> {
 }
 
 /// Merge layers, lowest precedence first: later scalars and lists replace
-/// earlier ones; maps (models, hooks, MCP servers) merge by key.
+/// earlier ones; maps (models, packages, hooks, MCP servers) merge by key.
 pub fn merge(layers: &[Layer]) -> Merged {
     let mut agents = AgentsConfig::default();
     let mut mcp = BTreeMap::new();
+    let mut ai_providers = BTreeMap::new();
     let mut instructions_dir = layers.first().map(|l| l.dir.clone()).unwrap_or_default();
+    let mut skills_dir = instructions_dir.clone();
+    let mut subagents_dir = instructions_dir.clone();
+    let mut customize: BTreeMap<String, crate::adapters::config::SkillCustomization> =
+        BTreeMap::new();
+    let mut overlay_roots = Vec::new();
     for layer in layers {
         let over = &layer.agents;
         if over.enabled.is_some() {
             agents.enabled = over.enabled.clone();
         }
+        if over.skip_instructions.is_some() {
+            agents.skip_instructions = over.skip_instructions.clone();
+        }
         if over.instructions.is_some() {
             agents.instructions = over.instructions.clone();
             instructions_dir = layer.dir.clone();
+        }
+        if let Some(skills) = &over.skills {
+            for (name, custom) in &skills.customize {
+                let entry = customize.entry(name.clone()).or_default();
+                if custom.append.is_some() {
+                    entry.append = custom.append.clone();
+                }
+            }
+            // A layer with only `customize` entries has no source of its own.
+            if !skills.source.is_empty() {
+                agents.skills = over.skills.clone();
+                skills_dir = layer.dir.clone();
+            }
+        }
+        if !overlay_roots.contains(&layer.dir) {
+            overlay_roots.push(layer.dir.clone());
+        }
+        if over.subagents.is_some() {
+            agents.subagents = over.subagents.clone();
+            subagents_dir = layer.dir.clone();
         }
         if over.permissions.is_some() {
             agents.permissions = over.permissions.clone();
         }
         agents.models.extend(over.models.clone());
+        agents.packages.extend(over.packages.clone());
+        agents.ai_providers.extend(over.ai_providers.clone());
         agents.hooks.extend(over.hooks.clone());
+        for (adapter, values) in &over.settings {
+            agents
+                .settings
+                .entry(adapter.clone())
+                .or_default()
+                .extend(values.clone());
+        }
         mcp.extend(layer.mcp.clone());
+        for (id, provider) in &layer.ai_providers {
+            if let Some(current) = ai_providers.get_mut(id) {
+                provider.merge_into(current);
+            } else if let Some(declared) = provider.declared() {
+                ai_providers.insert(id.clone(), declared);
+            }
+        }
     }
     Merged {
         agents,
+        toggles: layers
+            .iter()
+            .filter_map(|l| l.agents.toggles.clone().map(|t| (l.kind, t)))
+            .collect(),
         mcp,
+        ai_providers,
         instructions_dir,
+        skills_dir,
+        subagents_dir,
+        customize,
+        overlay_roots,
     }
 }
 
 impl Merged {
+    pub(super) fn mcp_disabled(
+        &self,
+        name: &str,
+        adapter: &crate::adapters::Adapter,
+        shared_readers: &[&str],
+    ) -> Option<&'static str> {
+        self.disabled("mcp", name, adapter.id).or_else(|| {
+            if adapter.reads_shared_project_mcp() {
+                shared_readers
+                    .iter()
+                    .find_map(|id| self.disabled("mcp", name, id))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn disabled(&self, kind: &str, name: &str, agent: &str) -> Option<&'static str> {
+        let mut disabled = None;
+        for (layer, toggles) in &self.toggles {
+            for scoped in [false, true] {
+                for (items, value) in [(&toggles.disable, true), (&toggles.enable, false)] {
+                    for item in items {
+                        let Ok((k, n, a)) = crate::adapters::config::parse_toggle(item) else {
+                            continue;
+                        };
+                        if k == kind
+                            && n == name
+                            && a.is_some() == scoped
+                            && a.is_none_or(|a| a == agent)
+                        {
+                            disabled = value.then_some(*layer);
+                        }
+                    }
+                }
+            }
+        }
+        disabled
+    }
+
     /// Path of the canonical instructions and whether it was declared.
     pub fn instructions_path(&self) -> Result<(PathBuf, bool), MusterError> {
         let declared = self.agents.instructions.as_ref();
         let source = declared.map_or(DEFAULT_INSTRUCTIONS_SOURCE, |i| i.source.as_str());
-        let relative = Path::new(source);
-        if relative.is_absolute()
-            || relative
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return Err(MusterError::InvalidConfig {
-                message: format!(
-                    "instructions source `{source}` must be a path inside the config repository"
-                ),
-                path: Some(format!(
-                    "{}: agents.instructions.source",
-                    manifest::FILE_NAME
-                )),
-            });
-        }
+        let relative = inside_repo(source, "instructions")?;
         Ok((self.instructions_dir.join(relative), declared.is_some()))
     }
+
+    /// Path of the skills directory, when `[agents.skills]` is declared.
+    pub fn skills_path(&self) -> Result<Option<PathBuf>, MusterError> {
+        match &self.agents.skills {
+            Some(skills) => Ok(Some(
+                self.skills_dir.join(inside_repo(&skills.source, "skills")?),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Path of the subagents directory, when `[agents.subagents]` is declared.
+    pub fn subagents_path(&self) -> Result<Option<PathBuf>, MusterError> {
+        match &self.agents.subagents {
+            Some(subagents) => Ok(Some(
+                self.subagents_dir
+                    .join(inside_repo(&subagents.source, "subagents")?),
+            )),
+            None => Ok(None),
+        }
+    }
+}
+
+/// `source` as a relative path that cannot leave the config repository.
+fn inside_repo<'s>(source: &'s str, key: &str) -> Result<&'s Path, MusterError> {
+    let relative = Path::new(source);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(MusterError::InvalidConfig {
+            message: format!("{key} source `{source}` must be a path inside the config repository"),
+            path: Some(format!("{}: agents.{key}.source", manifest::FILE_NAME)),
+        });
+    }
+    Ok(relative)
 }
 
 #[cfg(test)]

@@ -97,6 +97,8 @@ fn secret_check_confirms_a_native_secret_from_metadata_without_decrypting_it() {
     add_secret(&env, "app/api", "s3cr3t-value");
     // Unreadable ciphertext: anything that decrypts would fail now.
     std::fs::write(env.config_dir().join("vault/app.age"), "not age").unwrap();
+    // `secret check` verifies the signed fleet state first: sign the damaged file.
+    ok(&env, &["trust", "resign", "--yes"]);
 
     let result = ok(&env, &["secret", "check", "native://app/api"]);
     assert_eq!(result["reference"], "native://app/api");
@@ -187,7 +189,7 @@ fn recovery_key_via_env_var_is_accepted_without_a_diagnostic() {
 }
 
 #[test]
-fn recovery_key_via_argv_emits_a_warning_diagnostic() {
+fn recovery_key_via_argv_is_rejected_with_usage_error() {
     let machine = MusterEnv::new();
     let recovery_key = init(&machine);
     ok(&machine, &["enroll", "--name", "bob"]);
@@ -201,9 +203,17 @@ fn recovery_key_via_argv_emits_a_warning_diagnostic() {
         &recovery_key,
         "--yes",
     ]);
-    assert!(out.status.success(), "{}", envelope.raw);
-    assert!(envelope.ok());
-    assert!(codes(&envelope.raw).contains(&"insecure_recovery_key_argument".to_string()));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!envelope.ok());
+    let raw_text = envelope.raw.to_string();
+    assert!(
+        !raw_text.contains(&recovery_key),
+        "error must not echo the recovery key: {raw_text}"
+    );
+    assert!(
+        raw_text.contains("--recovery-key-stdin") || raw_text.contains("MUSTER_RECOVERY_KEY"),
+        "error must point to safe alternatives: {raw_text}"
+    );
 }
 
 // --- profile ----------------------------------------------------------------
@@ -229,6 +239,7 @@ fn profile_set_show_list_and_rm_manage_profiles_admin_only_in_team_mode() {
             "dev",
             "--from-file",
             file.to_str().unwrap(),
+            "--yes",
         ],
     );
     assert_eq!(set["name"], "dev");
@@ -377,6 +388,26 @@ fn agents_install_downloads_and_verifies_sha256_refusing_mismatch() {
     assert!(!env.path().join(".local/bin/codex").exists());
 }
 
+#[test]
+fn agents_install_antigravity_installs_the_agy_binary() {
+    let env = MusterEnv::new();
+    init(&env);
+    env.fake_exe("agy", "exit 1");
+    let artifact = env.path().join("artifacts").join("agy");
+    write(&artifact, "#!/bin/sh\necho \"agy 1.3.0\"\n");
+    let sha = "f4b6c1e9b86760e8688506eb7301f385986370c143a0d9ed8123ce646b81a516";
+    let url = format!("file://{}", artifact.display());
+    let lock =
+        format!("[agents.antigravity]\nversion = \"1.3.0\"\nurl = \"{url}\"\nsha256 = \"{sha}\"\n");
+    write(&env.config_dir().join("muster.lock"), &lock);
+
+    let res = ok(&env, &["agents", "install", "--agent", "antigravity"]);
+    assert_eq!(res["installed"][0]["agent"], "antigravity");
+    assert_eq!(res["installed"][0]["action"], "install");
+    assert!(env.path().join(".local/bin/agy").is_file());
+    assert!(!env.path().join(".local/bin/antigravity").exists());
+}
+
 // --- schedule ---------------------------------------------------------------
 
 #[test]
@@ -394,6 +425,21 @@ fn schedule_enable_writes_a_systemd_user_timer_and_disable_removes_it() {
     assert_eq!(dry["backend"], "systemd");
     assert!(!units.join("muster-sync.timer").exists());
 
+    // Applying needs --yes; without it nothing is installed.
+    fails(
+        &env,
+        &[
+            "schedule",
+            "enable",
+            "--backend",
+            "systemd",
+            "--interval",
+            "30",
+        ],
+        2,
+    );
+    assert!(!units.join("muster-sync.timer").exists());
+
     let enabled = ok(
         &env,
         &[
@@ -403,6 +449,7 @@ fn schedule_enable_writes_a_systemd_user_timer_and_disable_removes_it() {
             "systemd",
             "--interval",
             "30",
+            "--yes",
         ],
     );
     assert_eq!(enabled["enabled"], true, "{enabled}");
@@ -426,6 +473,7 @@ fn schedule_enable_writes_a_systemd_user_timer_and_disable_removes_it() {
     let status = ok(&env, &["schedule", "status"]);
     assert_eq!(status["enabled"], true, "{status}");
     assert_eq!(status["backend"], "systemd", "{status}");
+    assert_eq!(status["interval_minutes"], 30, "{status}");
 
     let disabled = ok(&env, &["schedule", "disable", "--yes"]);
     assert_eq!(disabled["enabled"], false, "{disabled}");
@@ -453,6 +501,7 @@ fn schedule_enable_writes_a_launchd_agent_plist() {
             "launchd",
             "--interval",
             "15",
+            "--yes",
         ],
     );
     assert_eq!(result["backend"], "launchd");
@@ -464,6 +513,8 @@ fn schedule_enable_writes_a_launchd_agent_plist() {
     assert!(plist.contains("<key>StartInterval</key>"), "{plist}");
     assert!(plist.contains("<integer>900</integer>"), "{plist}");
     assert!(plist.contains("<string>sync</string>"), "{plist}");
+    let status = ok(&env, &["schedule", "status"]);
+    assert_eq!(status["interval_minutes"], 15, "{status}");
 }
 
 #[test]
@@ -472,7 +523,7 @@ fn schedule_without_systemd_or_launchd_falls_back_to_manual_instructions() {
     let env = MusterEnv::new();
     init(&env);
     env.link_system_exe("git");
-    let mut cmd = env.run_isolated(&["--format", "json", "schedule", "enable"]);
+    let mut cmd = env.run_isolated(&["--format", "json", "schedule", "enable", "--yes"]);
     cmd.env("PATH", &env.bin);
     let (out, envelope) = support::json(cmd);
     assert!(out.status.success(), "{}", envelope.raw);
@@ -496,8 +547,13 @@ fn uninstall_removes_state_and_units_leaving_agent_files_in_place() {
 
     let cfg = env.config_dir();
     write(&cfg.join("AGENTS.md"), "# Canonical Instructions\n");
-    let manifest = "version = 1\n\n[agents]\nenabled = [\"claude\"]\n\n[agents.instructions]\nsource = \"AGENTS.md\"\n";
-    write(&cfg.join("muster.toml"), manifest);
+    let mut manifest = std::fs::read_to_string(cfg.join("muster.toml")).unwrap();
+    manifest.push_str(
+        "\n[agents]\nenabled = [\"claude\"]\n\n[agents.instructions]\nsource = \"AGENTS.md\"\n",
+    );
+    write(&cfg.join("muster.toml"), &manifest);
+    // `agents apply` verifies the signed fleet state first.
+    ok(&env, &["trust", "resign", "--yes"]);
 
     let apply_res = ok(&env, &["agents", "apply", "--yes"]);
     assert_eq!(apply_res["applied"], true);
@@ -506,7 +562,10 @@ fn uninstall_removes_state_and_units_leaving_agent_files_in_place() {
     assert!(claude_md.is_file());
     assert!(agents_md.is_file());
 
-    ok(&env, &["schedule", "enable", "--backend", "systemd"]);
+    ok(
+        &env,
+        &["schedule", "enable", "--backend", "systemd", "--yes"],
+    );
     let timer = env.path().join(".config/systemd/user/muster-sync.timer");
     assert!(timer.is_file());
 

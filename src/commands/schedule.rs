@@ -34,6 +34,13 @@ pub const ENABLE: CommandSpec = CommandSpec {
             positional: false,
         },
         ParamSpec {
+            name: "pull",
+            about: "Only pull from the remote during scheduled sync (no push)",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
             name: "backend",
             about: "auto (default), systemd, launchd or manual",
             kind: ParamKind::String,
@@ -132,18 +139,22 @@ impl Units {
 }
 
 /// The scheduled command line: this binary, this config repo, `sync`.
-fn sync_command(ctx: &Context) -> Result<Vec<String>, MusterError> {
+fn sync_command(ctx: &Context, params: &Params) -> Result<Vec<String>, MusterError> {
     let exe = std::env::current_exe()
         .map_err(|e| MusterError::Operational(format!("cannot locate the muster binary: {e}")))?;
     let config = std::path::absolute(&ctx.config_dir)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", ctx.config_dir.display())))?;
-    Ok(vec![
+    let mut command = vec![
         exe.display().to_string(),
         "--config".into(),
         config.display().to_string(),
         "sync".into(),
-        "--quiet".into(),
-    ])
+    ];
+    if params.get_bool("pull") {
+        command.push("--pull".into());
+    }
+    command.push("--quiet".into());
+    Ok(command)
 }
 
 fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
@@ -156,8 +167,15 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         ));
     }
     let backend = Backend::parse(params.get_string("backend"))?;
-    let command = sync_command(ctx)?;
+    let command = sync_command(ctx, params)?;
     let units = Units::locate()?;
+
+    // A dry run only previews the units; installing them needs `--yes`.
+    if !ctx.dry_run {
+        ctx.confirm(&format!(
+            "Schedule `muster sync` every {minutes} minute(s)?"
+        ))?;
+    }
 
     let files: Vec<(PathBuf, String)> = match backend {
         Backend::Manual => {
@@ -186,7 +204,10 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 (timer, systemd_timer(minutes)),
             ]
         }
-        Backend::Launchd => vec![(units.plist.clone(), launchd_plist(&command, minutes, ctx))],
+        Backend::Launchd => vec![(
+            units.plist.clone(),
+            launchd_plist(&command, minutes, &ctx.state_dir),
+        )],
     };
     let paths: Vec<&PathBuf> = files.iter().map(|(p, _)| p).collect();
     let result = |enabled: bool| {
@@ -228,15 +249,61 @@ fn disable(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     Ok(json!({ "enabled": false, "removed": removed, "dry_run": ctx.dry_run }))
 }
 
-fn status(_ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
+/// Whether any periodic sync scheduler unit is currently installed.
+pub(crate) fn is_enabled() -> bool {
+    Units::locate().is_ok_and(|units| !units.installed().is_empty())
+}
+
+fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let installed = Units::locate()?.installed();
     let backend = installed.first().map(|(b, _)| b.as_str());
     let files: Vec<&PathBuf> = installed.iter().map(|(_, p)| p).collect();
-    Ok(json!({
+    let pull = installed.iter().any(|(_, path)| {
+        std::fs::read_to_string(path)
+            .map(|s| s.contains("--pull"))
+            .unwrap_or(false)
+    });
+    let interval_minutes = installed.iter().find_map(|(b, path)| {
+        let text = std::fs::read_to_string(path).ok()?;
+        installed_interval(*b, path, &text)
+    });
+    let result = json!({
         "enabled": !installed.is_empty(),
         "backend": backend,
         "files": files,
-    }))
+        "pull": pull,
+        "interval_minutes": interval_minutes,
+    });
+    Ok(super::text::human(
+        ctx,
+        result,
+        super::text::schedule_status,
+    ))
+}
+
+/// The interval an installed unit file runs at, in minutes.
+fn installed_interval(backend: Backend, path: &Path, text: &str) -> Option<i64> {
+    match backend {
+        Backend::Systemd => {
+            if path.file_name()? != TIMER {
+                return None;
+            }
+            if text.contains("OnCalendar=hourly") {
+                return Some(DEFAULT_INTERVAL_MINUTES);
+            }
+            let value = text
+                .lines()
+                .find_map(|l| l.strip_prefix("OnUnitActiveSec="))?;
+            value.trim().strip_suffix("min")?.parse().ok()
+        }
+        Backend::Launchd => {
+            let (_, rest) = text.split_once("<key>StartInterval</key>")?;
+            let rest = rest.split_once("<integer>")?.1;
+            let seconds: i64 = rest.split_once("</integer>")?.0.trim().parse().ok()?;
+            Some(seconds / 60)
+        }
+        Backend::Manual => None,
+    }
 }
 
 /// Stop and delete every Muster scheduler unit (all backends). Honours
@@ -328,15 +395,20 @@ fn systemd_service(command: &[String]) -> String {
 }
 
 fn systemd_timer(minutes: i64) -> String {
+    let cadence = if minutes == DEFAULT_INTERVAL_MINUTES {
+        "OnCalendar=hourly".to_owned()
+    } else {
+        format!("OnBootSec=5min\nOnUnitActiveSec={minutes}min")
+    };
     format!(
         "# Managed by Muster (`muster schedule`). Removed by `muster schedule disable`.\n\
          [Unit]\n\
          Description=Run Muster sync every {minutes} minutes\n\
          \n\
          [Timer]\n\
-         OnBootSec=5min\n\
-         OnUnitActiveSec={minutes}min\n\
+         {cadence}\n\
          Persistent=true\n\
+         RandomizedDelaySec=300\n\
          Unit={SERVICE}\n\
          \n\
          [Install]\n\
@@ -344,12 +416,12 @@ fn systemd_timer(minutes: i64) -> String {
     )
 }
 
-fn launchd_plist(command: &[String], minutes: i64, ctx: &Context) -> String {
+fn launchd_plist(command: &[String], minutes: i64, state_dir: &Path) -> String {
     let args: String = command
         .iter()
         .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
         .collect();
-    let log = xml_escape(&ctx.state_dir.join("schedule.log").display().to_string());
+    let log = xml_escape(&state_dir.join("schedule.log").display().to_string());
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -398,4 +470,41 @@ fn shell_line(command: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_timer_is_persistent_hourly_with_jitter() {
+        let timer = systemd_timer(DEFAULT_INTERVAL_MINUTES);
+        assert!(timer.contains("OnCalendar=hourly\n"));
+        assert!(timer.contains("Persistent=true\n"));
+        assert!(timer.contains("RandomizedDelaySec=300\n"));
+    }
+
+    #[test]
+    fn systemd_service_preserves_pull_flag() {
+        let service = systemd_service(&[
+            "muster".into(),
+            "sync".into(),
+            "--pull".into(),
+            "--quiet".into(),
+        ]);
+        assert!(service.contains("ExecStart=\"muster\" \"sync\" \"--pull\" \"--quiet\""));
+        assert!(systemd_timer(15).contains("Unit=muster-sync.service"));
+    }
+
+    #[test]
+    fn launchd_runs_hourly_and_escapes_arguments() {
+        let plist = launchd_plist(
+            &["/bin/muster&test".into(), "sync".into(), "--pull".into()],
+            60,
+            Path::new("/tmp/state"),
+        );
+        assert!(plist.contains("<integer>3600</integer>"));
+        assert!(plist.contains("/bin/muster&amp;test"));
+        assert!(plist.contains("<string>--pull</string>"));
+    }
 }

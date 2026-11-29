@@ -19,11 +19,13 @@ use serde_json::Value;
 use crate::adapters::FileFormat;
 use crate::errors::MusterError;
 
+pub(super) mod recovery;
+
 const DIR: &str = "generations";
 const META: &str = "generation.json";
 
 /// Ownership record of one managed file (in memory, with its contents).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub agent: String,
     /// `global` or the project path.
@@ -40,13 +42,26 @@ pub struct Record {
     pub contents: String,
 }
 
-/// Hooks and MCP server definitions the user approved, per target.
+/// Hooks, MCP server definitions, project agent permissions and agent
+/// versions the user approved, per target.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Approved {
     #[serde(default)]
     pub hooks: BTreeMap<String, Value>,
     #[serde(default)]
     pub mcp: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, String>,
+    /// `[agents.permissions]` of a project layer the user approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Value>,
+    /// AI provider destinations the user approved: provider id -> endpoint and
+    /// key reference. A new or changed one can redirect a credential.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<String, Value>,
+    /// Managed dotfiles the user approved: absolute path -> sha256 of contents.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
 }
 
 /// Applied state of a machine as of one generation.
@@ -71,7 +86,7 @@ struct DiskRecord {
     snapshot: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct DiskBackup {
     path: String,
     file: String,
@@ -193,18 +208,22 @@ pub fn begin(state_dir: &Path) -> Result<Pending, MusterError> {
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
     }
-    create_private_dir(&dir)?;
-    create_private_dir(&dir.join("files"))?;
-    create_private_dir(&dir.join("backup"))?;
-    Ok(Pending {
-        state_dir: state_dir.to_path_buf(),
-        number,
-        dir,
-        backups: Vec::new(),
-    })
+    Pending::new(state_dir, number, dir)
 }
 
 impl Pending {
+    fn new(state_dir: &Path, number: u64, dir: PathBuf) -> Result<Self, MusterError> {
+        create_private_dir(&dir)?;
+        create_private_dir(&dir.join("files"))?;
+        create_private_dir(&dir.join("backup"))?;
+        Ok(Self {
+            state_dir: state_dir.to_path_buf(),
+            number,
+            dir,
+            backups: Vec::new(),
+        })
+    }
+
     /// Keep the bytes `path` has before it is overwritten or removed.
     pub fn backup(&mut self, path: &Path, contents: &str) -> Result<(), MusterError> {
         let file = format!("backup/{}", self.backups.len());
@@ -278,6 +297,12 @@ fn write_private(path: &Path, contents: &str) -> Result<(), MusterError> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path).map_err(|e| io_error(path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| io_error(path, e))?;
+    }
     file.write_all(contents.as_bytes())
         .map_err(|e| io_error(path, e))
 }

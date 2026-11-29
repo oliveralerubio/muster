@@ -5,8 +5,8 @@
 //! materializes that member, so existing manifests keep working unchanged.
 //!
 //! Group readers (members, groups, machines, raw recipients) resolve to age
-//! recipients, always plus the recovery key; [`rekey`] re-encrypts every vault
-//! group whose resolved recipients changed. Vault groups not declared under
+//! recipients, always plus the recovery key; [`rekey`] applies only the planned
+//! recipient changes introduced by the command. Vault groups not declared under
 //! `[groups]` keep the single-person rule: every fleet machine reads them.
 
 use std::collections::BTreeSet;
@@ -24,6 +24,7 @@ use crate::manifest::{Manifest, Member, MemberStatus, Role};
 use crate::output::{Diagnostic, Severity};
 use crate::registry::{ParamKind, ParamSpec, Params};
 use crate::secrets::SecretValue;
+use crate::signing::Signer;
 use crate::vault::Vault;
 
 /// The single member of a manifest without `[members]`.
@@ -31,10 +32,10 @@ pub const IMPLICIT_MEMBER: &str = "owner";
 
 pub const RECOVERY_KEY_ENV: &str = "MUSTER_RECOVERY_KEY";
 
-/// `--recovery-key`, for re-encrypting groups the caller cannot read (deprecated: use stdin or env).
+/// `--recovery-key`: always rejected (argv leaks into history and `ps`); kept so the error can explain the safe options.
 pub const RECOVERY_KEY_PARAM: ParamSpec = ParamSpec {
     name: "recovery-key",
-    about: "Offline recovery key (deprecated: prefer --recovery-key-stdin or MUSTER_RECOVERY_KEY)",
+    about: "Rejected: use --recovery-key-stdin or MUSTER_RECOVERY_KEY instead",
     kind: ParamKind::String,
     required: false,
     positional: false,
@@ -65,6 +66,11 @@ impl Actor {
     /// Git commit trailer naming the actor.
     fn trailer(&self) -> String {
         format!("Muster-Actor: {} (machine {})", self.member, self.machine)
+    }
+
+    /// Commit message for `summary`, naming this actor.
+    pub fn message(&self, summary: &str) -> String {
+        format!("{summary}\n\n{}", self.trailer())
     }
 }
 
@@ -179,7 +185,7 @@ pub fn group_recipients(manifest: &Manifest, group: &str) -> Vec<String> {
         out.push(recovery.recipient.clone());
     }
     let mut seen = BTreeSet::new();
-    out.retain(|r| seen.insert(r.clone()));
+    out.retain(|r| seen.insert(r.clone()) && !manifest.revoked_recipients.contains(r));
     out
 }
 
@@ -272,29 +278,21 @@ pub fn check_self_grant(
     )))
 }
 
-/// The offline recovery key, if one was supplied: `--recovery-key-stdin`, the
-/// deprecated `--recovery-key` argument (warns: it lands in shell history and
-/// `ps`), or [`RECOVERY_KEY_ENV`]. Call once per command: stdin is consumed.
+/// The offline recovery key, if one was supplied: `--recovery-key-stdin` or
+/// [`RECOVERY_KEY_ENV`]. The `--recovery-key` argument is a Usage error. Call once per command: stdin is consumed.
 pub fn recovery_key(
     ctx: &mut Context,
     params: &Params,
 ) -> Result<Option<SecretValue>, MusterError> {
+    if params.get_string(RECOVERY_KEY_PARAM.name).is_some() {
+        return Err(MusterError::Usage(format!(
+            "passing the recovery key via --{} is insecure and forbidden (it appears in process listings and shell history); pipe it via --{} or set {RECOVERY_KEY_ENV}",
+            RECOVERY_KEY_PARAM.name,
+            RECOVERY_KEY_STDIN_PARAM.name,
+        )));
+    }
     if params.get_bool(RECOVERY_KEY_STDIN_PARAM.name) {
         return ctx.read_secret_stdin().map(Some);
-    }
-    if let Some(raw) = params.get_string(RECOVERY_KEY_PARAM.name) {
-        ctx.diag(
-            Diagnostic::new(
-                Severity::Warning,
-                "insecure_recovery_key_argument",
-                "the recovery key was passed as a command-line argument, where shell history and \
-                 process listings can record it",
-            )
-            .with_suggestion(format!(
-                "pipe it with --recovery-key-stdin or set {RECOVERY_KEY_ENV}"
-            )),
-        );
-        return Ok(Some(SecretValue::new(raw.to_string())));
     }
     Ok(std::env::var(RECOVERY_KEY_ENV)
         .ok()
@@ -309,12 +307,25 @@ pub fn recovery_identity(
     params: &Params,
     manifest: &Manifest,
 ) -> Result<Option<Identity>, MusterError> {
+    recovery_identity_against(ctx, params, manifest.recovery.as_ref())
+}
+
+/// Like [`recovery_identity`] but checked against an explicit recovery record
+/// (e.g. the one in the last ACCEPTED governance, not an unaccepted manifest).
+pub fn recovery_identity_against(
+    ctx: &mut Context,
+    params: &Params,
+    recovery: Option<&crate::manifest::Recovery>,
+) -> Result<Option<Identity>, MusterError> {
     let Some(key) = recovery_key(ctx, params)? else {
         return Ok(None);
     };
     let identity = Identity::from_secret(&key)?;
-    match &manifest.recovery {
-        Some(r) if r.recipient == identity.recipient() => Ok(Some(identity)),
+    match recovery {
+        Some(r) if r.recipient == identity.recipient() => {
+            ctx.recovery_signer = Some(Signer::from_recovery(&identity)?);
+            Ok(Some(identity))
+        }
         Some(_) => Err(MusterError::Security(
             "provided recovery key does not match manifest recovery recipient".into(),
         )),
@@ -336,36 +347,122 @@ pub fn unlock(
     }
 }
 
-/// Vault groups whose recipients differ from what `manifest` resolves to,
-/// with their desired recipients.
+/// Apply only the recipient delta introduced by this command to the current
+/// vault readers. Existing manifest drift remains pending, even in touched groups.
 pub fn pending_rekeys(
+    ctx: &mut Context,
     vault: &Vault,
-    manifest: &Manifest,
+    before: &Manifest,
+    after: &Manifest,
 ) -> Result<Vec<(String, Vec<String>)>, MusterError> {
     let mut changes = Vec::new();
     for group in vault.groups()? {
-        let desired = group_recipients(manifest, &group);
+        let old: BTreeSet<String> = group_recipients(before, &group).into_iter().collect();
+        let desired: BTreeSet<String> = group_recipients(after, &group).into_iter().collect();
         let current: BTreeSet<String> = vault.readers(&group)?.into_iter().collect();
-        if current != desired.iter().cloned().collect() {
-            changes.push((group, desired));
+        if !current.is_subset(&old) {
+            return Err(MusterError::Security(format!(
+                "unexpected vault readers for group '{group}'; review reader drift before rekeying"
+            )));
+        }
+        let mut planned = current.clone();
+        for removed in old.difference(&desired) {
+            planned.remove(removed);
+        }
+        planned.extend(desired.difference(&old).cloned());
+        if planned != current {
+            changes.push((group, planned.into_iter().collect()));
         }
     }
+    warn_reader_drift(ctx, vault, after, &changes)?;
     Ok(changes)
 }
 
-/// Re-encrypt every vault group whose recipients changed. Checks first that
-/// `identity` reads all of them, so a refusal writes nothing.
+/// Report the drift that will remain after applying `changes`, without unlocking it.
+pub fn warn_reader_drift(
+    ctx: &mut Context,
+    vault: &Vault,
+    manifest: &Manifest,
+    changes: &[(String, Vec<String>)],
+) -> Result<(), MusterError> {
+    for group in vault.groups()? {
+        let current = match changes.iter().find(|(g, _)| g == &group) {
+            Some((_, recipients)) => recipients.clone(),
+            None => vault.readers(&group)?,
+        };
+        let desired = group_recipients(manifest, &group);
+        if current.iter().collect::<BTreeSet<_>>() != desired.iter().collect() {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "reader_drift",
+                    format!(
+                        "Pending reader drift, not applied: {}",
+                        reader_diff(manifest, &group, &current, &desired)
+                    ),
+                )
+                .with_suggestion(format!(
+                    "Review with `muster group rekey {group} --dry-run`"
+                )),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Describe access changes using public recipients and their known machines.
+pub fn reader_diff(
+    manifest: &Manifest,
+    group: &str,
+    current: &[String],
+    desired: &[String],
+) -> String {
+    let describe = |from: &[String], to: &[String]| {
+        let recipients: BTreeSet<_> = to.iter().filter(|r| !from.contains(r)).collect();
+        let labels: Vec<_> = recipients
+            .into_iter()
+            .map(|r| {
+                let machines: Vec<_> = manifest
+                    .machines
+                    .iter()
+                    .filter(|(_, m)| &m.recipient == r)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if machines.is_empty() {
+                    r.to_string()
+                } else {
+                    format!("{r} (machines: {})", machines.join(", "))
+                }
+            })
+            .collect();
+        if labels.is_empty() {
+            "none".to_string()
+        } else {
+            labels.join(", ")
+        }
+    };
+    format!(
+        "group '{group}': gain access: {}; lose access: {}",
+        describe(current, desired),
+        describe(desired, current)
+    )
+}
+
+/// Re-encrypt exactly the planned groups. Checks that `identity` reads all of
+/// them first, so a refusal writes nothing.
 pub fn rekey(
     vault: &mut Vault,
-    manifest: &Manifest,
+    changes: &[(String, Vec<String>)],
     identity: &Identity,
 ) -> Result<Vec<String>, MusterError> {
-    let changes = pending_rekeys(vault, manifest)?;
-    check_can_rekey(vault, &changes, identity)?;
-    for (group, recipients) in &changes {
+    check_can_rekey(vault, changes, identity)?;
+    // The manifest was saved after the vault was opened: authorize its
+    // current recipients (e.g. the machine being approved).
+    vault.reload_policy()?;
+    for (group, recipients) in changes {
         vault.reencrypt(group, recipients, identity)?;
     }
-    Ok(changes.into_iter().map(|(g, _)| g).collect())
+    Ok(changes.iter().map(|(g, _)| g.clone()).collect())
 }
 
 pub fn check_can_rekey(
@@ -381,6 +478,7 @@ pub fn check_can_rekey(
                  run from a reader or pass --recovery-key"
             )));
         }
+        vault.verify_readers(group, identity)?;
     }
     Ok(())
 }
@@ -410,7 +508,13 @@ pub fn exposed_secrets(vault: &Vault, recipients: &[String]) -> Result<Vec<Value
 /// Commit an administrative change, naming its actor, and push if a remote exists.
 pub fn commit(ctx: &mut Context, actor: &Actor, summary: &str) -> Result<(), MusterError> {
     let message = format!("{summary}\n\n{}", actor.trailer());
-    git::commit_if_configured(&ctx.config_dir, &message)?;
+    crate::trust::commit(ctx, &message)?;
+    publish(ctx);
+    Ok(())
+}
+
+/// Pushes the config repo when it has a remote (a failed push is a warning).
+pub fn publish(ctx: &mut Context) {
     if git::has_remote(&ctx.config_dir) {
         if let Err(e) = git::push(&ctx.config_dir) {
             ctx.diag(Diagnostic::new(
@@ -420,38 +524,41 @@ pub fn commit(ctx: &mut Context, actor: &Actor, summary: &str) -> Result<(), Mus
             ));
         }
     }
-    Ok(())
 }
 
 /// After a global apply (`result` from the engine) that wrote every adapter,
 /// record in the manifest that this machine applied the current
 /// team-approved layers (read by `status` on every machine). Commits only
-/// when it changed.
-pub fn record_applied(ctx: &Context, result: &Value) -> Result<(), MusterError> {
+/// when it changed and returns whether a commit was created.
+pub fn record_applied(ctx: &Context, result: &Value) -> Result<bool, MusterError> {
     let failed = result["agents"]
         .as_array()
         .is_some_and(|a| a.iter().any(|a| a["status"] == "failed"));
     if ctx.dry_run || failed {
-        return Ok(());
+        return Ok(false);
     }
     let Some(name) = machine::load_name(&ctx.state_dir) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut manifest = Manifest::load(&ctx.config_dir)?;
     let digest = layer::digest(&ctx.config_dir, &manifest, &name);
     let Some(entry) = manifest.machines.get_mut(&name) else {
-        return Ok(());
+        return Ok(false);
     };
-    if entry.applied_profile.as_deref() == Some(digest.as_str()) {
-        return Ok(());
+    if entry.applied_profile.as_deref() == Some(digest.as_str()) && entry.last_sync.is_some() {
+        return Ok(false);
     }
     entry.applied_profile = Some(digest);
+    entry.last_sync = Some(
+        time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+    );
     manifest.save(&ctx.config_dir)?;
     git::commit_if_configured(
         &ctx.config_dir,
         &format!("chore(fleet): {name} applied the approved profile"),
-    )?;
-    Ok(())
+    )
 }
 
 /// Machines and members out of line with the approved team profile, and
@@ -501,18 +608,63 @@ pub fn drift(config_dir: &Path, manifest: &Manifest) -> Value {
             }));
         }
     }
+    let approvals_required = manifest.required_approvals() as usize;
+    let state_hash = crate::fleet_state::current_hash(config_dir).ok().flatten();
+    let pending_machines: Vec<Value> = crate::fleet::EnrollmentRequest::pending(config_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|req| {
+            let check = req.check_approvals(manifest, state_hash.as_deref());
+            json!({
+                "name": req.name,
+                "host": req.host,
+                "recipient": req.recipient,
+                "platform": req.platform,
+                "version": req.muster_version,
+                "agents": req.agents,
+                "created_at": req.created_at,
+                "approvals": check.valid.iter().map(|a| a.member.clone()).collect::<Vec<_>>(),
+                "approvals_received": check.valid.len(),
+                "approvals_required": approvals_required,
+                "role": req.role,
+                "profile": req.profile,
+                "member": req.member,
+            })
+        })
+        .collect();
     json!({
-        "pending": { "members": pending },
+        "pending": { "members": pending, "machines": pending_machines },
         "drift": { "members": drifted_members, "machines": machines },
     })
 }
 
 /// Remove `machine` from every member and group reader list.
 pub fn forget_machine(manifest: &mut Manifest, machine: &str) {
+    let machine_recipient = manifest.machines.get(machine).map(|m| m.recipient.clone());
     for member in manifest.members.values_mut() {
         member.machines.retain(|m| m != machine);
     }
     for group in manifest.groups.values_mut() {
         group.readers.machines.retain(|m| m != machine);
+        if let Some(r) = &machine_recipient {
+            group.readers.recipients.retain(|rec| rec != r);
+        }
+        for r in &manifest.revoked_recipients {
+            group.readers.recipients.retain(|rec| rec != r);
+        }
+    }
+}
+
+/// Progress of a pending change towards its admin quorum
+/// (`[team] required_approvals`).
+#[derive(Debug, Clone, Copy)]
+pub struct Quorum {
+    pub received: usize,
+    pub required: usize,
+}
+
+impl Quorum {
+    pub fn reached(self) -> bool {
+        self.received >= self.required
     }
 }

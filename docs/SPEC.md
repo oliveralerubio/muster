@@ -41,7 +41,39 @@ Muster se usa por tres vías equivalentes, todas apoyadas en el mismo núcleo:
 
 El mismo producto sirve a dos públicos:
 - **Modo individual:** gratis y open source. Una persona y sus máquinas, sobre su propio repo Git.
-- **Modo equipo:** un repo Git del equipo con miembros, grupos y permisos, administrado desde la interfaz web o la CLI. Un hub alojado de pago queda fuera de esta spec.
+- **Modo equipo:** un repo Git del equipo con miembros, grupos y permisos, administrado desde la interfaz web o la CLI. El servicio opcional Muster Cloud se define en la ampliación de alcance siguiente.
+
+### Ampliación de alcance: Muster Cloud
+
+Estado: diseño autorizado, implementación en curso. Esta sección amplía el
+alcance original del núcleo gratuito. No acredita un servicio desplegado.
+
+Muster Cloud es una suscripción autoservicio con cuenta web, workspace alojado,
+enlace de máquinas, sincronización administrada, equipo, historial, restauración,
+exportación y cancelación. El cliente no necesita operar un remoto Git ni
+contratar un servicio de instalación. El núcleo individual y de equipo conserva
+su licencia Apache-2.0 y funciona con Git propio sin cuenta Cloud.
+
+El servicio es independiente del panel local `muster ui`. La cuenta y la
+facturación autorizan acceso al servicio. Las firmas locales y el quórum siguen
+autorizando los cambios de flota. Cloud no recibe las claves privadas ni
+descifra los valores de la bóveda. La configuración y los metadatos pueden ser
+visibles al servicio. Revocar una máquina no borra credenciales ya entregadas.
+
+El transporte conserva la historia Git autenticada completa. Un cambio basado
+en una revisión antigua se conserva como propuesta para resolverlo sin perder
+datos. Restaurar crea una revisión nueva bajo el gobierno vigente. La salida
+al núcleo gratuito incluye una exportación verificable sin suscripción.
+El código del servicio vive en un repositorio privado, fuera de este repositorio.
+
+La aceptación usa tres interfaces confirmadas: API HTTP pública, CLI instalada
+en dos máquinas y navegador. Los recorridos incluyen aislamiento, permisos,
+desconexión, conflictos, recuperación, pago, cancelación y salida al modo OSS.
+Los proveedores externos se prueban en sus entornos de prueba o mediante
+fixtures de sus protocolos. Configurar producción y verificar un cobro real
+son actividades distintas a pasar estas pruebas.
+
+SSO/SAML, SCIM y contratos enterprise quedan para una ampliación posterior.
 
 ## User Stories
 
@@ -123,7 +155,7 @@ El mismo producto sirve a dos públicos:
 63. Como agente de IA, quiero que, sin terminal interactiva, Muster nunca se quede esperando una respuesta y falle con un error claro si falta `--yes`, para no colgarme.
 64. Como agente de IA, quiero obtener el JSON Schema de la configuración y la lista de comandos, para generar configuración válida a la primera.
 65. Como agente de IA, quiero conectarme a un servidor MCP de Muster para consultar el estado, planificar cambios y proponerlos, para operar Muster como herramienta.
-66. Como dev, quiero que el servidor MCP no entregue valores de secretos a los agentes salvo que yo lo permita de forma explícita para un secreto concreto, porque un agente puede filtrar lo que lee.
+66. Como dev, quiero que el servidor MCP no entregue valores de secretos a los agentes salvo que yo lo permita de forma explícita para un secreto concreto, porque un agente puede filtrar lo que lee. `secret_reveal` exige que la referencia esté en `[mcp_server] reveal` **y** que su `allow` incluya al agente que llama, identificado por `clientInfo.name` del `initialize` (contiene "claude" → claude, "codex" → codex, "opencode" → opencode, "antigravity"/"agy" → antigravity; cualquier otro cliente queda denegado).
 67. Como dev, quiero que los cambios propuestos por un agente pasen por el mismo plan y la misma aprobación que los míos, para que un agente no aplique cambios peligrosos solo.
 68. Como agente de IA, quiero una skill o documento de instrucciones incluido que explique cómo usar Muster, para operarlo sin prueba y error.
 
@@ -137,9 +169,9 @@ El mismo producto sirve a dos públicos:
 ## Implementation Decisions
 
 ### Producto y alcance
-- Producto open source con licencia **Apache-2.0**. El mismo núcleo sirve al modo individual y al modo equipo. Un hub alojado de pago se especificará más adelante sobre el mismo modelo de datos.
+- Producto open source con licencia **Apache-2.0**. El mismo núcleo sirve al modo individual y al modo equipo. Muster Cloud añade un servicio opcional sobre el mismo modelo de datos, según la ampliación de alcance.
 - **Dependencia externa obligatoria: solo Git.** chezmoi, Bitwarden (`bws`/`bw`), Tailscale y el model hub dejan de ser obligatorios.
-- **Agentes soportados de forma completa en v1: Claude Code, Codex y OpenCode.** Gemini/Antigravity, Pi y Hermes, como adaptadores experimentales.
+- **Adaptadores estables en v1: Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor y GitHub Copilot.** Hermes, como adaptador experimental.
 - **Plataformas:** Linux, WSL2 y macOS. Windows nativo no entra.
 - Lenguaje: **Rust** en todo lo que Rust permita (CLI, núcleo, bóveda, adaptadores, servidor MCP y servidor de la interfaz web). La interfaz web es HTML, CSS y JavaScript estáticos incrustados en el binario. Se distribuye como un único binario sin runtime. Muster es un repositorio nuevo escrito desde cero; Cuartel (privado) solo sirve como referencia de diseño y no se copia su historial.
 
@@ -175,24 +207,110 @@ El mismo producto sirve a dos públicos:
   - Errores tipados: no disponible, no autorizado, no encontrado, límite alcanzado, referencia inválida.
   - Proveedores incluidos: nativo (por defecto) y `env`. Bitwarden, 1Password, Doppler e Infisical como adaptadores opcionales.
   - En el manifiesto se guardan **referencias** a secretos (`native://grupo/nombre`, `env://VAR`, `op://…`, `bws://…`), nunca valores.
+  - **Aislamiento por agente (denegado por defecto):** cada secreto declara qué agentes pueden recibirlo en `[secrets."<referencia>"] allow = ["claude", "codex@mi-repo"]` del `muster.toml` del repo de configuración (o con `muster secret add <ruta> --allow <agente>`). `agente` concede en todas partes; `agente@proyecto` solo al aplicar ese proyecto (`--project DIR`, cuyo nombre de carpeta es `proyecto`). Un secreto sin `allow` no llega a ningún agente. Al generar la configuración de un agente, una referencia no permitida no se escribe (ni el valor ni la referencia): se omite esa clave de `env`/`headers` y se emite el aviso `secret_not_allowed_for_agent` con el agente y la referencia, nunca el valor; el resto de la configuración se aplica. El `muster.toml` de un proyecto no puede concederse secretos. La persona, desde la CLI (`muster secret get --reveal`), siempre puede leerlos. `muster secret list` muestra la lista `allow` de cada secreto.
+- **Aprobación de secretos en ejecución:** `[secrets."<referencia>"]` acepta
+  `approval = "none"` (predeterminado) o `"each"` y `approval_ttl = "15m"`.
+  Las duraciones admiten segundos, minutos y horas, positivas y hasta 24h.
+  Con `each`, `secret get --agent <id> --reveal` y MCP `secret_reveal`
+  comprueban el `allow` actual y exigen una aprobación vigente para esa
+  referencia y agente antes de resolver el valor. Sin aprobación, crean una
+  solicitud pendiente sin duplicados y devuelven exit 5 con
+  `secret_approval_required` y la sugerencia `muster secret approve <id>`.
+  `secret requests` lista solicitudes. `secret approve <id> [--ttl 5m]`
+  exige terminal real, incluso con `--yes`; el TTL opcional sustituye
+  `approval_ttl` y también tiene un máximo de 24h. El panel permite aprobar con sesión y confirmación.
+  `secret deny <id>`, `secret leases` y `secret revoke <id>|--all`
+  permiten denegar, consultar y revocar. MCP no ofrece estas mutaciones.
+  Una aprobación permite varios usos hasta caducar o revocarse. Las solicitudes
+  y aprobaciones viven solo en `<state>/secret-leases.json`, con permisos 0600,
+  sustitución atómica y bloqueo entre procesos. Guarda referencias, agentes y
+  fechas Unix en segundos, nunca valores; elimina aprobaciones caducadas al leer.
+  Solicitar, aprobar, revelar, denegar y revocar dejan auditoría local con actor.
+  Sin `--agent`, la CLI humana conserva su confirmación habitual. `--agent` acepta ids de adaptador (o alias como `claude-code`); un id desconocido da `unknown_agent_id` (uso, exit 2) y uno no permitido da `secret_not_allowed_for_agent` con la lista `allowed:`; sin `--agent` y con política, se infiere del entorno solo si hay un único agente detectado.
+  El agente declarado por CLI o MCP es autodeclarado: evita entregas por error
+  y permite trazabilidad, pero no protege frente a procesos maliciosos del
+  mismo usuario, que pueden leer la bóveda, modificar estado o disponer de TTY.
+  Revocar no retira valores ya entregados ni invalida la clave en el proveedor.
 - **Adaptadores de agente**
   - Uno por herramienta. Cada uno declara qué archivos y alcances gestiona, qué capacidades soporta (instrucciones, MCP, subagentes, skills, hooks, permisos, modelos), plataformas y versión mínima.
   - Traducen la configuración canónica al formato nativo.
   - **Solo escriben las claves que gestionan** y preservan el resto del archivo (TOML y JSON con merge controlado).
   - Informan de lo que no pueden traducir.
   - Un fallo queda aislado a ese agente.
-  - AGENTS.md es el formato canónico de instrucciones. CLAUDE.md se genera o enlaza a partir de él.
+  - AGENTS.md es el formato canónico de instrucciones. CLAUDE.md se genera o enlaza a partir de él. Los archivos `AGENTS.<agente>.md` junto a la fuente añaden instrucciones para ese agente. En proyecto, Claude recibe su contenido en `CLAUDE.md`; si varios agentes comparten `AGENTS.md`, Muster omite sus instrucciones particulares y avisa.
+  - `muster why <texto> [--project DIR] [--agent ID] [--regex]` busca sin distinguir mayúsculas en las instrucciones, archivos nativos, skills instaladas y subagentes. Devuelve la ruta, línea, texto, tipo, capa, agentes y estado gestionado.
+  - **Skills** (`[agents.skills] source = "skills"`, una carpeta por skill con `SKILL.md` y archivos extra): Muster verifica cada skill contra `skills.lock` y copia cada archivo aprobado tal cual; las skills que se quitan de la fuente se borran en el siguiente apply y las que el usuario añade a mano no se tocan. Una skill sin `SKILL.md` o sin `name`/`description` en el frontmatter se omite con el aviso `skill_invalid`. Rutas:
+
+    | Agente | Usuario | Proyecto |
+    |---|---|---|
+    | Claude Code | `~/.claude/skills/<skill>/` | `.claude/skills/<skill>/` |
+    | Codex | `~/.agents/skills/<skill>/` | `.agents/skills/<skill>/` |
+    | OpenCode | `$XDG_CONFIG_HOME/opencode/skills/<skill>/` | `.opencode/skills/<skill>/` |
+    | Antigravity CLI | `~/.gemini/antigravity-cli/skills/<skill>/` | `.agents/skills/<skill>/` |
+    | Cursor | `~/.cursor/skills/<skill>/` | `.cursor/skills/<skill>/` |
+    | GitHub Copilot | `~/.copilot/skills/<skill>/` | `.github/skills/<skill>/` |
+
+    Codex y Antigravity comparten `.agents/skills` en proyecto; el archivo se escribe una sola vez.
+  - **Subagentes** (`[agents.subagents] source = "subagents"`, una carpeta del repo de configuración con un archivo Markdown por subagente, `<source>/<nombre>.md`, frontmatter YAML con `name` y `description` obligatorios y `tools`/`model` opcionales; el cuerpo es el system prompt): Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor y GitHub Copilot los soportan. El frontmatter se parsea como YAML (block scalars, cadenas entrecomilladas y `tools` en lista funcionan); `name` debe cumplir `[a-z0-9][a-z0-9._-]*` (sin `/`, `\\`, `..` ni punto inicial) e igual al nombre del archivo. Muster instala el archivo tal cual donde el formato nativo es el canónico (Claude Code, Antigravity CLI, Pi, Cursor y GitHub Copilot) y lo traduce donde difiere (Codex lo pide como TOML con `developer_instructions`; OpenCode exige `mode: subagent` y toma el nombre del archivo); el frontmatter generado se serializa como YAML/TOML válido. Los campos sin equivalente (`tools` y cualquier clave no canónica, en Codex y OpenCode) se omiten con el aviso `subagent_field_untranslated`; un subagente sin frontmatter válido (campos ausentes o YAML malformado) se omite con `subagent_invalid`. Quitar un subagente de la fuente lo borra en el siguiente apply y los archivos que el usuario añade a mano no se tocan. Rutas:
+
+    | Agente | Usuario | Proyecto |
+    |---|---|---|
+    | Claude Code | `~/.claude/agents/<name>.md` | `.claude/agents/<name>.md` |
+    | Codex | `~/.codex/agents/<name>.toml` | `.codex/agents/<name>.toml` |
+    | OpenCode | `$XDG_CONFIG_HOME/opencode/agents/<name>.md` | `.opencode/agents/<name>.md` |
+    | Antigravity CLI | `~/.gemini/antigravity-cli/agents/<name>.md` | `.agents/agents/<name>.md` |
+    | Pi | `~/.pi/agent/agents/<name>.md` | `.pi/agents/<name>.md` |
+    | Cursor | `~/.cursor/agents/<name>.md` | `.cursor/agents/<name>.md` |
+    | GitHub Copilot | `~/.copilot/agents/<name>.agent.md` | `.github/agents/<name>.agent.md` |
+
+    Pi no trae subagentes de serie: los descubre una extensión (por ejemplo el ejemplo oficial de subagentes de Pi) que lee esos directorios. Muster instala los archivos, pero la extensión debe estar instalada; puede declararse con `[agents.packages]`.
+  - **Paquetes** (`[agents.packages]`, mapa id de adaptador -> lista de cadenas; solo Pi lo soporta): `pi = ["npm:nombre@1.0.0", "git:host/repo@ref", "./pi/mi-ext"]`. Muster escribe la lista en la clave `packages` de `~/.pi/agent/settings.json` (`.pi/settings.json` en proyecto). Las fuentes se escriben tal cual, salvo las rutas locales que empiezan por `./` o `../`: se resuelven contra el repo de configuración y se escriben absolutas, para que el mismo repo funcione en varias máquinas. Una entrada vacía es un error de validación del manifiesto. Muster es dueño de la lista completa mientras `[agents.packages].pi` esté declarado: los paquetes añadidos con `pi install` se reemplazan en el siguiente apply; al quitar la declaración se elimina la clave `packages`. Las capas (equipo, perfil, máquina) se fusionan por id de adaptador, y la de mayor precedencia reemplaza la lista. Declarar paquetes para un adaptador sin soporte da `unsupported_feature` solo para ese adaptador.
+  - **Ciclo de vida de skills** (`muster skill`): skills propias (en el repo de configuración, bajo `[agents.skills] source`) y suscritas desde repositorios git externos (`[[agents.skills.remote]]` con `name`, `url`, `ref`, `path`, `include` opcionales). Las externas se copian (vendoring) en la carpeta de skills, así que los adaptadores reciben los mismos archivos y todas las máquinas las reciben por la sincronización git normal, tras verificarlas localmente contra `skills.lock` sin contactar upstreams.
+    - `skills.lock` (TOML, junto a `muster.toml`, versionado): por skill `name`, `origin` (`local` o id de la fuente), `commit` (externas), `content_hash` (`sha256:` sobre rutas relativas ordenadas y contenido normalizado a LF), `version` (frontmatter de `SKILL.md`) y `updated_at` (RFC 3339). En apply, una skill sin pin o con hash distinto se omite con aviso, conserva la copia anterior y no bloquea el resto; los directorios vacíos se ignoran.
+    - Estados: `local`, `up_to_date`, `update_available`, `deprecated` (frontmatter upstream `deprecated: true` o `deprecated: "<motivo>"`; gana a `update_available`), `upstream_removed`, `unknown` (sin comprobar o fuente inalcanzable; se conserva el último estado conocido). La última comprobación se guarda por máquina en `<state>/skills-status.json` (no versionado).
+    - Comandos: `skill list` (sin red), `skill add <nombre>` / `skill add <owner>/<repo>[@<skill>]` / `skill add --url <url>` (con `--list` para previsualizar en solo lectura sin tocar `muster.toml` ni `skills.lock`, autodescubrimiento de raíz, `skills/`, `.agents/skills/`, `.claude/skills/` y `SKILL.md` en raíz cuando se omite `--path`, e id por defecto `<owner>-<repo>`), `skill pin <nombre>` (revisar y fijar los archivos actuales de una skill propia), `skill check [nombre]`, `skill update <nombre>|--all [--force] [--dry-run]` (resumen de archivos añadidos/cambiados/eliminados), `skill rm <nombre> [--detach]`. `update` y `rm` piden confirmación (`--yes`). Nunca se aplica una actualización ni se borra una skill sin orden explícita; una skill editada a mano aparece como `modified` y `update` se niega sin `--force`.
+    - En modo equipo solo los administradores añaden, actualizan o quitan skills (commits con `Muster-Actor`); los miembros pueden listar y comprobar.
+    - Panel web: pestaña Skills con estado, botón para comprobar repositorios, actualizar (con resumen de archivos), quitar y, para `upstream_removed`, conservar como propia o eliminar; un punto en la pestaña avisa cuando algo requiere atención.
+  - **Pi (estable, >= 1.2.0):** habilitado por defecto cuando está detectado.
+
+    | Agente | Instrucciones usuario / proyecto | MCP | Skills usuario / proyecto | Ajustes | Subagentes | Hooks, permisos |
+    |---|---|---|---|---|---|---|
+    | Pi | `~/.pi/agent/AGENTS.md` / `AGENTS.md` | stdio y HTTP en `~/.pi/agent/mcp.json` / `.pi/mcp.json`, clave `mcpServers` | `~/.pi/agent/skills/` / `.pi/skills/` | `settings.json`: `defaultModel` (`provider/model` también fija `defaultProvider`) y `packages` | `~/.pi/agent/agents/` / `.pi/agents/` (requieren una extensión de subagentes) | `unsupported_feature`: no tienen traducción nativa (requerirían extensiones) |
+
+  - **Cursor y GitHub Copilot:** admiten instrucciones, MCP stdio y remoto, skills y subagentes.
+
+    | Agente | Instrucciones de usuario | Instrucciones de proyecto | MCP de usuario | MCP de proyecto |
+    |---|---|---|---|---|
+    | Cursor | `~/.cursor/rules/muster.mdc` | `AGENTS.md` | `~/.cursor/mcp.json` | `.cursor/mcp.json` |
+    | GitHub Copilot | `~/.copilot/copilot-instructions.md` | `.github/copilot-instructions.md` | `~/.copilot/mcp-config.json` | `.mcp.json` |
+
+    Muster añade `alwaysApply: true` al crear el archivo de reglas de usuario de Cursor y conserva el frontmatter existente. El archivo de instrucciones de proyecto de Copilot incluye `AGENTS.copilot.md` si existe junto a la fuente canónica. Ambos adaptadores gestionan entradas bajo `mcpServers`. Cuando Claude Code y Copilot están habilitados para el proyecto, desactivar un servidor para cualquiera de ellos lo elimina de su archivo común `.mcp.json`. Muster exige permiso para ambos antes de escribir un secreto en ese archivo.
+
+  - **Adaptadores experimentales (opt-in con `[agents] enabled`):** se detectan y aparecen como experimentales en `muster agents` y `status`, pero no se habilitan por defecto.
+
+    | Agente | Instrucciones usuario / proyecto | MCP | Skills usuario / proyecto | Ajustes | Subagentes, hooks, permisos |
+    |---|---|---|---|---|---|
+    | Hermes Agent (experimental) | `~/.hermes/SOUL.md` (bloque gestionado) / `AGENTS.md` | stdio y remoto en `~/.hermes/config.yaml`, clave `mcp_servers`; solo usuario | `~/.hermes/skills/` / `.hermes/skills/` | `config.yaml`: `model.default`; solo usuario | `unsupported_feature`: delegación en ejecución, hooks y aprobaciones no equivalen a las definiciones canónicas |
+
+    `[agents] skip_instructions = ["hermes"]` omite las instrucciones compartidas de usuario para los agentes elegidos, sin afectar MCP, modelos, skills ni instrucciones de proyecto. Puede declararse en `[profiles.<perfil>.agents]` para una máquina; la lista de mayor precedencia reemplaza la anterior y `[]` la vacía. Al activar la opción se elimina solo el bloque gestionado anterior, conservando el texto personal. Por defecto no se omite ningún agente.
+
+    Fuentes oficiales verificadas (Pi y Hermes): Pi [configuración](https://github.com/badlogic/pi-mono/blob/5ab7fe74c400097b386662205cd93900695b8a71/packages/coding-agent/docs/configuration.md), [MCP](https://github.com/badlogic/pi-mono/blob/5ab7fe74c400097b386662205cd93900695b8a71/packages/coding-agent/docs/mcp.md), [ajustes](https://github.com/badlogic/pi-mono/blob/5ab7fe74c400097b386662205cd93900695b8a71/packages/coding-agent/docs/settings.md); Hermes [configuración](https://github.com/NousResearch/hermes-agent/blob/7bf3766f3db72d4643d1a78d18e51c1d9ddf1d6d/website/docs/user-guide/configuration.md), [MCP](https://github.com/NousResearch/hermes-agent/blob/7bf3766f3db72d4643d1a78d18e51c1d9ddf1d6d/website/docs/user-guide/features/mcp.md), [contexto](https://github.com/NousResearch/hermes-agent/blob/7bf3766f3db72d4643d1a78d18e51c1d9ddf1d6d/website/docs/user-guide/features/context-files.md), [skills](https://github.com/NousResearch/hermes-agent/blob/7bf3766f3db72d4643d1a78d18e51c1d9ddf1d6d/website/docs/user-guide/features/skills.md) y [delegación](https://github.com/NousResearch/hermes-agent/blob/7bf3766f3db72d4643d1a78d18e51c1d9ddf1d6d/website/docs/user-guide/features/delegation.md). Se usan las rutas nativas por defecto (sin trasladar perfiles ni directorios alternativos). La confianza de proyectos se concede en cada CLI; Muster no la activa. El merge YAML conserva entradas ajenas en mapas de bloques; los mapas en línea pueden reformatearse. Hermes no tiene un mínimo semver estable confirmado.
   - La traducción de formatos imita el modelo de rulesync, pero se implementa con código propio.
 - **Motor de aplicación**
   - Reemplaza a chezmoi: estado deseado → plan → diff → apply idempotente.
   - Registra quién es dueño de cada archivo o clave gestionada.
   - Hace copia de seguridad antes de sobrescribir.
   - Crea una generación por cada apply.
-  - Ofrece `rollback` a una generación concreta.
+  - Verifica skills contra `skills.lock` antes de renderizar y conserva las copias anteriores de las omitidas.
+  - Integra las instalaciones de agentes fijados en el mismo apply; un fallo de instalación conserva el binario anterior, no bloquea otros agentes ni la configuración y señala fallo parcial (código 1).
+  - Ofrece `rollback` a una generación concreta, con una nota y un diagnóstico que aclaran que no degrada binarios de agentes.
   - Incluye un importador de repos chezmoi existentes.
 - **Instalador de agentes**
   - Instala y actualiza los CLIs de los agentes a versiones fijas, con checksum verificado, imitando el modelo de lockfile de mise.
-  - Reutiliza el enfoque actual de instalación con verificación de hash.
+  - `muster.lock` fija la versión y los artefactos por plataforma (`url`, `sha256`); el formato anterior con `url`/`sha256` al nivel del agente sigue siendo válido. Una plataforma sin artefacto emite un aviso y sigue visible en convergencia con artefacto nulo.
+  - Detecta primero la versión con `<bin> --version`; solo compara el hash instalado cuando no puede determinar la versión. Una versión ya fijada no se reinstala aunque el hash sea distinto.
+  - La aprobación muestra agente, versión anterior (o no instalado), nueva versión, URL y sha256; se recuerda por agente/versión. Sin TTY ni `--yes` nunca instala binarios (ni versiones antes aprobadas): aplica el resto, conserva los binarios y registra las aprobaciones pendientes. Los gates de hooks y MCP no cambian.
+  - `status` expone una convergencia compartida con web/MCP: versiones instaladas/fijadas, skills omitidas y aprobaciones pendientes. Si la versión instalada es más nueva que la fijada, se conserva y se emite `agent_newer_than_pin`; `status` muestra `kept_newer` y una nota (convergente si existe artefacto para la plataforma).
 - **Transporte de flota**
   - Git es el transporte principal: el usuario elige el remoto.
   - SSH se conserva para el alta asistida y para la sincronización entre máquinas existente, como transporte opcional.
@@ -201,6 +319,7 @@ El mismo producto sirve a dos públicos:
   - Sincronización periódica con systemd en Linux/WSL, launchd en macOS y fallback manual.
 - **Doctor**
   - Revisa binarios, versiones, permisos de archivos sensibles, estado del repo, bóveda, adaptadores, desajustes y validez de claves cuando el proveedor lo permite.
+  - `doctor --check-keys` consulta de forma opcional la validez, caducidad y límite de gasto de `OPENROUTER_API_KEY`; `--offline` omite esta consulta. Sin la opción no se consultan APIs de claves. Alcance y auditoría de red: [docs/security/network.md](security/network.md).
   - Cada problema trae una solución sugerida.
   - Nunca hace reparaciones destructivas sin confirmación.
 - **Interfaz web de administración**
@@ -212,7 +331,8 @@ El mismo producto sirve a dos públicos:
   - La revelación de valores de secretos exige confirmación explícita y queda registrada.
   - Tema claro y oscuro, y uso completo con teclado.
 - **Servidor MCP** (`muster mcp`)
-  - Expone estado, plan, doctor, listado de metadatos y propuesta de cambios.
+  - Expone estado, plan, doctor, configuración efectiva, búsqueda en contexto, uso local, proveedores, metadatos de secretos y propuesta de cambios. `effective`, `why` y `usage` son de solo lectura y no aceptan `project`; `usage` tampoco acepta `max-file-bytes`.
+  - Para proponer activar o desactivar un elemento, se envía el `muster.toml` completo con el elemento en la lista `enable` o `disable` de `[agents.toggles]` (o del perfil); la aceptación sigue siendo humana. No expone `enable` ni `disable` directamente.
   - Las propuestas pasan por plan y aprobación.
   - No devuelve valores de secretos salvo que esté permitido de forma explícita para cada secreto.
 
@@ -229,6 +349,8 @@ El mismo producto sirve a dos públicos:
 - **Gobierno en equipos**
   - Los cambios en miembros, grupos, destinatarios y perfiles de equipo requieren la firma o aprobación de un administrador.
   - Las aprobaciones se registran en el historial de Git del repo de configuración.
+  - **Quórum de aprobaciones:** `[team] required_approvals = N` en el manifiesto (entero ≥ 1, por defecto 1; 0 es error de configuración). Se aplica a `approve` (alta de máquina) y `member approve` (alta de miembro). El administrador que aprueba primero cuenta como la aprobación 1. Por debajo del quórum la solicitud queda pendiente y cada aprobación se guarda con el nombre del administrador en el repo de configuración (en la solicitud de alta o en el miembro pendiente), para que otro administrador la complete desde otra máquina. Un mismo administrador no cuenta dos veces (`already_approved_by_caller`, código de salida 5). Al llegar al quórum se ejecuta la aprobación normal (re-cifrado y alta). La clave de recuperación es una vía de emergencia y cuenta como aprobación completa sea cual sea N.
+  - El acceso de escritura al repo de configuración es de confianza. Los cambios manuales de lectores nunca se aplican implícitamente: cada comando administrativo solo aplica sus propios cambios y avisa del resto con `reader_drift`. `muster group rekey <grupo> --dry-run` muestra quién gana o pierde acceso; sin `--dry-run`, exige confirmación (`--yes` sin TTY).
   - En v1 la protección de ramas o revisión del remoto Git es la barrera recomendada. El servidor de autorización llega con el hub alojado.
 - **Migración desde el Muster actual**
   - `muster import bws` lee los secretos del proyecto de Bitwarden y los guarda en la bóveda nativa.
@@ -242,21 +364,26 @@ Comandos de primer nivel:
 |---|---|
 | `init` | Crear repo, identidad y bóveda |
 | `import` | Traer configuración desde BWS o chezmoi |
-| `enroll` / `approve` / `revoke` | Altas y bajas de máquinas |
-| `machine` | Gestionar máquinas |
+| `enroll` / `approve` / `reject` / `revoke` | Altas y bajas de máquinas (`reject` descarta una solicitud de alta pendiente, sin revocar) |
+| `machine` | Gestionar máquinas; `machine add <host-ssh>` da de alta una máquina remota por SSH en un solo paso (une al repo, `enroll`, `approve`, `sync --pull`) |
+| `schedule` | Sincronización periódica (`enable [--pull]`: solo bajar y aplicar, nunca subir) |
 | `member` / `group` | Gestionar miembros y grupos (equipos) |
 | `secret` | Gestionar secretos |
 | `profile` | Gestionar perfiles de agentes |
 | `agents` | Listar agentes y adaptadores |
+| `skill pin <nombre>` | Registrar la revisión de una skill propia en `skills.lock` |
 | `plan` / `sync` | Ver y aplicar cambios |
 | `rollback` | Volver a una generación anterior |
 | `status` | Estado de la flota |
+| `effective [--project DIR] [--agent ID]` | Consultar capas, origen y estado en disco por adaptador de la configuración activa |
 | `doctor` | Diagnóstico |
 | `ui` | Abrir la interfaz web |
 | `mcp` | Arrancar el servidor MCP |
 | `schema` | Exportar el JSON Schema |
 
 Opciones globales: `--config`, `--format text|json`, `--yes`, `--dry-run` (en todo lo que modifique algo), `--quiet` y `--verbose`.
+
+`effective` es de solo lectura. Incluye instrucciones, skills, MCP, subagentes, elementos no gestionados en disco y totales aproximados de tokens. Los estados por adaptador son `in_sync`, `drifted`, `missing`, `skipped`, `installed` y `disabled` (desactivado con `[agents.toggles]`, sin contar sus tokens). La pestaña Effective del panel muestra la misma información.
 
 - **Precedencia de valores:** opciones de CLI > variables `MUSTER_*` > manifiesto > valores por defecto.
 - **Salida JSON:** un único objeto en stdout con `schema_version`, `command`, `ok`, `result` y `diagnostics`. Cada diagnóstico tiene `code`, `message`, `severity` y `path` opcional. El progreso va a stderr.
@@ -272,7 +399,7 @@ Opciones globales: `--config`, `--format text|json`, `--yes`, `--dry-run` (en to
 | 5 | Fallo de seguridad o permisos |
 | 130 | Interrumpido |
 
-- **Sin TTY:** no hay prompts; las acciones que requieren confirmación fallan con código 2 si no se pasa `--yes`.
+- **Sin TTY:** no hay prompts; las acciones que requieren confirmación fallan con código 2 si no se pasa `--yes`. Excepción: si solo faltan aprobaciones de binarios de agentes, sync los deja intactos, aplica el resto y registra «approval needed» en `sync-status.json` y en la convergencia de `status`.
 - **Estado local:** vive en el directorio XDG de estado (o su equivalente en macOS), separado del repo de configuración.
 
 ## Testing Decisions
@@ -304,11 +431,11 @@ Opciones globales: `--config`, `--format text|json`, `--yes`, `--dry-run` (en to
 
 ## Out of Scope
 
-- **Hub alojado de pago:** sync en la nube, panel multiusuario hospedado, SSO/SAML, SCIM, facturación y RBAC en servidor. Irá en una spec posterior sobre este mismo modelo.
+- SSO/SAML, SCIM y contratación enterprise. La ampliación Muster Cloud sí incluye sync alojado, panel multiusuario, facturación y permisos del servicio.
 - Windows nativo (WSL2 sí entra).
 - Sincronizar la memoria de los agentes entre máquinas.
 - Catálogo o marketplace público de plugins de terceros.
-- Soporte completo de Gemini/Antigravity, Pi y Hermes (quedan como experimentales).
+- Soporte completo de Hermes (queda como experimental); hooks y permisos en Pi (sin traducción nativa).
 - Cualquier dependencia del model hub personal y de Tailscale. Se mantiene solo como configuración opcional del usuario.
 - La transferencia de logins OAuth de los agentes por SSH: queda como experimental y desactivada por defecto.
 - Telemetría.
@@ -325,11 +452,140 @@ Opciones globales: `--config`, `--format text|json`, `--yes`, `--dry-run` (en to
   2. Rotar cualquier credencial encontrada.
   3. Reescribir el historial una sola vez.
 - **Decisiones abiertas** que no bloquean el inicio:
-  - el nombre del producto en inglés (o mantener "Muster" con subtítulo);
-  - el número mínimo de aprobaciones de administrador en equipos.
+  - el nombre del producto en inglés (o mantener "Muster" con subtítulo).
 - **Datos a verificar** al implementar los adaptadores:
-  - si Gemini CLI fue reemplazado por Antigravity CLI;
+  - reemplazo verificado: Antigravity CLI (`agy`) reemplazó al CLI anterior de Google para niveles de consumo el 2026-06-18 y mantiene rutas bajo `~/.gemini/`;
   - los formatos actuales de configuración de cada agente.
 - **Lanzamiento:**
   - Show HN exige que el autor escriba el post y las respuestas sin IA.
   - La métrica de éxito es completar el alta en una segunda máquina y seguir usándolo, no las estrellas.
+
+
+## AI providers (issue #36)
+
+AI providers are named model endpoints, distinct from secret providers. The
+canonical `[providers.<id>]` table requires `kind` (`anthropic`, `openai`,
+`openai-compatible`, `ollama`, or `google`) on first declaration and accepts
+optional `base_url`, `default_model`, `key` (a secret reference, never a key
+value) and `api_key_helper` (an optional boolean). `[agents.providers]` maps
+agent ids to endpoint ids. Existing `[agents.models]` choices win over provider
+defaults. Unknown kinds, missing
+first-declaration kinds and dangling selections fail validation before apply.
+
+Providers follow team → group → member → machine → project precedence.
+Profiles override individual fields without repeating `kind`; omitted fields
+remain inherited. `plan --explain` identifies the layer for each final field.
+Project configuration remains project-scoped. Resolved keys reuse the existing
+secret providers and deny-by-default `allow` rules, including `agent@project`.
+Unavailable or denied keys skip the endpoint with a warning, not the entire
+sync, and key values never appear in output, diffs, plans or the panel.
+
+Rendering:
+- Claude Code: managed settings environment (`ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_AUTH_TOKEN`) and model. With `api_key_helper = true`, authorized
+  key references render as `apiKeyHelper` commands instead. The command resolves
+  the key through `muster secret get` at runtime, including environment references,
+  using the original config repository and `--agent claude`. With approval
+  `each`, settings set `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` to the smaller of
+  60 seconds and `approval_ttl`. Claude's documented default is five minutes
+  ([settings reference](https://code.claude.com/docs/en/settings-reference#apikeyhelper),
+  [environment variables](https://code.claude.com/docs/en/env-vars)). Cached
+  credentials may remain usable after expiry or revocation until Claude refreshes
+  them; this is not per-API-request authorization. Apply removes previous plaintext keys;
+  revoking access removes the managed helper. Omitted or false retains the
+  existing plaintext behavior. Doctor suggests the helper with an info diagnostic.
+- Codex: `model_providers.<id>`, top-level `model_provider` and model;
+  `openai`, `openai-compatible` and `ollama` use the assumed `wire_api = "chat"`
+  mapping (not documented by the installed CLI help). Anthropic/Google kinds
+  emit `provider_kind_unsupported` and are not rendered. Environment references
+  use `env_key`; other resolved keys use `experimental_bearer_token`.
+- OpenCode: `provider.<id>` with SDK kind, URL, key and provider/model selection.
+  `env://VAR` renders `options.apiKey = "{env:VAR}"`, as documented in
+  [config variables](https://opencode.ai/docs/config/#env-vars) and
+  [providers](https://opencode.ai/docs/providers/). Export the variable in
+  OpenCode's environment. Other key schemes still write resolved values;
+  doctor suggests `env://` for those providers. Environment substitution does
+  not call Muster or enforce approval leases.
+- Antigravity, Pi, Cursor, Copilot, and Hermes: no AI provider capability; `unsupported_feature`
+  only if the adapter is actually selected for a provider.
+
+Only Muster-owned provider keys are updated or pruned. Rollback restores the
+previous generation's native provider files. Unattended scheduled sync applies
+provider-only changes without executable-code approval, unlike hooks and new
+MCP servers.
+
+`provider list/add/rm/use/login` are registry commands. `provider use <id>
+--agent <agent>` selects an endpoint; `--clear` unsets the base selection.
+`provider add --value-stdin` stores a piped value in the native vault when
+`--key native://...` is supplied; `--value` remains available with a warning.
+MCP reads through `provider_list`; changes go through `propose_change`, not
+direct mutating tools. The web panel lists endpoints and exposes non-interactive
+add/remove/use routes; native login stays CLI-only because it can require a
+terminal or browser (ADR 0001).
+
+Doctor resolves declared keys on this machine. `provider_login_required`
+applies only to selected keyless Anthropic→Claude and OpenAI→Codex pairs with
+no native login. Online checks remain opt-in with `--check-keys`, and `--offline`
+wins. Subscription login is **one native login command per agent per machine**.
+Muster delegates to native status/login commands and never opens credential
+stores. Importers detect endpoints in existing Claude settings, Codex
+`model_providers` and OpenCode `provider` tables, replacing key values with
+placeholder references the user must fill. ChezMoi native provider settings
+are imported canonically, not copied as raw secret-bearing files.
+
+Out of scope: copying/syncing OAuth logins, refresh tokens, `auth.json`,
+`.credentials.json` or Keychain entries; zero-disk secret injection (`muster run`);
+provider hot swapping, usage/cost/quota tracking, and provider support for
+Antigravity or experimental adapters. Vault encryption protects keys in the
+repository; resolved keys still reside in the agent's native config on each
+machine, as MCP keys do today.
+
+## Toggles
+
+`[agents.toggles]` accepts `disable` and `enable` arrays of
+`kind:name[@adapter]`. Kinds are `skill`, `mcp`, and `subagent`. Unknown kinds
+and adapters are configuration errors. Unknown names produce a
+`toggle_unknown_item` warning. Muster evaluates each layer in precedence order,
+with adapter-specific entries taking priority within a layer. At the same
+specificity, enable takes priority over disable. A disabled item is omitted from
+the adapter's desired state and its managed output is removed on sync. The
+plan reports each disabled item and the layer that disabled it. Toggles do not
+modify `skills.lock`.
+
+`muster enable` and `muster disable` edit the team manifest by default.
+`--profile NAME` edits a profile and `--project DIR` edits the project manifest.
+Project sync applies toggles to project-scope output; it cannot remove an
+agent's separately loaded user-scope configuration.
+
+## Local usage report
+
+`usage` reads local session transcripts without network access and reports
+observed skill, MCP server and subagent use (`uses`, `sessions`, `last_used`,
+and per-agent breakdown), `sessions_scanned`, `sources` (`supported` for Claude
+Code skills/MCP/subagents, `partial` for Codex skills (both `exec`
+custom tool calls and `exec_command`/`shell_command`/`shell` function calls
+that read a `SKILL.md` with `cat`/`sed`/`head`/`less`/`bat`/`rg`) and
+`mcp_tool_call_end` MCP invocations, `unsupported` for OpenCode and
+Antigravity, plus
+`malformed_lines` and aggregate `skipped` counts for `older_than_window`,
+`too_large`, and `unreadable`; transcript paths are never emitted), and `unused`
+managed items with `muster disable <kind>:<name>`
+`unused` managed items come from the effective merged configuration (the
+machine's user-scope layers; with `--project DIR`, canonicalized like `plan`,
+the project's own layer, falling back to the global merge when the project
+has no configuration). Items disabled by `[agents.toggles]` for every
+selected adapter are not "unused" advice; `disable` suggestions are emitted
+only for toggle-safe names. `coverage` is `none` when no session was scanned
+(no unused suggestions on zero evidence), `partial` when a considered agent
+has partial or unsupported transcripts, and `full` otherwise. `--agent`
+accepts any known adapter id (`adapters::find`); unsupported ones are listed
+as their only source with `coverage: "none"`. A transcript `cwd` matches
+`--project` when equal to it or nested under it (trailing slashes ignored).
+The default window is 14 days; `--since`, `--agent`, `--project`, and
+`--max-file-bytes` filters are available. Suggestions are advisory because
+transcript coverage is incomplete. Session IDs are hashed in memory, item
+names are restricted to safe identifiers, managed discovery never follows
+symlinks and skips ignored names, and prompt, response, and argument text is
+never output or stored. See
+[docs/research/session-transcripts.md](research/session-transcripts.md) and
+[docs/security/session-usage.md](security/session-usage.md).

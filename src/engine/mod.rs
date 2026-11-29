@@ -14,8 +14,9 @@
 //! redacts every value as `<redacted:REF>` and hides removed lines of files
 //! that hold secrets.
 
-mod diff;
+pub(crate) mod diff;
 pub mod dotfiles;
+pub mod effective;
 pub mod layer;
 mod ownership;
 pub(crate) mod store;
@@ -25,15 +26,19 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use yaml_rust2::yaml::Hash;
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::adapters::config::{AgentsConfig, McpServer, Transport};
 use crate::adapters::{self, Adapter, Base, Capability, Current, Desired, FileFormat, ManagedFile};
 use crate::context::Context;
 use crate::errors::MusterError;
+use crate::installer;
 use crate::manifest::{self, Manifest};
 use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::secrets::{self, SecretValue};
+use store::recovery::{Applying, Effect, Staged};
 use store::{Approved, Record, State};
 
 /// Where the rendered files go.
@@ -77,6 +82,7 @@ struct Entry {
     private: bool,
     /// Written executable (managed dotfiles only).
     executable: bool,
+    dotfile_mode: Option<dotfiles::Mode>,
     created: bool,
     drift: bool,
 }
@@ -86,13 +92,17 @@ impl Entry {
         match (&self.before, &self.after) {
             (None, Some(_)) => Action::Add,
             (Some(_), None) => Action::Remove,
-            (Some(b), Some(a)) if b != a => Action::Modify,
+            (Some(b), Some(a))
+                if b != a || self.dotfile_mode.as_ref().is_some_and(|mode| mode.changed) =>
+            {
+                Action::Modify
+            }
             _ => Action::Unchanged,
         }
     }
 }
 
-/// A hook or MCP server that is new (or changed) since the last approval.
+/// Executable code that is new (or changed) since the last approval.
 struct Approval {
     kind: &'static str,
     name: String,
@@ -106,6 +116,11 @@ pub struct Plan {
     /// Adapter id -> failure message (None = rendered fine).
     agents: BTreeMap<&'static str, Option<String>>,
     approvals: Vec<Approval>,
+    /// Resolved pins needing installation, including previously approved versions.
+    installs: Vec<(String, installer::Pin)>,
+    bin_dir: PathBuf,
+    skipped_skills: Vec<String>,
+    disabled: Vec<Value>,
     /// Approvals for this target once the plan is applied.
     approved: Approved,
     base: Option<(u64, State)>,
@@ -135,6 +150,15 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     };
     // The single place layers become desired state.
     let mut merged = layer::merge(&layers);
+    let register_builtin_mcp = manifest.registers_builtin_mcp();
+    let mut inherited_known: BTreeSet<(&'static str, String)> = BTreeSet::new();
+    if matches!(options.target, Target::Project(_)) {
+        let global = layer::global_merge(&ctx.config_dir, &ctx.state_dir, &manifest);
+        inherited_known = user_scope_names(&global);
+        let mut toggles = global.toggles;
+        toggles.extend(merged.toggles);
+        merged.toggles = toggles;
+    }
     if merged.agents.enabled.is_none() {
         merged.agents.enabled = manifest.agents.as_ref().and_then(|a| a.enabled.clone());
     }
@@ -146,19 +170,25 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                 path: Some(format!("{}: mcp.{name}", manifest::FILE_NAME)),
             })?;
     }
+    for (agent, id) in &merged.agents.ai_providers {
+        if crate::adapters::find(agent).is_none() || !merged.ai_providers.contains_key(id) {
+            return Err(MusterError::InvalidConfig {
+                message: format!("unknown agent or provider in agents.providers.{agent}"),
+                path: Some(manifest::FILE_NAME.into()),
+            });
+        }
+    }
+    let enabled = enabled_adapters(Some(&merged.agents))?;
+    let enabled_project_agents = enabled.len();
     let selected = match options.agent {
         Some(id) => vec![single_adapter(id)?],
-        None => enabled_adapters(Some(&merged.agents))?,
+        None => enabled.clone(),
     };
-    let instructions = read_instructions(ctx, &merged)?;
-    let secrets = resolve_secrets(ctx, &merged.mcp);
-    let desired = Desired {
-        agents: &merged.agents,
-        mcp: &merged.mcp,
-        instructions: instructions.as_deref(),
-        secrets: &secrets,
+    let shared_readers = if matches!(options.target, Target::Project(_)) {
+        shared_project_mcp_readers(&enabled, &selected)
+    } else {
+        Vec::new()
     };
-
     let roots = Roots::from_env()?;
     let base = store::latest(&ctx.state_dir)?;
     let key = options.target.key();
@@ -169,18 +199,472 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             .get(&path.display().to_string())
             .filter(|r| r.target == key)
     };
+    let instructions = read_instructions(ctx, &merged)?;
+    // A declared source that is missing keeps what it installed last time.
+    let keep_instructions = instructions.is_none() && merged.instructions_path()?.1;
+    let source = merged.instructions_path()?.0;
+    if let Some(dir) = source.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if let Some(id) = name
+                    .strip_prefix("AGENTS.")
+                    .and_then(|s| s.strip_suffix(".md"))
+                {
+                    if adapters::find(id).is_none() {
+                        ctx.diag(
+                            Diagnostic::new(
+                                Severity::Warning,
+                                "instructions_overlay_unknown_agent",
+                                format!("unknown adapter `{id}` in instruction overlay"),
+                            )
+                            .with_path(entry.path().display().to_string()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let installed = installed_items(records, &key, &options.target, &roots, Kind::Skill);
+    let (skills, skipped_skills) = read_skills(ctx, &merged, &options.target, &installed)?;
+    let (subagents, mut skipped_subagents, subagents_missing) = read_subagents(ctx, &merged)?;
+    if subagents_missing {
+        skipped_subagents.extend(installed_items(
+            records,
+            &key,
+            &options.target,
+            &roots,
+            Kind::Subagent,
+        ));
+        skipped_subagents.sort();
+        skipped_subagents.dedup();
+    }
+    let global_builtin_mcp = matches!(options.target, Target::Global) && register_builtin_mcp;
+    let builtin_command = (global_builtin_mcp
+        && !merged.mcp.contains_key(BUILTIN_MCP_NAME)
+        && selected.iter().any(|adapter| {
+            adapter.supports(Capability::McpStdio)
+                && merged
+                    .disabled("mcp", BUILTIN_MCP_NAME, adapter.id)
+                    .is_none()
+        }))
+    .then(builtin_mcp_command)
+    .transpose()?;
+    let mut disabled = Vec::new();
+    let known: BTreeSet<(&str, &str)> = skills
+        .keys()
+        .chain(skipped_skills.iter())
+        .map(|n| ("skill", n.as_str()))
+        .chain(
+            subagents
+                .keys()
+                .chain(skipped_subagents.iter())
+                .map(|n| ("subagent", n.as_str())),
+        )
+        .chain(merged.mcp.keys().map(|n| ("mcp", n.as_str())))
+        .chain(matches!(options.target, Target::Global).then_some(("mcp", BUILTIN_MCP_NAME)))
+        .collect();
+    for (_, toggles) in &merged.toggles {
+        for item in toggles.disable.iter().chain(&toggles.enable) {
+            let (kind, name, _) =
+                crate::adapters::config::parse_toggle(item).expect("validated toggle");
+            // A project run also inherits global and machine toggles, whose
+            // items live in user scope: known either here or there is no typo.
+            if !known.contains(&(kind, name))
+                && !inherited_known.contains(&(kind, name.to_string()))
+            {
+                ctx.diag(Diagnostic::new(
+                    Severity::Warning,
+                    "toggle_unknown_item",
+                    format!("unknown toggle item `{item}`"),
+                ));
+            }
+        }
+    }
+    for adapter in &selected {
+        for (kind, name) in &known {
+            let disabled_by = if *kind == "mcp" {
+                merged.mcp_disabled(name, adapter, &shared_readers)
+            } else {
+                merged.disabled(kind, name, adapter.id)
+            };
+            if let Some(layer) = disabled_by {
+                disabled.push(json!({"kind":kind, "name":name, "agent":adapter.id, "layer":layer}));
+            }
+        }
+    }
+    let mut secrets = resolve_secrets(ctx, &merged.mcp);
+    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    for (id, ai_provider) in &merged.ai_providers {
+        let needs_key = merged.agents.ai_providers.iter().any(|(agent, selected)| {
+            selected == id
+                && !adapters::find(agent)
+                    .is_some_and(|adapter| adapter.uses_runtime_key_helper(ai_provider))
+        });
+        if !needs_key {
+            continue;
+        }
+        if let Some(reference) = &ai_provider.key {
+            if !secrets.contains_key(reference) {
+                // The adapter reports an unresolved reference without exposing
+                // provider CLI output (which may include sensitive values).
+                if let Ok(value) = secret_providers.resolve(reference) {
+                    secrets.insert(reference.clone(), value);
+                }
+            }
+        }
+    }
+    // Grants come only from the config repo's manifest: a project's own
+    // `.muster/muster.toml` cannot grant itself secrets.
+    let project = match &options.target {
+        Target::Global => None,
+        Target::Project(dir) => dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+    };
+    let access = crate::secrets::SecretAccess::new(manifest.secrets.clone(), project);
+    let config_dir = std::path::absolute(&ctx.config_dir)
+        .map_err(|e| MusterError::Operational(format!("resolve config path: {e}")))?;
+    let desired = Desired {
+        config_dir: &config_dir,
+        agents: &merged.agents,
+        ai_providers: &merged.ai_providers,
+        mcp: &merged.mcp,
+        instructions: instructions.as_deref(),
+        secrets: &secrets,
+        access: &access,
+        skills: &skills,
+        subagents: &subagents,
+    };
 
+    // Render only a sentinel file for skipped skills to discover their adapter-
+    // specific directories. Keep all previous files there, including files no
+    // longer present in the unverified source, and retain their ownership.
+    let skipped: adapters::Skills = skipped_skills
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                BTreeMap::from([("SKILL.md".into(), String::new())]),
+            )
+        })
+        .collect();
+    let no_subagents = adapters::Subagents::new();
+    let skipped_desired = Desired {
+        skills: &skipped,
+        subagents: &no_subagents,
+        ..desired
+    };
+    let mut protected = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    if !skipped.is_empty() {
+        for adapter in selected.iter().copied().chain(
+            records
+                .values()
+                .filter(|r| r.target == key)
+                .filter_map(|r| adapters::find(&r.agent)),
+        ) {
+            if !visited.insert(adapter.id) {
+                continue;
+            }
+            let allowed_skills = skipped
+                .iter()
+                .filter(|(name, _)| merged.disabled("skill", name, adapter.id).is_none())
+                .map(|(name, files)| (name.clone(), files.clone()))
+                .collect();
+            let adapter_skipped = Desired {
+                skills: &allowed_skills,
+                ..skipped_desired
+            };
+            let rendered = match adapter.render(&adapter_skipped, &Current::new()) {
+                Ok(rendered) => rendered,
+                Err(_) => {
+                    // Keep adapter failures isolated and never prune a skipped
+                    // skill when its adapter cannot determine output paths.
+                    protected.extend(
+                        records
+                            .iter()
+                            .filter(|(_, record)| {
+                                record.agent == adapter.id && record.target == key
+                            })
+                            .map(|(path, _)| PathBuf::from(path)),
+                    );
+                    continue;
+                }
+            };
+            for file in rendered.tree {
+                let path = match &options.target {
+                    Target::Global => roots.base(file.base).join(file.path),
+                    Target::Project(dir) => match file.project {
+                        Some(path) => dir.join(path),
+                        None => continue,
+                    },
+                };
+                if let Some(parent) = path.parent() {
+                    protected.insert(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    // Render unreadable subagents separately: protect their exact output files,
+    // not the entire agents directory, so unrelated stale files still prune.
+    let skipped_agents: adapters::Subagents = skipped_subagents
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                adapters::Subagent {
+                    name: name.clone(),
+                    description: String::new(),
+                    tools: Vec::new(),
+                    model: None,
+                    extra_fields: Vec::new(),
+                    body: String::new(),
+                    source: String::new(),
+                },
+            )
+        })
+        .collect();
+    if !skipped_agents.is_empty() {
+        let empty_skills = adapters::Skills::new();
+        let skipped_desired = Desired {
+            skills: &empty_skills,
+            subagents: &skipped_agents,
+            ..desired
+        };
+        let mut visited = BTreeSet::new();
+        for adapter in selected.iter().copied().chain(
+            records
+                .values()
+                .filter(|r| r.target == key)
+                .filter_map(|r| adapters::find(&r.agent)),
+        ) {
+            if !visited.insert(adapter.id) {
+                continue;
+            }
+            let allowed_subagents = skipped_agents
+                .iter()
+                .filter(|(name, _)| merged.disabled("subagent", name, adapter.id).is_none())
+                .map(|(name, subagent)| (name.clone(), subagent.clone()))
+                .collect();
+            let adapter_skipped = Desired {
+                subagents: &allowed_subagents,
+                ..skipped_desired
+            };
+            let rendered = match adapter.render(&adapter_skipped, &Current::new()) {
+                Ok(rendered) => rendered,
+                Err(_) => {
+                    protected.extend(
+                        records
+                            .iter()
+                            .filter(|(_, record)| {
+                                record.agent == adapter.id && record.target == key
+                            })
+                            .map(|(path, _)| PathBuf::from(path)),
+                    );
+                    continue;
+                }
+            };
+            for file in rendered.tree {
+                let path = match &options.target {
+                    Target::Global => roots.base(file.base).join(file.path),
+                    Target::Project(dir) => match file.project {
+                        Some(path) => dir.join(path),
+                        None => continue,
+                    },
+                };
+                protected.insert(path);
+            }
+        }
+    }
+    // Instruction files of a declared but missing source: the files (and the
+    // managed blocks in them) that Muster installed stay exactly as they are.
+    // An agent with `skip_instructions` still drops them as before.
+    let mut frozen = BTreeSet::new();
+    if keep_instructions {
+        let no_skills = adapters::Skills::new();
+        let no_subagents = adapters::Subagents::new();
+        let bare = Desired {
+            instructions: None,
+            skills: &no_skills,
+            subagents: &no_subagents,
+            ..desired
+        };
+        let probe = Desired {
+            instructions: Some(""),
+            ..bare
+        };
+        for adapter in &selected {
+            if skips_instructions(&merged, &options.target, adapter.id) {
+                continue;
+            }
+            let (Ok(with), Ok(without)) = (
+                adapter.render(&probe, &Current::new()),
+                adapter.render(&bare, &Current::new()),
+            ) else {
+                continue;
+            };
+            for file in with.files {
+                if without.files.iter().any(|f| f.file.path == file.file.path) {
+                    continue;
+                }
+                if let Some(path) = roots.locate(file.file, &options.target) {
+                    if ours(&path).is_some() {
+                        frozen.insert(path);
+                    }
+                }
+            }
+        }
+        protected.extend(frozen.iter().cloned());
+    }
+    let preserve = |path: &Path| protected.iter().any(|dir| path.starts_with(dir));
+    let shared_mcp_access = (shared_readers.len() > 1).then(|| {
+        access
+            .clone()
+            .with_shared_mcp_readers(shared_readers.clone())
+    });
     let mut entries: BTreeMap<PathBuf, Entry> = BTreeMap::new();
     let mut agents = BTreeMap::new();
     for adapter in &selected {
         let ctx_target = &options.target;
-        match plan_adapter(adapter, &desired, &roots, ctx_target, &ours, &entries) {
+        let skip_instructions = skips_instructions(&merged, ctx_target, adapter.id);
+        let overlay_path = merged
+            .instructions_path()?
+            .0
+            .with_file_name(format!("AGENTS.{}.md", adapter.id));
+        let overlay = read_optional(&overlay_path)?;
+        let project_overlay = matches!(ctx_target, Target::Project(_));
+        let shared_project_overlay = project_overlay && adapter.shared_project_instructions;
+        let project_file_shared = shared_project_overlay && enabled_project_agents > 1;
+        if project_file_shared && overlay.is_some() {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "instructions_overlay_shared_project_file",
+                    format!(
+                        "instruction overlay for {} cannot be written to shared project AGENTS.md",
+                        adapter.id
+                    ),
+                )
+                .with_path(overlay_path.display().to_string()),
+            );
+        }
+        if skip_instructions && overlay.is_some() {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "instructions_overlay_skipped",
+                    format!("instruction overlay for {} was skipped", adapter.id),
+                )
+                .with_path(overlay_path.display().to_string()),
+            );
+        }
+        let combined = adapter.instruction_text(
+            instructions.as_deref(),
+            overlay.as_deref(),
+            project_overlay,
+            enabled_project_agents,
+        );
+        let agent_skills = skills
+            .iter()
+            .filter(|(name, _)| merged.disabled("skill", name, adapter.id).is_none())
+            .map(|(name, skill)| (name.clone(), skill.clone()))
+            .collect();
+        let mut agent_mcp: BTreeMap<_, _> = merged
+            .mcp
+            .iter()
+            .filter(|(name, _)| {
+                merged
+                    .mcp_disabled(name, adapter, &shared_readers)
+                    .is_none()
+            })
+            .map(|(name, server)| (name.clone(), server.clone()))
+            .collect();
+        if let Some(command) = &builtin_command {
+            if adapter.supports(Capability::McpStdio)
+                && merged
+                    .disabled("mcp", BUILTIN_MCP_NAME, adapter.id)
+                    .is_none()
+            {
+                agent_mcp.insert(
+                    BUILTIN_MCP_NAME.to_owned(),
+                    builtin_mcp_server(command, adapter.id),
+                );
+            }
+        }
+        let agent_subagents = subagents
+            .iter()
+            .filter(|(name, _)| merged.disabled("subagent", name, adapter.id).is_none())
+            .map(|(name, subagent)| (name.clone(), subagent.clone()))
+            .collect();
+        let agent_desired = Desired {
+            mcp: &agent_mcp,
+            access: if adapter.reads_shared_project_mcp() {
+                shared_mcp_access.as_ref().unwrap_or(&access)
+            } else {
+                &access
+            },
+            subagents: &agent_subagents,
+            skills: &agent_skills,
+            // An overlay alone must not replace kept instructions.
+            instructions: if skip_instructions
+                || adapter
+                    .files
+                    .iter()
+                    .filter_map(|f| roots.locate(f, ctx_target))
+                    .any(|path| frozen.contains(&path))
+            {
+                None
+            } else {
+                combined.as_deref()
+            },
+            ..desired
+        };
+        match plan_adapter(
+            adapter,
+            &agent_desired,
+            &roots,
+            ctx_target,
+            // Kept instruction files look unowned here, so they get no
+            // entry: their bytes and records stay untouched.
+            &|path: &Path| ours(path).filter(|_| !frozen.contains(path)),
+            &entries,
+            if project_overlay && !adapter.shared_project_instructions {
+                overlay.as_deref()
+            } else {
+                None
+            },
+        ) {
             Ok((planned, diagnostics)) => {
                 for d in diagnostics {
                     ctx.diag(d);
                 }
                 for entry in planned {
                     merge_entry(&mut entries, entry);
+                }
+                // Render-time files (skills) this adapter no longer renders.
+                for (path, record) in records {
+                    let path = PathBuf::from(path);
+                    if record.target != key
+                        || record.agent != adapter.id
+                        || entries.contains_key(&path)
+                        || preserve(&path)
+                    {
+                        continue;
+                    }
+                    match read_optional(&path) {
+                        Ok(before) => {
+                            let (entry, diag) = unmanaged_entry(adapter.id, &path, before, record);
+                            if let Some(d) = diag {
+                                ctx.diag(d);
+                            }
+                            if let Some(entry) = entry {
+                                merge_entry(&mut entries, entry);
+                            }
+                        }
+                        Err(err) => {
+                            ctx.diag(adapter_failure(adapter.id, adapter.name, &err.to_string()))
+                        }
+                    }
                 }
                 agents.insert(adapter.id, None);
             }
@@ -192,9 +676,19 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     }
 
     // Managed dotfiles: user scope only, and not when one adapter is selected.
-    if options.target == Target::Global && options.agent.is_none() {
-        dotfiles::plan(ctx, &manifest, &roots, &ours, records, &key, &mut entries)?;
-    }
+    let declared_dotfiles = if options.target == Target::Global && options.agent.is_none() {
+        Some(dotfiles::plan(
+            ctx,
+            &manifest,
+            &roots,
+            &ours,
+            records,
+            &key,
+            &mut entries,
+        )?)
+    } else {
+        None
+    };
 
     // Adapters no longer enabled: prune what they own in this target.
     if options.agent.is_none() {
@@ -202,6 +696,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             let path = PathBuf::from(path);
             if record.target != key
                 || entries.contains_key(&path)
+                || preserve(&path)
                 || selected.iter().any(|a| a.id == record.agent)
             {
                 continue;
@@ -211,7 +706,11 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             };
             match read_optional(&path) {
                 Ok(before) => {
-                    if let Some(entry) = unmanaged_entry(agent, &path, before, record) {
+                    let (entry, diag) = unmanaged_entry(agent, &path, before, record);
+                    if let Some(d) = diag {
+                        ctx.diag(d);
+                    }
+                    if let Some(entry) = entry {
                         merge_entry(&mut entries, entry);
                     }
                     agents.entry(agent).or_insert(None);
@@ -224,8 +723,24 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
     }
 
+    // Native credentials can predate Muster ownership. Keep them out of diffs
+    // even when runtime helpers deliberately skip provider resolution.
+    for entry in entries.values() {
+        if let Some(before) = entry.before.as_deref() {
+            for adapter in entry.agents.iter().filter_map(|id| adapters::find(id)) {
+                secrets.extend(adapter.sensitive_values(&entry.path, before));
+            }
+        }
+    }
+
     for entry in entries.values_mut() {
-        entry.private |= holds_secret(entry.after.as_deref(), &secrets);
+        entry.private |= is_agent_config(entry.format)
+            || holds_secret(entry.before.as_deref(), &secrets)
+            || holds_secret(entry.after.as_deref(), &secrets);
+        if entry.managed && entry.agents == [dotfiles::OWNER] && entry.before.is_some() {
+            entry.dotfile_mode =
+                dotfiles::Mode::read(&entry.path, entry.private, entry.executable)?;
+        }
         if entry.drift {
             ctx.diag(
                 Diagnostic::new(
@@ -247,18 +762,98 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         .and_then(|(_, s)| s.approved.get(&key))
         .cloned()
         .unwrap_or_default();
-    let (approvals, approved) = approvals(&selected, &merged, previous);
+    let (mut approvals, mut approved) = approvals(
+        &selected,
+        &merged,
+        previous,
+        &options.target,
+        &shared_readers,
+    );
+    if let Some(declared) = declared_dotfiles {
+        dotfiles::approvals(&entries, &declared, &ours, &mut approved, &mut approvals);
+    }
+    let bin_dir = installer::bin_dir()?;
+    let installs = agent_installs(ctx, options.agent, &bin_dir)?;
+    for (agent, pin) in &installs {
+        let expected_identity = installer::approval_identity(agent, pin);
+        let is_approved = match &expected_identity {
+            Some(id) => approved.agents.get(agent) == Some(id),
+            None => approved.agents.get(agent) == Some(&pin.version),
+        };
+        if !is_approved || (!ctx.is_tty && !ctx.yes) {
+            approvals.push(Approval {
+                kind: "agent",
+                name: agent.clone(),
+                detail: {
+                    let old = installer::installed_version(agent, pin, &bin_dir)?;
+                    let artifact = pin
+                        .resolve_artifact(&crate::machine::platform())
+                        .expect("planned installs have a platform artifact");
+                    format!(
+                        "install {agent}: {} -> {}; source {}; sha256 {}",
+                        old.as_deref().unwrap_or("not installed"),
+                        pin.version,
+                        artifact.url,
+                        artifact.sha256
+                    )
+                },
+            });
+        }
+    }
 
     Ok(Plan {
         target: options.target.clone(),
         entries: entries.into_values().collect(),
         agents,
         approvals,
+        installs,
+        bin_dir,
+        skipped_skills,
+        disabled,
         approved,
         base,
         secrets,
         layers,
     })
+}
+
+/// Resolve platform artifacts and detect version drift without downloading.
+fn agent_installs(
+    ctx: &mut Context,
+    selected: Option<&str>,
+    bin_dir: &Path,
+) -> Result<Vec<(String, installer::Pin)>, MusterError> {
+    let lock = installer::Lock::load_or_default(&ctx.config_dir)?;
+    let platform = crate::machine::platform();
+    let mut installs = Vec::new();
+    for (agent, pin) in lock.agents {
+        if selected.is_some_and(|id| id != agent) {
+            continue;
+        }
+        let installed = installer::installed_version(&agent, &pin, bin_dir)?;
+        if let Some(version) = installed
+            .as_deref()
+            .filter(|v| installer::is_newer(v, &pin.version))
+        {
+            ctx.diag(installer::newer_diagnostic(&agent, version, &pin.version));
+            continue;
+        }
+        if pin.resolve_artifact(&platform).is_none() {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "agent_platform_unsupported",
+                format!(
+                    "agent {agent} {} has no artifact for platform {platform}; not installed",
+                    pin.version
+                ),
+            ));
+            continue;
+        }
+        if installed.as_deref() != Some(pin.version.as_str()) {
+            installs.push((agent, pin));
+        }
+    }
+    Ok(installs)
 }
 
 type Ours<'r> = dyn Fn(&Path) -> Option<&'r Record> + 'r;
@@ -272,10 +867,16 @@ fn plan_adapter(
     target: &Target,
     ours: &Ours<'_>,
     pending: &BTreeMap<PathBuf, Entry>,
+    project_overlay: Option<&str>,
 ) -> Result<(Vec<Entry>, Vec<Diagnostic>), MusterError> {
     // What the adapter owns today = what it writes into an empty file.
     let owned_now: BTreeMap<&str, Vec<Vec<String>>> = adapter
-        .render(desired, &Current::new())?
+        .render_scoped(
+            desired,
+            &Current::new(),
+            matches!(target, Target::Project(_)),
+            project_overlay,
+        )?
         .files
         .iter()
         .map(|f| {
@@ -325,7 +926,12 @@ fn plan_adapter(
         files.push((file, path, before, text));
     }
 
-    let rendered = adapter.render(desired, &current)?;
+    let rendered = adapter.render_scoped(
+        desired,
+        &current,
+        matches!(target, Target::Project(_)),
+        project_overlay,
+    )?;
     let mut entries = Vec::new();
     for (file, path, before, pruned) in files {
         let record = ours(&path);
@@ -336,7 +942,9 @@ fn plan_adapter(
             Some(out) => (Some(out.contents.clone()), true),
             None if record.is_none() => continue,
             None => match pruned {
-                Some(text) if created && ownership::is_empty(file.format, &text) => (None, false),
+                Some(text) if created && is_empty_created_file(file.format, &path, &text) => {
+                    (None, false)
+                }
                 other => (other, false),
             },
         };
@@ -354,40 +962,105 @@ fn plan_adapter(
             },
             private: record.is_some_and(|r| r.private),
             executable: false,
+            dotfile_mode: None,
             created,
             drift,
+        });
+    }
+    // Whole files at render-time paths (skills): Muster owns the file.
+    for file in &rendered.tree {
+        let path = match target {
+            Target::Global => roots.base(file.base).join(&file.path),
+            Target::Project(dir) => match &file.project {
+                Some(project) => dir.join(project),
+                None => continue,
+            },
+        };
+        let before = match pending.get(&path) {
+            Some(entry) => entry.before.clone(),
+            None => read_optional(&path)?,
+        };
+        let record = ours(&path);
+        entries.push(Entry {
+            created: record.map_or(before.is_none(), |r| r.created),
+            drift: record.is_some_and(|r| before.as_deref() != Some(r.contents.as_str())),
+            path,
+            agents: vec![adapter.id],
+            format: FileFormat::Text,
+            before,
+            after: Some(file.contents.clone()),
+            managed: true,
+            owned: ownership::owned_keys(FileFormat::Text, &file.contents),
+            private: record.is_some_and(|r| r.private),
+            executable: false,
+            dotfile_mode: None,
         });
     }
     Ok((entries, rendered.diagnostics))
 }
 
+fn is_empty_created_file(format: FileFormat, path: &Path, contents: &str) -> bool {
+    ownership::is_empty(format, contents)
+        || (format == FileFormat::Markdown
+            && adapters::cursor::is_generated_rule_header(path, contents))
+}
+
 /// Entry for a file whose adapter is no longer enabled: drop its owned keys.
+/// If a text file (like a skill) was created by Muster but modified by the user
+/// outside Muster, keep it as unmanaged rather than deleting it.
 fn unmanaged_entry(
     agent: &'static str,
     path: &Path,
     before: Option<String>,
     record: &Record,
-) -> Option<Entry> {
-    let text = before.as_ref()?;
+) -> (Option<Entry>, Option<Diagnostic>) {
+    let Some(text) = before.as_ref() else {
+        return (None, None);
+    };
+    let drift = before.as_deref() != Some(record.contents.as_str());
     let pruned = ownership::prune(record.format, text, &record.owned);
-    let after = if record.created && ownership::is_empty(record.format, &pruned) {
-        None
+    let mut diag = None;
+    let after = if record.created && is_empty_created_file(record.format, path, &pruned) {
+        if record.format == FileFormat::Text && drift {
+            diag = Some(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "orphaned_modified_file",
+                    format!(
+                        "{} was edited outside Muster after it created the file; it is no longer                          managed but was kept instead of deleted",
+                        path.display()
+                    ),
+                )
+                .with_path(path.display().to_string()),
+            );
+            Some(text.clone())
+        } else {
+            None
+        }
+    } else if record.format == FileFormat::Text && !record.created {
+        // Skill tree files that pre-existed on disk were not created by Muster;
+        // pruning Text format would truncate them to 0 bytes. Leave untouched.
+        Some(text.clone())
     } else {
         Some(pruned)
     };
-    Some(Entry {
-        path: path.to_path_buf(),
-        agents: vec![agent],
-        format: record.format,
-        drift: before.as_deref() != Some(record.contents.as_str()),
-        before,
-        after,
-        managed: false,
-        owned: Vec::new(),
-        private: record.private,
-        executable: false,
-        created: record.created,
-    })
+    (
+        Some(Entry {
+            path: path.to_path_buf(),
+            agents: vec![agent],
+            format: record.format,
+            drift,
+            before,
+            after,
+            managed: false,
+            owned: Vec::new(),
+            private: record.private,
+            executable: false,
+            dotfile_mode: None,
+            created: record.created,
+        }),
+        diag,
+    )
 }
 
 fn merge_entry(entries: &mut BTreeMap<PathBuf, Entry>, entry: Entry) {
@@ -409,12 +1082,16 @@ fn merge_entry(entries: &mut BTreeMap<PathBuf, Entry>, entry: Entry) {
     }
 }
 
-/// New or changed hooks / MCP servers since the last approval for this target.
-/// Only kinds some selected adapter can install are gated (and recorded).
+/// New or changed hooks / MCP servers since the last approval for this target,
+/// and, for a project target, agent permissions the project grants beyond
+/// what was last approved. Only kinds some selected adapter can install are
+/// gated (and recorded).
 fn approvals(
     selected: &[&'static Adapter],
     merged: &layer::Merged,
     previous: Approved,
+    target: &Target,
+    shared_readers: &[&str],
 ) -> (Vec<Approval>, Approved) {
     let supports = |caps: &[Capability]| {
         selected
@@ -440,6 +1117,15 @@ fn approvals(
     if supports(&[Capability::McpStdio, Capability::McpRemote]) {
         next.mcp = BTreeMap::new();
         for (name, server) in &merged.mcp {
+            if !selected.iter().any(|adapter| {
+                merged.mcp_disabled(name, adapter, shared_readers).is_none()
+                    && adapter
+                        .capabilities
+                        .iter()
+                        .any(|c| matches!(c, Capability::McpStdio | Capability::McpRemote))
+            }) {
+                continue;
+            }
             let value = serde_json::to_value(server).expect("server serializes");
             if previous.mcp.get(name) != Some(&value) {
                 let detail = match server.transport() {
@@ -459,12 +1145,81 @@ fn approvals(
             next.mcp.insert(name.clone(), value);
         }
     }
+    // A provider's endpoint and key reference decide where a credential is
+    // sent: a new or changed destination needs the user's consent.
+    if !selected.is_empty() {
+        let in_use: BTreeSet<&str> = merged
+            .agents
+            .ai_providers
+            .iter()
+            .filter(|(agent, _)| selected.iter().any(|a| a.id == agent.as_str()))
+            .map(|(_, id)| id.as_str())
+            .collect();
+        next.providers = BTreeMap::new();
+        for (id, provider) in &merged.ai_providers {
+            if !in_use.contains(id.as_str()) {
+                continue;
+            }
+            let value = json!({
+                "kind": provider.kind,
+                "base_url": provider.base_url,
+                "key": provider.key,
+                "api_key_helper": provider.api_key_helper,
+            });
+            if previous.providers.get(id) != Some(&value) {
+                approvals.push(Approval {
+                    kind: "ai_provider",
+                    name: id.clone(),
+                    detail: format!(
+                        "endpoint {}, key {}",
+                        provider.base_url.as_deref().unwrap_or("default"),
+                        provider.key.as_deref().unwrap_or("none")
+                    ),
+                });
+            }
+            next.providers.insert(id.clone(), value);
+        }
+    }
+    // A project layer comes from the repository, which may not be trusted:
+    // `[agents.permissions] allow = ["Bash"]` would let its agent run commands
+    // without asking. Any newly allowed rule needs the user's consent.
+    if matches!(target, Target::Project(_)) && supports(&[Capability::Permissions]) {
+        let value = merged
+            .agents
+            .permissions
+            .as_ref()
+            .map(|p| serde_json::to_value(p).expect("permissions serialize"));
+        let approved_allow: BTreeSet<&str> = previous
+            .permissions
+            .as_ref()
+            .and_then(|v| v["allow"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if let Some(perms) = &merged.agents.permissions {
+            let added: Vec<&str> = perms
+                .allow
+                .iter()
+                .map(String::as_str)
+                .filter(|rule| !approved_allow.contains(rule))
+                .collect();
+            if !added.is_empty() {
+                approvals.push(Approval {
+                    kind: "permissions",
+                    name: "allow".into(),
+                    detail: added.join(", "),
+                });
+            }
+        }
+        next.permissions = value;
+    }
     (approvals, next)
 }
 
 impl Plan {
     pub fn has_changes(&self) -> bool {
-        self.entries.iter().any(|e| e.action() != Action::Unchanged)
+        !self.installs.is_empty() || self.entries.iter().any(|e| e.action() != Action::Unchanged)
     }
 
     /// JSON for CLI/MCP/web. Secret values are always redacted.
@@ -529,10 +1284,18 @@ impl Plan {
             "dry_run": dry_run,
             "applied": applied,
             "generation": generation,
-            "changes": self.entries.iter().filter(|e| e.action() != Action::Unchanged).count(),
+            "changes": self.entries.iter().filter(|e| e.action() != Action::Unchanged).count()
+                + self.installs.len(),
+            "installs": self.installs.iter().map(|(agent, pin)| json!({
+                "agent": agent,
+                "version": pin.version,
+                "action": "install",
+            })).collect::<Vec<_>>(),
             "agents": agents,
             "files": files,
             "approvals": approvals,
+            "skipped_skills": self.skipped_skills,
+            "disabled": self.disabled,
         })
     }
 
@@ -543,12 +1306,13 @@ impl Plan {
                 .unwrap_or_default()
         };
         let action = entry.action();
-        let diff = diff::unified(
-            &redact(&entry.before),
-            &redact(&entry.after),
-            &entry.path.display().to_string(),
-            entry.private,
-        );
+        let path = entry.path.display().to_string();
+        // A private file never shows lines: not its context, not its additions.
+        let diff = if entry.private {
+            diff::private_placeholder(entry.before.as_deref(), entry.after.as_deref(), &path)
+        } else {
+            diff::unified(&redact(&entry.before), &redact(&entry.after), &path, false)
+        };
         json!({
             "path": entry.path,
             "action": action,
@@ -560,6 +1324,15 @@ impl Plan {
     }
 }
 
+/// Finish an interrupted application before planning another mutation. Callers
+/// hold the mutation lock. Read-only commands leave recovery for a later sync.
+pub(crate) fn recover(ctx: &Context) -> Result<(), MusterError> {
+    if !ctx.dry_run {
+        store::recovery::recover(&ctx.state_dir)?;
+    }
+    Ok(())
+}
+
 /// Apply a plan: approvals, backups, atomic writes, ownership records and a
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
@@ -567,16 +1340,52 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     if ctx.dry_run {
         return Ok(plan.to_json(true, false, plan.base_generation()));
     }
-    if !plan.approvals.is_empty() {
+    let unattended = !ctx.is_tty && !ctx.yes;
+    if !plan.approvals.is_empty()
+        && (!unattended || plan.approvals.iter().any(|a| a.kind != "agent"))
+    {
         let list: Vec<String> = plan
             .approvals
             .iter()
             .map(|a| format!("{} `{}` ({})", a.kind.replace('_', " "), a.name, a.detail))
             .collect();
-        ctx.confirm(&format!(
-            "Install new or changed code that runs on this machine: {}",
-            list.join(", ")
-        ))?;
+        ctx.confirm_approval(
+            &format!(
+                "Install new or changed code that runs on this machine: {}",
+                list.join(", ")
+            ),
+            "Ask the user to run `muster sync` in a terminal or approve in `muster ui`.",
+        )?;
+    }
+
+    if unattended {
+        if !plan.installs.is_empty() {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "agent_approval_needed",
+                "agent installs need approval; current binaries were left alone (run sync --yes to approve)",
+            ));
+        }
+        // Configuration and verified skills still converge without installing code.
+        plan.installs.clear();
+    } else {
+        for (agent, pin) in &plan.installs {
+            ctx.progress(&format!("Installing {agent} {}", pin.version));
+            match installer::install(agent, pin, &plan.bin_dir, false) {
+                Ok(_) => {
+                    let identity = installer::approval_identity(agent, pin)
+                        .unwrap_or_else(|| pin.version.clone());
+                    plan.approved.agents.insert(agent.clone(), identity);
+                }
+                Err(error) => {
+                    ctx.diag(Diagnostic::error(
+                        "agent_install_failed",
+                        format!("{agent}: {error}"),
+                    ));
+                    ctx.mark_failed();
+                }
+            }
+        }
     }
 
     let key = plan.target.key();
@@ -594,35 +1403,110 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         return Ok(plan.to_json(false, false, plan.base_generation()));
     }
 
-    let mut pending = store::begin(&ctx.state_dir)?;
+    // Roots never pruned when a whole file's emptied directories are removed.
+    let mut keep: Vec<PathBuf> = match Roots::from_env() {
+        Ok(roots) => vec![roots.home, roots.xdg_config],
+        Err(_) => Vec::new(),
+    };
+    if let Target::Project(dir) = &plan.target {
+        keep.push(dir.clone());
+    }
+    let confine = match &plan.target {
+        Target::Project(dir) => Some(dir.as_path()),
+        Target::Global => None,
+    };
+    let mut pending = Applying::begin(&ctx.state_dir, &key, &plan.approved)?;
     let mut failed: BTreeSet<&'static str> = BTreeSet::new();
-    for entry in &plan.entries {
+    for (index, entry) in plan.entries.iter().enumerate() {
+        let path = entry.path.to_string_lossy();
+        let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
+            if record != base_state.files.get(path.as_ref()) {
+                let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
+                change.ready()?;
+                change.complete()?;
+            }
             continue;
         }
         if entry.agents.iter().any(|a| failed.contains(a)) {
             restore_record(&mut next, &base_state, entry);
             continue;
         }
+        let mut staged = None;
         let result = (|| {
-            if let Some(before) = &entry.before {
-                pending.backup(&entry.path, before)?;
-            }
+            check_symlinks(&entry.path, confine)?;
+            let effect = if entry.after.is_some() {
+                Effect::replace(&entry.path)?
+            } else {
+                Effect::remove(&entry.path)?
+            };
+            let change = staged.insert(pending.stage(
+                index,
+                &entry.path,
+                effect,
+                record,
+                entry.before.as_deref(),
+            )?);
             match &entry.after {
-                Some(after) => write_file(&entry.path, after, entry.private, entry.executable),
-                None => std::fs::remove_file(&entry.path).map_err(|e| io_error(&entry.path, e)),
+                Some(after) => write_file_with_permissions(
+                    &entry.path,
+                    after,
+                    entry.private,
+                    entry.executable,
+                    confine,
+                    entry
+                        .dotfile_mode
+                        .as_ref()
+                        .filter(|mode| mode.changed && entry.before == entry.after)
+                        .map(|mode| mode.permissions.clone()),
+                    Some(change),
+                ),
+                None => {
+                    change.ready()?;
+                    std::fs::remove_file(&entry.path).map_err(|e| io_error(&entry.path, e))?;
+                    // Whole files (skills) leave no empty skill directories.
+                    if entry.format == FileFormat::Text {
+                        remove_empty_parents(&entry.path, &keep);
+                    }
+                    Ok(Written::File)
+                }
             }
         })();
-        if let Err(err) = result {
-            for agent in &entry.agents {
-                failed.insert(agent);
-                ctx.diag(adapter_failure(agent, agent, &err.to_string()));
-                plan.agents.insert(agent, Some(err.to_string()));
+        if let Some(change) = staged {
+            if result.is_ok() {
+                change.complete()?;
+            } else {
+                change.cancel(confine)?;
             }
-            restore_record(&mut next, &base_state, entry);
+        }
+        match result {
+            Ok(Written::ReplacedSymlink { target }) => {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "symlink_replaced",
+                        format!(
+                            "{} was a symlink to {}; Muster replaced it with a regular file it manages (the target was not modified). If a dotfiles manager (chezmoi, stow, yadm) owns this path, stop managing it there.",
+                            entry.path.display(),
+                            target.display(),
+                        ),
+                    )
+                    .with_path(entry.path.display().to_string()),
+                );
+            }
+            Ok(Written::File) => {}
+            Err(err) => {
+                for agent in &entry.agents {
+                    failed.insert(agent);
+                    ctx.diag(adapter_failure(agent, agent, &err.to_string()));
+                    plan.agents.insert(agent, Some(err.to_string()));
+                }
+                restore_record(&mut next, &base_state, entry);
+            }
         }
     }
-    let generation = pending.commit("sync", None, &next)?;
+    interrupt_sync("before-commit");
+    let generation = pending.commit(&next)?;
     ctx.progress(&format!("Applied generation {generation}"));
     Ok(plan.to_json(false, true, Some(generation)))
 }
@@ -659,6 +1543,14 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
     };
 }
 
+fn interrupt_sync(point: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref() == Some(std::ffi::OsStr::new(point)) {
+        std::process::exit(86);
+    }
+    let _ = point;
+}
+
 /// Metadata of every generation (for history views); no file contents.
 pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterError> {
     store::summaries(state_dir)
@@ -668,7 +1560,14 @@ pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterErro
 /// generation. Files Muster created after `n` are removed; files it only
 /// adopted later are left as they are.
 pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
+    recover(ctx)?;
     let wanted = store::load(&ctx.state_dir, n)?;
+    let note = "Rollback restores managed files; agent binaries are not downgraded.";
+    ctx.diag(Diagnostic::new(
+        Severity::Info,
+        "rollback_agents_unchanged",
+        note,
+    ));
     let current = store::latest(&ctx.state_dir)?
         .map(|(_, s)| s)
         .unwrap_or_default();
@@ -716,6 +1615,7 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
         return Ok(json!({
             "dry_run": true,
             "rollback_to": n,
+            "note": note,
             "generation": null,
             "files": files_json(&actions),
         }));
@@ -731,7 +1631,16 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
             pending.backup(path, before)?;
         }
         match record {
-            Some(record) => write_file(path, &record.contents, record.private, record.executable)?,
+            Some(record) => {
+                let confine = (record.target != "global").then(|| Path::new(&record.target));
+                let _ = write_file(
+                    path,
+                    &record.contents,
+                    record.private,
+                    record.executable,
+                    confine,
+                )?;
+            }
             None => std::fs::remove_file(path).map_err(|e| io_error(path, e))?,
         }
     }
@@ -739,6 +1648,7 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
     Ok(json!({
         "dry_run": false,
         "rollback_to": n,
+        "note": note,
         "generation": generation,
         "files": files_json(&actions),
     }))
@@ -771,9 +1681,21 @@ pub fn enabled_adapters(
     Ok(out)
 }
 
+fn shared_project_mcp_readers(enabled: &[&Adapter], selected: &[&Adapter]) -> Vec<&'static str> {
+    let mut readers: Vec<_> = enabled
+        .iter()
+        .chain(selected)
+        .filter(|adapter| adapter.reads_shared_project_mcp())
+        .map(|adapter| adapter.id)
+        .collect();
+    readers.sort_unstable();
+    readers.dedup();
+    readers
+}
+
 fn single_adapter(id: &str) -> Result<&'static Adapter, MusterError> {
     let adapter = adapters::find(id).ok_or_else(|| {
-        MusterError::Usage(format!(
+        adapters::unknown_agent_error(format!(
             "unknown agent `{id}`; run `muster agents` to list adapters"
         ))
     })?;
@@ -806,9 +1728,15 @@ impl Roots {
 
     /// User-scope path of a managed file.
     pub fn resolve(&self, file: &ManagedFile) -> PathBuf {
-        match file.base {
-            Base::Home => self.home.join(file.path),
-            Base::XdgConfig => self.xdg_config.join(file.path),
+        self.base(file.base).join(file.path)
+    }
+
+    /// Path of `base` (user home or `$XDG_CONFIG_HOME`), where user-scope
+    /// managed files live.
+    pub fn base(&self, base: Base) -> &Path {
+        match base {
+            Base::Home => &self.home,
+            Base::XdgConfig => &self.xdg_config,
         }
     }
 
@@ -849,19 +1777,96 @@ fn adapter_failure(id: &str, name: &str, message: &str) -> Diagnostic {
     .with_path(id)
 }
 
+/// Every textual form a secret can take once an adapter serializes it: the
+/// raw value plus its JSON, TOML basic-string and YAML (double- and
+/// single-quoted) escapes. Longest first so overlapping forms redact cleanly.
+fn secret_forms(value: &str) -> Vec<String> {
+    if value.is_empty() {
+        return Vec::new();
+    }
+    let json = serde_json::to_string(value).expect("a string serializes");
+    let json = json[1..json.len() - 1].to_owned();
+    let mut json_ascii = String::new();
+    for c in json.chars() {
+        if c.is_ascii() {
+            json_ascii.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                json_ascii.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    let (mut toml, mut yaml) = (String::new(), String::new());
+    for c in value.chars() {
+        match c {
+            '\\' => {
+                toml.push_str("\\\\");
+                yaml.push_str("\\\\");
+            }
+            '"' => {
+                toml.push_str("\\\"");
+                yaml.push_str("\\\"");
+            }
+            '\n' => {
+                toml.push_str("\\n");
+                yaml.push_str("\\n");
+            }
+            '\t' => {
+                toml.push_str("\\t");
+                yaml.push_str("\\t");
+            }
+            '\r' => {
+                toml.push_str("\\r");
+                yaml.push_str("\\r");
+            }
+            '\u{8}' => {
+                toml.push_str("\\b");
+                yaml.push_str("\\b");
+            }
+            '\u{c}' => {
+                toml.push_str("\\f");
+                yaml.push_str("\\f");
+            }
+            c if c.is_control() => {
+                toml.push_str(&format!("\\u{:04X}", c as u32));
+                yaml.push_str(&format!("\\x{:02X}", c as u32 & 0xff));
+            }
+            c => {
+                toml.push(c);
+                yaml.push(c);
+            }
+        }
+    }
+    let mut forms = vec![
+        value.to_owned(),
+        json,
+        json_ascii,
+        toml,
+        yaml,
+        value.replace('\'', "''"),
+    ];
+    forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    forms.dedup();
+    forms.retain(|f| !f.is_empty());
+    forms
+}
+
 fn holds_secret(text: Option<&str>, secrets: &BTreeMap<String, SecretValue>) -> bool {
     text.is_some_and(|t| {
-        secrets
-            .values()
-            .any(|s| !s.expose().is_empty() && t.contains(s.expose()))
+        secrets.values().any(|s| {
+            secret_forms(s.expose())
+                .iter()
+                .any(|f| t.contains(f.as_str()))
+        })
     })
 }
 
 fn redact(text: &str, secrets: &BTreeMap<String, SecretValue>) -> String {
     let mut out = text.to_string();
     for (reference, secret) in secrets {
-        if !secret.expose().is_empty() {
-            out = out.replace(secret.expose(), &format!("<redacted:{reference}>"));
+        for form in secret_forms(secret.expose()) {
+            out = out.replace(&form, &format!("<redacted:{reference}>"));
         }
     }
     out
@@ -874,7 +1879,7 @@ fn resolve_secrets(
     ctx: &mut Context,
     mcp: &BTreeMap<String, McpServer>,
 ) -> BTreeMap<String, SecretValue> {
-    let mut providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
     let mut resolved = BTreeMap::new();
     let mut failed = BTreeSet::new();
     for (name, server) in mcp {
@@ -885,7 +1890,7 @@ fn resolve_secrets(
             {
                 continue;
             }
-            match providers.resolve(value) {
+            match secret_providers.resolve(value) {
                 Ok(secret) => {
                     resolved.insert(value.clone(), secret);
                 }
@@ -906,8 +1911,86 @@ fn resolve_secrets(
     resolved
 }
 
+/// Whether `skip_instructions` turns instructions off for this agent here.
+fn skips_instructions(merged: &layer::Merged, target: &Target, agent: &str) -> bool {
+    matches!(target, Target::Global)
+        && merged
+            .agents
+            .skip_instructions
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == agent))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Skill,
+    Subagent,
+}
+
+/// Names of the skills or subagents Muster installed for `target` last time,
+/// from the owned files under each agent's skills or subagents directory: a
+/// skill is the first directory below it, a subagent the stem of a file
+/// directly inside it.
+fn installed_items(
+    records: &BTreeMap<String, Record>,
+    key: &str,
+    target: &Target,
+    roots: &Roots,
+    kind: Kind,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (path, record) in records {
+        if record.target != key {
+            continue;
+        }
+        let Some(adapter) = adapters::find(&record.agent) else {
+            continue;
+        };
+        let context = adapter.context_roots;
+        let dir = match (target, kind) {
+            (Target::Global, Kind::Skill) => Some(roots.base(context.base).join(context.skills)),
+            (Target::Global, Kind::Subagent) => context
+                .subagents
+                .map(|dir| roots.base(context.base).join(dir)),
+            (Target::Project(project), Kind::Skill) => Some(project.join(context.project_skills)),
+            (Target::Project(project), Kind::Subagent) => {
+                context.project_subagents.map(|dir| project.join(dir))
+            }
+        };
+        let Some(relative) = dir.and_then(|dir| Path::new(path).strip_prefix(dir).ok()) else {
+            continue;
+        };
+        let parts: Vec<_> = relative.components().collect();
+        let name = match (kind, parts.as_slice()) {
+            (Kind::Skill, [name, rest @ ..]) if !rest.is_empty() => {
+                let name = name.as_os_str().to_str();
+                // A built-in's own copy is not an installed own skill.
+                let file = rest
+                    .iter()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let builtin = name.is_some_and(|name| {
+                    crate::skills::builtin::builtin_skills()
+                        .get(name)
+                        .and_then(|files| files.get(&file))
+                        == Some(&record.contents)
+                });
+                name.filter(|_| !builtin)
+            }
+            (Kind::Subagent, [_]) => relative.file_stem().and_then(|s| s.to_str()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            names.insert(name.to_string());
+        }
+    }
+    names
+}
+
 /// Canonical AGENTS.md text. A declared but missing source is a warning
-/// (instructions are skipped); an absent default source is silent.
+/// (the instructions installed last time are kept); an absent default
+/// source is silent.
 fn read_instructions(
     ctx: &mut Context,
     merged: &layer::Merged,
@@ -922,7 +2005,7 @@ fn read_instructions(
                         Severity::Warning,
                         "instructions_missing",
                         format!(
-                            "instructions source {} does not exist; instructions were not written",
+                            "instructions source {} does not exist; the installed instructions were kept unchanged",
                             path.display()
                         ),
                     )
@@ -934,6 +2017,212 @@ fn read_instructions(
     }
 }
 
+const BUILTIN_MCP_NAME: &str = "muster";
+
+fn builtin_mcp_command() -> Result<String, MusterError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| MusterError::Operational(format!("locate running Muster executable: {e}")))?;
+    if crate::providers::cli::find_on_path(BUILTIN_MCP_NAME)
+        .is_some_and(|path| same_file::is_same_file(&path, &exe).unwrap_or(false))
+    {
+        return Ok(BUILTIN_MCP_NAME.into());
+    }
+    exe.into_os_string()
+        .into_string()
+        .map_err(|_| MusterError::Operational("Muster executable path is not valid UTF-8".into()))
+}
+
+fn builtin_mcp_server(command: &str, agent: &str) -> McpServer {
+    McpServer {
+        command: Some(command.to_owned()),
+        args: vec!["mcp".into(), "--agent".into(), agent.into()],
+        ..McpServer::default()
+    }
+}
+
+/// Names of the skills, subagents and MCP servers in user scope (the
+/// global merge). Names are listed without validation or diagnostics: the
+/// `toggle_unknown_item` warning for a project run only asks whether an
+/// inherited toggle names something that exists in either scope.
+fn user_scope_names(merged: &layer::Merged) -> BTreeSet<(&'static str, String)> {
+    let mut names = BTreeSet::from([("mcp", BUILTIN_MCP_NAME.into())]);
+    for name in crate::skills::builtin::builtin_skills().keys() {
+        names.insert(("skill", name.clone()));
+    }
+    if let Ok(Some(dir)) = merged.skills_path() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if let Some(name) = entry.file_name().to_str() {
+                    if !crate::skills::is_ignored_skill_name(name, true) {
+                        names.insert(("skill", name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(Some(dir)) = merged.subagents_path() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                    if !name.starts_with('.') {
+                        names.insert(("subagent", name.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    for name in merged.mcp.keys() {
+        names.insert(("mcp", name.clone()));
+    }
+    names
+}
+
+/// Files of every skill under `[agents.skills] source`: one subdirectory per
+/// skill, regular files only (any depth), keyed by `/`-separated relative path.
+fn read_skills(
+    ctx: &mut Context,
+    merged: &layer::Merged,
+    target: &Target,
+    installed: &BTreeSet<String>,
+) -> Result<(adapters::Skills, Vec<String>), MusterError> {
+    let (mut skills, skipped) = read_user_skills(ctx, merged, installed)?;
+    if matches!(target, Target::Global) {
+        // Built-ins are trusted (embedded); a user skill of the same name wins.
+        for (name, files) in crate::skills::builtin::builtin_skills() {
+            if !skills.contains_key(&name) && !skipped.contains(&name) {
+                skills.insert(name, files);
+            }
+        }
+    }
+    Ok((skills, skipped))
+}
+
+pub fn stitch_skill_append(base: &str, append: &str) -> String {
+    let base = base.trim_end();
+    let append = append.trim();
+    if append.is_empty() {
+        if base.is_empty() {
+            String::new()
+        } else {
+            format!("{base}\n")
+        }
+    } else if base.is_empty() {
+        format!("{append}\n")
+    } else {
+        format!("{base}\n\n---\n\n{append}\n")
+    }
+}
+
+/// `installed`: skill names Muster installed for this target last time; when
+/// the declared folder is missing, the own (pinned) ones among them are kept.
+fn read_user_skills(
+    ctx: &mut Context,
+    merged: &layer::Merged,
+    installed: &BTreeSet<String>,
+) -> Result<(adapters::Skills, Vec<String>), MusterError> {
+    let mut skills = adapters::Skills::new();
+    let mut skipped = Vec::new();
+    let lock = crate::skills::lock::SkillsLock::load(&ctx.config_dir)?;
+    let Some(dir) = merged.skills_path()? else {
+        return Ok((skills, skipped));
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "skills_missing",
+                    format!(
+                        "skills source {} does not exist; the installed skills were kept unchanged",
+                        dir.display()
+                    ),
+                )
+                .with_path(dir.display().to_string()),
+            );
+            // Every installed own skill has a pin: keep each one as if it
+            // were unreadable, so a built-in of the same name cannot replace it.
+            skipped.extend(
+                lock.skills
+                    .iter()
+                    .filter(|entry| installed.contains(&entry.name))
+                    .map(|entry| entry.name.clone()),
+            );
+            skipped.sort();
+            return Ok((skills, skipped));
+        }
+        Err(e) => return Err(io_error(&dir, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(&dir, e))?;
+        let file_type = entry.file_type().map_err(|e| io_error(&entry.path(), e))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !file_type.is_dir() || crate::skills::is_ignored_skill_name(&name, true) {
+            continue;
+        }
+        let mut files = match crate::skills::read_skill_files(&entry.path()) {
+            Ok(files) => files,
+            Err(error) => {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "skill_unreadable",
+                        format!("skill `{name}` could not be read: {error}; skipped, keeping the previously installed copy"),
+                    )
+                    .with_path(entry.path().display().to_string()),
+                );
+                skipped.push(name);
+                continue;
+            }
+        };
+        if files.is_empty() {
+            continue;
+        }
+        let valid = is_valid_skill(&name, &files, ctx, &entry.path());
+        let hash = crate::skills::content_hash(&files);
+        let reason = match lock.get(&name) {
+            None => Some(("skill_unreviewed", "has no pin in skills.lock")),
+            Some(pin) if pin.content_hash != hash => Some((
+                "skill_verification_failed",
+                "does not match its pin in skills.lock",
+            )),
+            Some(_) => None,
+        };
+        if let Some((code, reason)) = reason {
+            let hint = if code == "skill_verification_failed"
+                && lock.get(&name).is_some_and(|pin| pin.is_local())
+            {
+                format!("; review it and run `muster skill pin {name}`")
+            } else {
+                String::new()
+            };
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    code,
+                    format!(
+                        "skill `{name}` {reason}; skipped, keeping the previously installed copy{hint}"
+                    ),
+                )
+                .with_path(entry.path().display().to_string()),
+            );
+            skipped.push(name);
+            continue;
+        }
+        if !valid {
+            continue;
+        }
+        // Overlays go on after the pin check so upstream hashes stay clean.
+        crate::skills::apply_overlays(&name, &mut files, &merged.overlay_roots, &merged.customize)?;
+        skills.insert(name, files);
+    }
+    skipped.sort();
+    Ok((skills, skipped))
+}
+
 fn read_optional(path: &Path) -> Result<Option<String>, MusterError> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -942,36 +2231,461 @@ fn read_optional(path: &Path) -> Result<Option<String>, MusterError> {
     }
 }
 
+/// Every declared subagent under `[agents.subagents] source`: one Markdown
+/// file per subagent (`<name>.md`), validated frontmatter, keyed by file stem.
+/// The flag is true when the declared directory does not exist.
+fn read_subagents(
+    ctx: &mut Context,
+    merged: &layer::Merged,
+) -> Result<(adapters::Subagents, Vec<String>, bool), MusterError> {
+    let mut subagents = adapters::Subagents::new();
+    let mut skipped = Vec::new();
+    let Some(dir) = merged.subagents_path()? else {
+        return Ok((subagents, skipped, false));
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "subagents_missing",
+                    format!(
+                        "subagents source {} does not exist; the installed subagents were kept unchanged",
+                        dir.display()
+                    ),
+                )
+                .with_path(dir.display().to_string()),
+            );
+            return Ok((subagents, skipped, true));
+        }
+        Err(e) => return Err(io_error(&dir, e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(&dir, e))?;
+        let path = entry.path();
+        if !entry.file_type().map_err(|e| io_error(&path, e))?.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if path.extension().and_then(|e| e.to_str()) != Some("md") || name.starts_with('.') {
+            continue;
+        }
+        let source = match std::fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "subagent_unreadable",
+                        format!("subagent `{name}` could not be read: {error}; skipped"),
+                    )
+                    .with_path(path.display().to_string()),
+                );
+                skipped.push(name);
+                continue;
+            }
+        };
+        if let Some(subagent) = read_subagent(ctx, &name, &path, &source) {
+            subagents.insert(name, subagent);
+        }
+    }
+    Ok((subagents, skipped, false))
+}
+
+/// Parse and validate one canonical subagent file; `None` (with a
+/// `subagent_invalid` warning) when it must be skipped.
+fn read_subagent(
+    ctx: &mut Context,
+    stem: &str,
+    path: &Path,
+    source: &str,
+) -> Option<adapters::Subagent> {
+    let (frontmatter, body) = match parse_frontmatter(source) {
+        ParsedFrontmatter::Missing => {
+            ctx.diag(subagent_invalid(stem, path, "no YAML frontmatter"));
+            return None;
+        }
+        ParsedFrontmatter::Invalid(why) => {
+            ctx.diag(subagent_invalid(
+                stem,
+                path,
+                &format!("invalid YAML frontmatter: {why}"),
+            ));
+            return None;
+        }
+        ParsedFrontmatter::Ok(frontmatter, body) => (frontmatter, body),
+    };
+    // Check the raw (untrimmed) values first: `yaml_scalar` trims, and the
+    // trimmed edges would hide leading/trailing controls (VT, FF, NUL, DEL)
+    // from this check while the translating adapters still emit them.
+    let has_unsupported_control = |s: &str| {
+        s.chars()
+            .any(|c| c.is_ascii_control() && c != '\n' && c != '\r' && c != '\t')
+    };
+    let raw_scalar = |key: &str| yaml_raw_scalar(&frontmatter, key);
+    let mut raw_values: Vec<String> = ["name", "description", "model"]
+        .into_iter()
+        .filter_map(raw_scalar)
+        .collect();
+    // Raw `tools` entries: a string form value or each list item; a field
+    // that is neither is reported by `yaml_tools` below.
+    if let Some(entries) = yaml_raw_tools(&frontmatter) {
+        raw_values.extend(entries);
+    }
+    if raw_values
+        .iter()
+        .any(|value| has_unsupported_control(value))
+    {
+        ctx.diag(subagent_invalid(
+            stem,
+            path,
+            "frontmatter contains unsupported control characters",
+        ));
+        return None;
+    }
+    let scalar = |key: &str| yaml_scalar(&frontmatter, key);
+    let (Some(subagent_name), Some(description)) = (scalar("name"), scalar("description")) else {
+        ctx.diag(subagent_invalid(
+            stem,
+            path,
+            "frontmatter must have non-empty `name` and `description`",
+        ));
+        return None;
+    };
+    // The name becomes a file name under every agents directory: confine it
+    // to the source directory by requiring the installed shape and an exact
+    // match with the file stem.
+    if !is_valid_agent_name(&subagent_name) || subagent_name != stem {
+        ctx.diag(subagent_invalid(
+            stem,
+            path,
+            &format!(
+                "frontmatter `name` `{subagent_name}` is invalid: names must match \
+                 `[a-z0-9][a-z0-9._-]*` (no `/`, `\\`, `..` or leading dot) and equal the file stem"
+            ),
+        ));
+        return None;
+    }
+    let tools = match yaml_tools(&frontmatter) {
+        Ok(tools) => tools,
+        Err(why) => {
+            ctx.diag(subagent_invalid(stem, path, &why));
+            return None;
+        }
+    };
+    // Everything the canonical format does not define is reported by the
+    // translating adapters (the byte-exact ones install the whole file).
+    let extra_fields = frontmatter
+        .keys()
+        .filter_map(|key| key.as_str().map(str::to_owned))
+        .filter(|key| !matches!(key.as_str(), "name" | "description" | "tools" | "model"))
+        .collect();
+    Some(adapters::Subagent {
+        name: subagent_name,
+        description,
+        tools,
+        model: scalar("model"),
+        extra_fields,
+        body,
+        source: source.to_owned(),
+    })
+}
+
+/// A subagent name is also its installed file name: lowercase letters and
+/// digits first, then lowercase letters, digits, dots, underscores or
+/// hyphens. `/`, `\` and any `..` are rejected so a frontmatter name can
+/// never escape the agents directory.
+fn is_valid_agent_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    name.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+        && !name.contains("..")
+}
+
+/// Raw scalar text for a frontmatter key: strings verbatim (untrimmed),
+/// numbers and booleans as written. `None` when the key is absent or not a
+/// scalar.
+fn yaml_raw_scalar(frontmatter: &Hash, key: &str) -> Option<String> {
+    match frontmatter.get(&Yaml::String(key.into()))? {
+        Yaml::String(text) => Some(text.clone()),
+        Yaml::Integer(number) => Some(number.to_string()),
+        Yaml::Real(number) => Some(number.clone()),
+        Yaml::Boolean(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+/// Trimmed scalar text for a frontmatter key: strings verbatim, numbers and
+/// booleans as written. `None` when the key is absent, empty or not a scalar.
+fn yaml_scalar(frontmatter: &Hash, key: &str) -> Option<String> {
+    let text = yaml_raw_scalar(frontmatter, key)?;
+    let text = text.trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Raw (untrimmed) `tools` values in string or list form for the raw control
+/// check: the whole string, or each list item. `None` when the field is
+/// neither, which `yaml_tools` reports as an error.
+fn yaml_raw_tools(frontmatter: &Hash) -> Option<Vec<String>> {
+    match frontmatter.get(&Yaml::String("tools".into())) {
+        None | Some(Yaml::Null) => Some(Vec::new()),
+        Some(Yaml::String(raw)) => Some(vec![raw.clone()]),
+        Some(Yaml::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Yaml::String(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect(),
+        Some(_) => None,
+    }
+}
+
+/// `tools` in string (`Read, Grep`) or list form; an error means the field
+/// is neither, which invalidates the subagent.
+fn yaml_tools(frontmatter: &Hash) -> Result<Vec<String>, String> {
+    match frontmatter.get(&Yaml::String("tools".into())) {
+        None | Some(Yaml::Null) => Ok(Vec::new()),
+        Some(Yaml::String(raw)) => Ok(raw
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Some(Yaml::Array(items)) => {
+            let mut tools = Vec::new();
+            for item in items {
+                match yaml_scalar_item(item) {
+                    Some(tool) => tools.push(tool),
+                    None => return Err("`tools` must be a list of strings".into()),
+                }
+            }
+            Ok(tools)
+        }
+        Some(_) => Err("`tools` must be a string or a list of strings".into()),
+    }
+}
+
+fn yaml_scalar_item(item: &Yaml) -> Option<String> {
+    match item {
+        Yaml::String(text) => {
+            let text = text.trim().to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
+fn subagent_invalid(name: &str, path: &Path, why: &str) -> Diagnostic {
+    Diagnostic::new(
+        Severity::Warning,
+        "subagent_invalid",
+        format!("subagent `{name}`: {why}; skipped"),
+    )
+    .with_path(path.display().to_string())
+}
+
+/// Frontmatter outcome for a Markdown source file.
+enum ParsedFrontmatter {
+    /// No `---` block at the start of the file.
+    Missing,
+    /// A block is present but is not a YAML mapping (or fails to parse).
+    Invalid(String),
+    /// The parsed frontmatter mapping and the Markdown body after it.
+    Ok(Hash, String),
+}
+
+/// Split YAML frontmatter from the Markdown body: the frontmatter is the
+/// mapping between the opening `---` and the closing `---`, parsed with
+/// `yaml-rust2` (so block scalars, lists and quoting work); the body is
+/// everything after it. `Missing` when there is no frontmatter block.
+fn parse_frontmatter(text: &str) -> ParsedFrontmatter {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix("---") else {
+        return ParsedFrontmatter::Missing;
+    };
+    let Some(rest) = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+    else {
+        return ParsedFrontmatter::Missing;
+    };
+    let Some(end) = rest.find("\n---") else {
+        return ParsedFrontmatter::Missing;
+    };
+    let (block, body) = rest.split_at(end);
+    let body = body[4..]
+        .strip_prefix('\n')
+        .unwrap_or(&body[4..])
+        .to_owned();
+    match YamlLoader::load_from_str(block) {
+        Ok(docs) if docs.len() <= 1 => match docs.into_iter().next().unwrap_or(Yaml::Null) {
+            Yaml::Hash(frontmatter) => ParsedFrontmatter::Ok(frontmatter, body),
+            Yaml::Null => ParsedFrontmatter::Ok(Hash::new(), body),
+            _ => ParsedFrontmatter::Invalid("expected a YAML mapping".into()),
+        },
+        Ok(_) => ParsedFrontmatter::Invalid("expected a single YAML document".into()),
+        Err(e) => ParsedFrontmatter::Invalid(e.to_string()),
+    }
+}
+/// Structured agent configuration (JSON/TOML/YAML) carries MCP server `env`
+/// and `headers`, provider settings and API keys. It is always written 0600,
+/// not only when it happens to hold a secret Muster resolved this run: a value
+/// the user pasted in, or a credential a provider later rotates, is just as
+/// sensitive. Instructions (Markdown) and whole-file text stay as they are.
+fn is_agent_config(format: FileFormat) -> bool {
+    matches!(
+        format,
+        FileFormat::Json | FileFormat::Toml | FileFormat::Yaml
+    )
+}
+
+/// Refuse symlinks that would let a project write escape or replace links.
+///
+/// - Inside `confine` (a project directory, which comes from a repository
+///   that may be untrusted), `path` itself must not be a symlink and no
+///   directory between `confine` and `path` may be a symlink, so `.claude -> ~/.ssh`
+///   cannot redirect a write out of the project.
+/// - User-scope paths (`confine == None`) are not confined: `$HOME` belongs to
+///   the user, and symlinked dotfile directories there are a normal setup.
+///   Destination symlinks in user scope are adopted by replacing the symlink
+///   with a regular file in [`write_file`], leaving the link target untouched.
+fn check_symlinks(path: &Path, confine: Option<&Path>) -> Result<(), MusterError> {
+    let Some(root) = confine else {
+        return Ok(());
+    };
+    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if is_link(path) {
+        return Err(MusterError::Security(format!(
+            "{} is a symlink; refusing to write through it (replace it with a regular file)",
+            path.display()
+        )));
+    }
+    let rel = path.strip_prefix(root).map_err(|_| {
+        MusterError::Security(format!(
+            "{} is outside the project {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let mut current = root.to_path_buf();
+    let mut parents = rel.components().collect::<Vec<_>>();
+    parents.pop();
+    for component in parents {
+        let std::path::Component::Normal(part) = component else {
+            return Err(MusterError::Security(format!(
+                "{} escapes the project {}",
+                path.display(),
+                root.display()
+            )));
+        };
+        current.push(part);
+        if is_link(&current) {
+            return Err(MusterError::Security(format!(
+                "{} is a symlink inside the project; refusing to write {} through it",
+                current.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How [`write_file`] put the contents in place.
+#[derive(Debug, PartialEq, Eq)]
+enum Written {
+    /// A regular file was created or replaced.
+    File,
+    /// `path` was a symlink; it is now a regular file and the link's old
+    /// `target` was left untouched.
+    ReplacedSymlink { target: PathBuf },
+}
+
 /// Write via a sibling temp file + rename, keeping the existing file mode, or
-/// forcing 0600 when `private` (the file holds resolved secrets). `executable`
-/// adds the execute bits (0755, or 0700 when private).
+/// forcing 0600 when `private`. `executable` adds the execute bits (0755, or
+/// 0700 when private). See [`check_symlinks`] for `confine`.
 fn write_file(
     path: &Path,
     contents: &str,
     private: bool,
     executable: bool,
-) -> Result<(), MusterError> {
+    confine: Option<&Path>,
+) -> Result<Written, MusterError> {
+    write_file_with_permissions(path, contents, private, executable, confine, None, None)
+}
+
+fn write_file_with_permissions(
+    path: &Path,
+    contents: &str,
+    private: bool,
+    executable: bool,
+    confine: Option<&Path>,
+    permissions: Option<std::fs::Permissions>,
+    staged: Option<&Staged>,
+) -> Result<Written, MusterError> {
+    check_symlinks(path, confine)?;
+    let symlink_target = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_symlink())
+        .map(|_| std::fs::read_link(path).map_err(|e| io_error(path, e)))
+        .transpose()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".muster-tmp");
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = if let Some(temporary) = staged.and_then(Staged::temporary) {
+        temporary.to_path_buf()
+    } else {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".muster-tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        tmp
+    };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if private {
-        // The plaintext never exists with looser permissions, even briefly.
-        let mode = if executable { 0o700 } else { 0o600 };
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(permissions) = &permissions {
+            options.mode(permissions.mode() & if private { 0o700 } else { 0o666 });
+        } else if private {
+            // The plaintext never exists with looser permissions, even briefly.
+            options.mode(if executable { 0o700 } else { 0o600 });
+        }
     }
     let mut file = options.open(&tmp).map_err(|e| io_error(&tmp, e))?;
     std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|e| io_error(&tmp, e))?;
+    if let Some(permissions) = permissions.as_ref().filter(|_| private) {
+        file.set_permissions(permissions.clone())
+            .map_err(|e| io_error(&tmp, e))?;
+    }
+    file.sync_all().map_err(|e| io_error(&tmp, e))?;
     drop(file);
     if !private {
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions()).map_err(|e| io_error(&tmp, e))?;
+        let permissions = permissions.or_else(|| {
+            if symlink_target.is_none() {
+                std::fs::metadata(path).ok().map(|meta| meta.permissions())
+            } else {
+                None
+            }
+        });
+        if let Some(permissions) = permissions {
+            #[cfg(unix)]
+            let permissions = if symlink_target.is_some() {
+                use std::os::unix::fs::PermissionsExt;
+                // A new file cannot inherit special bits from the link target.
+                std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+            } else {
+                permissions
+            };
+            std::fs::set_permissions(&tmp, permissions).map_err(|e| io_error(&tmp, e))?;
         }
     }
     #[cfg(unix)]
@@ -983,12 +2697,408 @@ fn write_file(
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode | exec))
             .map_err(|e| io_error(&tmp, e))?;
     }
+    if let Some(change) = staged {
+        change.ready()?;
+        interrupt_sync("before-file-rename");
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+        if staged.is_none() {
+            let _ = std::fs::remove_file(&tmp);
+        }
         io_error(path, e)
+    })?;
+    if staged.is_some() {
+        interrupt_sync("after-file-rename");
+    }
+    Ok(match symlink_target {
+        Some(target) => Written::ReplacedSymlink { target },
+        None => Written::File,
     })
 }
 
 fn io_error(path: &Path, e: std::io::Error) -> MusterError {
     MusterError::Operational(format!("{}: {e}", path.display()))
+}
+
+/// Remove the directories above `path` that are left empty, stopping below a
+/// root in `keep` (and never removing a root's direct child, like `~/.gemini`).
+fn remove_empty_parents(path: &Path, keep: &[PathBuf]) {
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if keep.iter().any(|k| k == current || k == parent) {
+            break;
+        }
+        // Fails (and stops) as soon as a directory still holds anything.
+        if std::fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = Some(parent);
+    }
+}
+
+fn is_valid_skill(
+    name: &str,
+    files: &BTreeMap<String, String>,
+    ctx: &mut Context,
+    skill_dir: &Path,
+) -> bool {
+    let Some(skill_md) = files.get("SKILL.md") else {
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Warning,
+                "skill_invalid",
+                format!("skill `{name}` has no SKILL.md; skipped"),
+            )
+            .with_path(skill_dir.display().to_string()),
+        );
+        return false;
+    };
+
+    if !has_valid_frontmatter(skill_md) {
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Warning,
+                "skill_invalid",
+                format!(
+                    "skill `{name}` SKILL.md must have YAML frontmatter with non-empty `name` and `description`; skipped"
+                ),
+            )
+            .with_path(skill_dir.join("SKILL.md").display().to_string()),
+        );
+        return false;
+    }
+
+    true
+}
+
+fn has_valid_frontmatter(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("---") {
+        return false;
+    }
+    let after_start = &trimmed[3..];
+    let after_newline = if let Some(rest) = after_start.strip_prefix("\r\n") {
+        rest
+    } else if let Some(rest) = after_start.strip_prefix('\n') {
+        rest
+    } else {
+        return false;
+    };
+
+    let Some(end_idx) = after_newline.find("\n---") else {
+        return false;
+    };
+    let fm_block = &after_newline[..end_idx];
+
+    let mut has_name = false;
+    let mut has_desc = false;
+
+    for line in fm_block.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once(':') {
+            let key = key.trim();
+            let val = val.trim().trim_matches(|c| c == '\'' || c == '"').trim();
+            if !val.is_empty() {
+                if key == "name" {
+                    has_name = true;
+                } else if key == "description" {
+                    has_desc = true;
+                }
+            }
+        }
+    }
+
+    has_name && has_desc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::config::Permissions;
+
+    fn merged_with(permissions: Option<Permissions>) -> layer::Merged {
+        let mut merged = layer::merge(&[]);
+        merged.agents.permissions = permissions;
+        merged
+    }
+
+    fn allow(rules: &[&str]) -> Option<Permissions> {
+        Some(Permissions {
+            allow: rules.iter().map(|r| (*r).to_string()).collect(),
+            ask: Vec::new(),
+            deny: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn new_adapter_declares_shared_project_instructions_without_engine_changes() {
+        let mut adapter = adapters::codex::ADAPTER;
+        adapter.id = "future-agent";
+        let adapter = Box::leak(Box::new(adapter));
+        let instructions =
+            adapter.instruction_text(Some("canonical"), Some("private overlay"), true, 2);
+        assert_eq!(instructions.as_deref(), Some("canonical"));
+        let desired = Desired {
+            config_dir: Path::new("/config"),
+            agents: &Default::default(),
+            ai_providers: &Default::default(),
+            mcp: &Default::default(),
+            instructions: instructions.as_deref(),
+            secrets: &Default::default(),
+            access: &Default::default(),
+            skills: &Default::default(),
+            subagents: &Default::default(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            home: dir.path().into(),
+            xdg_config: dir.path().join("config"),
+        };
+        let (entries, diagnostics) = plan_adapter(
+            adapter,
+            &desired,
+            &roots,
+            &Target::Project(dir.path().to_path_buf()),
+            &|_| None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(diagnostics.is_empty());
+        let file = entries
+            .iter()
+            .find(|e| e.path == dir.path().join("AGENTS.md"))
+            .unwrap();
+        assert_eq!(file.agents, vec!["future-agent"]);
+        assert!(file.after.as_ref().unwrap().contains("canonical"));
+        assert!(!file.after.as_ref().unwrap().contains("private overlay"));
+    }
+
+    #[test]
+    fn project_permission_expansions_require_approval() {
+        let claude = adapters::find("claude").unwrap();
+        let project = Target::Project(PathBuf::from("/tmp/repo"));
+
+        // A project that grants itself rules must ask first.
+        let merged = merged_with(allow(&["Bash", "Edit"]));
+        let (asks, approved) = approvals(&[claude], &merged, Approved::default(), &project, &[]);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].kind, "permissions");
+        assert_eq!(asks[0].detail, "Bash, Edit");
+
+        // Once approved, the same rules do not ask again.
+        let (asks, approved) = approvals(&[claude], &merged, approved, &project, &[]);
+        assert!(
+            asks.is_empty(),
+            "{:?}",
+            asks.iter().map(|a| &a.detail).collect::<Vec<_>>()
+        );
+
+        // Expanding asks for the new rule only.
+        let merged = merged_with(allow(&["Bash", "Edit", "*"]));
+        let (asks, approved) = approvals(&[claude], &merged, approved, &project, &[]);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].detail, "*");
+
+        // Narrowing never asks.
+        let merged = merged_with(allow(&["Edit"]));
+        let (asks, _) = approvals(&[claude], &merged, approved, &project, &[]);
+        assert!(asks.is_empty());
+
+        // The user's own (global) configuration is not gated.
+        let merged = merged_with(allow(&["Bash"]));
+        let (asks, _) = approvals(
+            &[claude],
+            &merged,
+            Approved::default(),
+            &Target::Global,
+            &[],
+        );
+        assert!(asks.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn check_symlinks_rejects_traversal_and_symlinked_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        // `..` components escape the project.
+        let escape = root.join("..").join("evil");
+        assert!(check_symlinks(&escape, Some(&root)).is_err());
+        let escape = root.join("a").join("..").join("..").join("evil");
+        assert!(check_symlinks(&escape, Some(&root)).is_err());
+        // A path outside the project is refused.
+        assert!(check_symlinks(&dir.path().join("other"), Some(&root)).is_err());
+        // A symlinked parent directory is refused.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".claude")).unwrap();
+        assert!(check_symlinks(&root.join(".claude").join("x"), Some(&root)).is_err());
+        assert!(write_file(
+            &root.join(".claude").join("x"),
+            "d",
+            false,
+            false,
+            Some(&root)
+        )
+        .is_err());
+        assert!(!outside.join("x").exists());
+        // A plain nested path is fine.
+        assert!(check_symlinks(&root.join("ok").join("x"), Some(&root)).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_in_user_scope_replaces_a_symlink_and_leaves_its_target_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("AGENTS.md");
+        std::fs::write(&target, "dotfiles copy\n").unwrap();
+        let link = dir.path().join("CLAUDE.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let outcome = write_file(&link, "managed\n", false, false, None).unwrap();
+
+        assert_eq!(
+            outcome,
+            Written::ReplacedSymlink {
+                target: target.clone()
+            }
+        );
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_file(), "the link became a regular file");
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "managed\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "dotfiles copy\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_reports_a_plain_write_when_the_destination_is_not_a_symlink() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("CLAUDE.md");
+
+        assert_eq!(
+            write_file(&file, "managed\n", false, false, None).unwrap(),
+            Written::File
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "managed\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_in_a_project_still_refuses_a_symlink_destination() {
+        let project = tempfile::TempDir::new().unwrap();
+        let victim = project.path().join("victim");
+        std::fs::write(&victim, "keep\n").unwrap();
+        let link = project.path().join("CLAUDE.md");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let err = write_file(&link, "{}", false, false, Some(project.path())).unwrap_err();
+
+        assert!(matches!(err, MusterError::Security(_)), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert_eq!(std::fs::read_link(&link).unwrap(), victim);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_refuses_a_symlinked_directory_inside_a_project() {
+        let project = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), project.path().join(".claude")).unwrap();
+        let file = project.path().join(".claude/settings.json");
+
+        let err = write_file(&file, "{}", false, false, Some(project.path())).unwrap_err();
+        assert!(matches!(err, MusterError::Security(_)), "{err}");
+        assert!(!outside.path().join("settings.json").exists());
+
+        // User scope is not confined: a symlinked dotfiles directory is fine.
+        write_file(&file, "{}", false, false, None).unwrap();
+        assert!(outside.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn prune_keeps_a_created_skill_the_user_edited() {
+        let path = PathBuf::from("/home/u/.claude/skills/pdf/SKILL.md");
+        let record = Record {
+            agent: "claude".into(),
+            target: "global".into(),
+            format: FileFormat::Text,
+            owned: ownership::owned_keys(FileFormat::Text, "original\n"),
+            private: false,
+            created: true,
+            executable: false,
+            contents: "original\n".into(),
+        };
+
+        let (entry, diag) = unmanaged_entry("claude", &path, Some("original\n".into()), &record);
+        assert_eq!(entry.unwrap().after, None, "an untouched file is removed");
+        assert!(diag.is_none());
+
+        let (entry, diag) = unmanaged_entry("claude", &path, Some("my notes\n".into()), &record);
+        let entry = entry.unwrap();
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("my notes\n"),
+            "an edited file is kept"
+        );
+        assert_eq!(entry.action(), Action::Unchanged);
+        assert!(!entry.managed);
+        assert_eq!(diag.unwrap().code, "orphaned_modified_file");
+    }
+
+    #[test]
+    fn unmanaged_entry_leaves_preexisting_text_file_untouched() {
+        let path = PathBuf::from("/home/u/.claude/skills/pdf/SKILL.md");
+        let record = Record {
+            agent: "claude".into(),
+            target: "global".into(),
+            format: FileFormat::Text,
+            owned: ownership::owned_keys(FileFormat::Text, "original\n"),
+            private: false,
+            created: false,
+            executable: false,
+            contents: "original\n".into(),
+        };
+
+        let (entry, diag) = unmanaged_entry("claude", &path, Some("original\n".into()), &record);
+        let entry = entry.unwrap();
+        assert_eq!(
+            entry.after.as_deref(),
+            Some("original\n"),
+            "a text file Muster did not create is kept untouched"
+        );
+        assert_eq!(entry.action(), Action::Unchanged);
+        assert!(!entry.managed);
+        assert!(diag.is_none());
+    }
+
+    #[test]
+    fn structured_agent_configs_are_always_private() {
+        assert!(is_agent_config(FileFormat::Json));
+        assert!(is_agent_config(FileFormat::Toml));
+        assert!(is_agent_config(FileFormat::Yaml));
+        assert!(!is_agent_config(FileFormat::Markdown));
+        assert!(!is_agent_config(FileFormat::Text));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_write_tightens_a_loose_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = dir.path().join("settings.json");
+        std::fs::write(&cfg, "{}").unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_file(&cfg, "{\"a\":1}", true, false, None).unwrap();
+        let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

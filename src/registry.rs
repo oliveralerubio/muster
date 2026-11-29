@@ -4,12 +4,14 @@
 //! Subcommands use dotted names (e.g. `secret.add`).
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::context::Context;
 use crate::errors::MusterError;
+use crate::secrets::SecretValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,6 +20,9 @@ pub enum ParamKind {
     Bool,
     Int,
     List,
+    /// A secret value: never in argv, `cli_line`, audit, envelopes or Debug.
+    /// Adapters fill it out of band (CLI stdin, web body); see [`Params::set_secret`].
+    Secret,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -42,13 +47,63 @@ pub struct CommandSpec {
     pub handler: fn(&mut Context, &Params) -> Result<Value, MusterError>,
 }
 
+/// Fleet access is the default; only explicitly listed local account operations
+/// may run without consulting or recovering fleet state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CommandScope {
+    Fleet,
+    LocalAccount,
+}
+
+impl CommandSpec {
+    pub fn scope(&self) -> CommandScope {
+        match self.name {
+            "cloud.status"
+            | "cloud.unlink"
+            | "cloud.login"
+            | "cloud.logout"
+            | "cloud.workspaces"
+            | "cloud.export"
+            | "cloud.proposals"
+            | "cloud.proposals.resolve" => CommandScope::LocalAccount,
+            _ => CommandScope::Fleet,
+        }
+    }
+}
+
 /// Typed accessor over parsed command parameters.
 #[derive(Debug, Default, Clone)]
 pub struct Params {
     values: HashMap<String, Value>,
+    /// Out-of-band secret input: not serialisable, redacted by `Debug`, and
+    /// consumed at most once so the plaintext leaves this slot as soon as used.
+    secret: SecretSlot,
+}
+
+#[derive(Default, Clone)]
+struct SecretSlot(Arc<Mutex<Option<SecretValue>>>);
+
+impl std::fmt::Debug for SecretSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 impl Params {
+    /// Hand the adapter-supplied secret to the command (web body, tests).
+    pub fn set_secret(&mut self, value: SecretValue) {
+        *self.secret.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+    }
+
+    /// Take the secret supplied by the adapter, if any (single use).
+    pub fn take_secret(&self) -> Option<SecretValue> {
+        self.secret
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     pub fn set(&mut self, name: impl Into<String>, value: Value) {
         self.values.insert(name.into(), value);
     }
@@ -83,29 +138,70 @@ impl Params {
 
 /// Every command Muster knows. Register new commands here.
 pub static COMMANDS: &[CommandSpec] = &[
+    crate::commands::cloud::LINK,
+    crate::commands::cloud::WORKSPACES,
+    crate::commands::cloud::LOGIN,
+    crate::commands::cloud::LOGOUT,
+    crate::commands::cloud::EXPORT,
+    crate::commands::cloud::STATUS,
+    crate::commands::cloud::UNLINK,
+    crate::commands::cloud::PROPOSALS,
+    crate::commands::cloud::PROPOSALS_RESOLVE,
+    crate::commands::provider::LIST,
+    crate::commands::provider::ADD,
+    crate::commands::provider::RM,
+    crate::commands::provider::LOGIN,
+    crate::commands::provider::USE,
     crate::commands::agents::SPEC,
     crate::commands::agents::APPLY_SPEC,
     crate::commands::agents::INSTALL_SPEC,
     crate::commands::init::SPEC,
     crate::commands::schema::SPEC,
     crate::commands::status::SPEC,
+    crate::commands::why::SPEC,
     crate::commands::sync::SPEC,
     crate::commands::plan::SPEC,
+    crate::commands::effective::SPEC,
     crate::commands::plan::ROLLBACK_SPEC,
     crate::commands::enroll::SPEC,
+    crate::commands::join::SPEC,
     crate::commands::approve::SPEC,
+    crate::commands::reject::SPEC,
     crate::commands::revoke::SPEC,
     crate::commands::machine::LIST,
+    crate::commands::machine::ADD,
     crate::commands::machine::ASSIGN,
+    crate::commands::machine::SYNC,
     crate::commands::machine::RM,
     crate::commands::secret::ADD,
+    crate::commands::secret::PROMPT,
     crate::commands::secret::LIST,
+    crate::commands::secret::ALLOW,
     crate::commands::secret::ROTATE,
     crate::commands::secret::RM,
     crate::commands::secret::GET,
+    crate::commands::secret::RUN,
     crate::commands::secret::CHECK,
+    crate::commands::secret::REQUESTS,
+    crate::commands::secret::APPROVE,
+    crate::commands::secret::DENY,
+    crate::commands::secret::LEASES,
+    crate::commands::secret::REVOKE,
+    crate::commands::skill::LIST,
+    crate::commands::skill::ADD,
+    crate::commands::skill::CHECK,
+    crate::commands::skill::IMPORT,
+    crate::commands::skill::AUTO_UPDATE,
+    crate::commands::skill::CUSTOMIZE,
+    crate::commands::skill::PIN,
+    crate::commands::skill::UPDATE,
+    crate::commands::skill::RM,
+    crate::commands::skill::FILE_GET,
+    crate::commands::skill::FILE_SET,
+    crate::commands::skill::FILES_LIST,
     crate::commands::member::ADD,
     crate::commands::member::APPROVE,
+    crate::commands::member::REJECT,
     crate::commands::member::LIST,
     crate::commands::member::ROLE_SPEC,
     crate::commands::member::PROFILE,
@@ -114,10 +210,16 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::group::LIST,
     crate::commands::group::GRANT,
     crate::commands::group::REVOKE,
+    crate::commands::group::REKEY,
     crate::commands::profile::LIST,
     crate::commands::profile::SHOW,
     crate::commands::profile::SET,
     crate::commands::profile::RM,
+    crate::commands::mcp_server::LIST,
+    crate::commands::mcp_server::ADD,
+    crate::commands::mcp_server::RM,
+    crate::commands::mcp_server::BUILTIN,
+    crate::commands::mcp_server::REVEAL,
     crate::commands::schedule::ENABLE,
     crate::commands::schedule::DISABLE,
     crate::commands::schedule::STATUS,
@@ -130,7 +232,15 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::proposal::CREATE,
     crate::commands::proposal::ACCEPT,
     crate::commands::proposal::LIST,
+    crate::commands::toggle::ENABLE,
+    crate::commands::toggle::DISABLE,
     crate::mcp::SPEC,
+    crate::commands::usage::SPEC,
+    crate::commands::trust::SHOW,
+    crate::commands::trust::RESIGN,
+    crate::commands::trust::COSIGN,
+    crate::commands::trust::CHECKPOINT,
+    crate::commands::history::SPEC,
 ];
 
 pub fn find(name: &str) -> Option<&'static CommandSpec> {
@@ -140,4 +250,24 @@ pub fn find(name: &str) -> Option<&'static CommandSpec> {
 /// Machine-readable command list (`muster schema`, MCP, web).
 pub fn commands_json() -> Value {
     serde_json::to_value(COMMANDS).expect("commands serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_slot_is_redacted_in_debug_and_single_use() {
+        let mut params = Params::default();
+        params.set_secret(SecretValue::new("registry-unit-secret".into()));
+        assert!(!format!("{params:?}").contains("registry-unit-secret"));
+        assert_eq!(
+            params
+                .take_secret()
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("registry-unit-secret")
+        );
+        assert!(params.take_secret().is_none());
+    }
 }

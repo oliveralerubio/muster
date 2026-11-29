@@ -17,6 +17,20 @@ pub const SPEC: CommandSpec = CommandSpec {
     about: "Pull/push the config repo, then apply the desired state (backup, generation)",
     params: &[
         ParamSpec {
+            name: "expect-state",
+            about: "Payload SHA-256 (from `muster trust show` on a trusted machine) of the one fleet state this machine may take as its origin when it pins a fleet for the first time",
+            kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "expect-signer",
+            about: "Full public key (musterpk1...) or full 256-bit fingerprint (SHA256:<64 hex>) the fleet signer must have when this machine pins the fleet for the first time",
+            kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
             name: "remote",
             about: "Set the git remote URL of the config repo (joins an existing fleet)",
             kind: ParamKind::String,
@@ -44,14 +58,169 @@ pub const SPEC: CommandSpec = CommandSpec {
 };
 
 fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    let _lock = if ctx.dry_run {
+        None
+    } else {
+        std::fs::create_dir_all(&ctx.state_dir).map_err(sync_io)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
+            .open(ctx.state_dir.join("sync.lock"))
+            .map_err(sync_io)?;
+        match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                ctx.diag(Diagnostic::new(
+                    Severity::Info,
+                    "sync_skipped_locked",
+                    "another sync is running",
+                ));
+                return Ok(json!({"skipped": "locked", "applied": false}));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(sync_io(e)),
+        }
+    };
+    let result = sync(ctx, params);
+    if !ctx.dry_run {
+        let outcome = match &result {
+            Ok(_) if !ctx.failed() => "ok",
+            Err(MusterError::Conflict(_)) => "conflict",
+            Err(e) if e.to_string().contains("conflict with") => "conflict",
+            _ => "error",
+        };
+        let pending_approvals = result
+            .as_ref()
+            .ok()
+            .map(|r| r["approvals"].clone())
+            .filter(|value| value.is_array())
+            .unwrap_or_else(|| json!([]));
+        let approval_needed = !ctx.yes
+            && !ctx.is_tty
+            && pending_approvals
+                .as_array()
+                .is_some_and(|items| !items.is_empty());
+        let status = json!({
+            "ts": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
+            "result": outcome,
+            "approval_needed": approval_needed,
+            "pending_approvals": if approval_needed { pending_approvals } else { json!([]) },
+            "applied": result.as_ref().ok().and_then(|r| r["applied"].as_bool()).unwrap_or(false),
+        });
+        let pending = ctx.state_dir.join("sync-status.json.partial");
+        std::fs::write(&pending, status.to_string()).map_err(sync_io)?;
+        std::fs::rename(pending, ctx.state_dir.join("sync-status.json")).map_err(sync_io)?;
+    }
+    // Text mode summarizes; sync-status.json above still records the full JSON
+    // result (including `applied`), so the panel and `status` stay accurate.
+    result.map(|r| {
+        if ctx.format == crate::output::Format::Text {
+            Value::String(format_text(&r))
+        } else {
+            r
+        }
+    })
+}
+
+fn sync_io(e: std::io::Error) -> MusterError {
+    MusterError::Operational(format!("sync state: {e}"))
+}
+
+/// Whether this machine's identity is enrolled in the manifest on disk
+/// (after a join pull, that manifest is the fleet's).
+fn enrolled(ctx: &Context) -> bool {
+    let Ok(manifest) = Manifest::load(&ctx.config_dir) else {
+        return false;
+    };
+    crate::identity::Identity::load(&ctx.state_dir)
+        .map(|identity| {
+            manifest
+                .machines
+                .values()
+                .any(|m| m.recipient == identity.recipient())
+        })
+        .unwrap_or(false)
+}
+
+/// First pull of a fleet into a machine with no config yet (`sync --remote
+/// <url> --pull` and `join`): creates the repo, pulls `--remote` and verifies
+/// the pulled fleet state like any pull (ADR-0005: the signer must be named
+/// with `--expect-signer` / `--expect-state` or confirmed on a terminal; a
+/// refusal discards what was pulled). Returns the transport report.
+pub(crate) fn join_pull(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    git::init_repo(&ctx.config_dir)?;
+    let (joined, _) = transport(ctx, params, false)?;
+    if !ctx.config_dir.join(crate::manifest::FILE_NAME).exists() {
+        return Err(MusterError::Operational(
+            "the remote has no Muster config yet; run `muster init` on the first machine and `muster sync --push`".into(),
+        ));
+    }
+    Ok(joined)
+}
+
+/// The lock file remains in place: unlinking it would allow a second inode
+/// to be locked while a waiting process still owns the first one.
+fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    // A merge, rebase or cherry-pick the user left unfinished in the config
+    // repo (or an index with conflicts) stops the sync before it commits,
+    // changes the remote, pulls, pushes or applies anything: committing would
+    // conclude the operation and applying would install conflicted files.
+    git::ensure_no_pending_operation(&ctx.config_dir)?;
+    // A machine with no config yet can join a fleet with `--remote <url> --pull`:
+    // it only fetches the repo. Nothing is applied until it is enrolled, since
+    // it cannot read the fleet's secrets before that.
+    let joining = !ctx.dry_run
+        && params.get_string("remote").is_some()
+        && params.get_bool("pull")
+        && !ctx.config_dir.join(crate::manifest::FILE_NAME).exists();
+    if joining {
+        let joined = join_pull(ctx, params)?;
+        return Ok(json!({"joined": true, "applied": false, "transport": joined}));
+    }
     Manifest::load(&ctx.config_dir)?;
     let target = target(params)?;
-    let transport = if ctx.dry_run {
-        Value::Null
+    let (transport, skills_updated) = if ctx.dry_run {
+        (Value::Null, Vec::new())
     } else {
-        transport(ctx, params)?
+        transport(ctx, params, true)?
     };
+    // A machine that just joined a fleet it is not enrolled in downloads the
+    // history but applies nothing (same rule as the Git remote join path):
+    // it proposes its enrollment first.
+    if transport.get("pulled").and_then(Value::as_str) == Some("joined") && !enrolled(ctx) {
+        return Ok(json!({
+            "joined": true,
+            "applied": false,
+            "transport": transport,
+            "skills_updated": skills_updated,
+        }));
+    }
+    // A governance change is waiting for admin co-signatures: the pull above
+    // may bring them, but nothing is applied from the unaccepted state.
+    if ctx.governance_pending {
+        return Ok(json!({
+            "applied": false,
+            "governance_pending": true,
+            "transport": transport,
+            "skills_updated": skills_updated,
+        }));
+    }
     let global = target == engine::Target::Global;
+    // Apply-receipt provenance is established BEFORE the plan, from the
+    // exact accepted revision's verified signed fleet state (read from that
+    // commit and covered by the pin): a receipt attests the applied accepted
+    // revision with clean configuration — never the worktree's latest state
+    // or a later HEAD.
+    let receipt_provenance = if global
+        && !ctx.dry_run
+        && crate::cloud_client::CloudLink::load(&ctx.state_dir)?.is_some()
+    {
+        crate::receipts::accepted_provenance(ctx)?
+    } else {
+        None
+    };
+    engine::recover(ctx)?;
     let plan = engine::plan(
         ctx,
         &Options {
@@ -61,22 +230,162 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     )?;
     let mut result = engine::apply(ctx, plan)?;
     if global {
-        crate::team::record_applied(ctx, &result)?;
+        // Freeze the signed receipt BEFORE `team::record_applied` commits
+        // bookkeeping: the receipt attests the applied accepted revision,
+        // never the bookkeeping commit.
+        if let Some(provenance) = &receipt_provenance {
+            crate::receipts::freeze_applied_receipt(ctx, provenance, &result)?;
+        }
+        let recorded = crate::team::record_applied(ctx, &result)?;
+        if recorded && transport["pushed"] == true {
+            if let Some(link) = crate::cloud_client::CloudLink::load(&ctx.state_dir)? {
+                crate::sync_transport::push(ctx, &link)?;
+            } else {
+                git::push(&ctx.config_dir)?;
+            }
+        }
+        if !ctx.dry_run && !params.get_bool("pull") && !params.get_bool("push") {
+            let fleet = crate::commands::machine::sync_fleet_after_local_sync(ctx)?;
+            if !fleet.is_null() {
+                result["fleet"] = fleet;
+            }
+        }
     }
     result["transport"] = transport;
+    result["skills_updated"] = Value::Array(skills_updated);
     Ok(result)
 }
 
+/// `muster sync --format text`: a concise summary. The full per-file diffs
+/// stay in the JSON result; text mode reports what happened, not every hunk.
+fn format_text(result: &Value) -> String {
+    let mut text = String::new();
+    if result["joined"] == Value::Bool(true) {
+        text.push_str("Joined the fleet's config repo; nothing applied yet. Run `muster enroll` to request joining.\n");
+        return text;
+    }
+    if let Some(transport) = result["transport"].as_object() {
+        let pulled = transport.get("pulled").and_then(Value::as_str);
+        let pushed = transport.get("pushed").and_then(Value::as_bool);
+        match (pulled, pushed) {
+            (Some(p), Some(true)) => text.push_str(&format!("Transport: pulled {p}, pushed.\n")),
+            (Some(p), _) => text.push_str(&format!("Transport: pulled {p}.\n")),
+            (None, Some(true)) => text.push_str("Transport: pushed.\n"),
+            (None, Some(false)) if transport.contains_key("held") => text.push_str(&format!(
+                "Transport: held by Cloud as proposal {}.\n",
+                transport["held"]["proposal_id"].as_str().unwrap_or("?")
+            )),
+            _ => {}
+        }
+    }
+    if result["governance_pending"] == Value::Bool(true) {
+        text.push_str(
+            "A governance change is waiting for admin co-signatures; nothing was applied. An \
+             admin completes it with `muster trust cosign`.\n",
+        );
+        return text;
+    }
+    if result["applied"] == Value::Bool(true) {
+        text.push_str(&format!(
+            "Applied generation {}: {} change(s).\n",
+            result["generation"].as_u64().unwrap_or_default(),
+            result["changes"].as_u64().unwrap_or_default()
+        ));
+        if let Some(agents) = result["agents"].as_array() {
+            let mut lines = Vec::new();
+            for agent in agents {
+                let changed_files = agent["files"]
+                    .as_array()
+                    .map(|files| {
+                        files
+                            .iter()
+                            .filter(|f| f["changed"] == Value::Bool(true))
+                            .count()
+                    })
+                    .unwrap_or_default();
+                if changed_files > 0 {
+                    lines.push(format!(
+                        "{}: {} file(s) {}",
+                        agent["id"].as_str().unwrap_or("?"),
+                        changed_files,
+                        agent["status"].as_str().unwrap_or("?"),
+                    ));
+                }
+            }
+            if !lines.is_empty() {
+                text.push_str(&format!("  {}\n", lines.join(", ")));
+            }
+        }
+    } else {
+        text.push_str("Nothing to apply; already converged.\n");
+    }
+    if let Some(approvals) = result["approvals"].as_array().filter(|a| !a.is_empty()) {
+        text.push_str(&format!(
+            "Approvals pending: {} (run `muster sync` in a terminal to review them).\n",
+            approvals.len()
+        ));
+    }
+    if let Some(updated) = result["skills_updated"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        let names = updated.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+        text.push_str(&format!("Skills updated: {}.\n", names.join(", ")));
+    }
+    text
+}
+
 /// Commit local config changes and exchange them with the remote. Skipped
-/// when the repo has no remote and no transport flag was given.
-fn transport(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+/// when the repo has no remote and no transport flag was given. With
+/// `auto_update`, subscribed skills are updated unattended (when the manifest
+/// opts in) after pulling and before pushing, so the same run publishes and
+/// applies them. Returns the transport report and the updated skill names.
+fn transport(
+    ctx: &mut Context,
+    params: &Params,
+    auto_update: bool,
+) -> Result<(Value, Vec<Value>), MusterError> {
     let (only_pull, only_push) = (params.get_bool("pull"), params.get_bool("push"));
     let remote = params.get_string("remote");
+    let cloud = crate::cloud_client::CloudLink::load(&ctx.state_dir)?;
+    if let Some(link) = cloud {
+        if remote.is_some() {
+            return Err(MusterError::Usage(
+                "--remote cannot be combined with a Cloud link; unlink first".into(),
+            ));
+        }
+        if !only_pull && !only_push {
+            return Err(MusterError::Operational(
+                "Cloud sync needs an explicit --pull (download) or --push (publish)".into(),
+            ));
+        }
+        // Drain queued apply receipts FIRST, while nothing has failed: their
+        // delivery must not depend on pull/push steps that can fail later.
+        // Receipts that cannot be delivered stay queued and visible without
+        // failing this sync.
+        crate::receipts::drain(ctx, &link);
+        let committed = git::commit_if_configured(&ctx.config_dir, "chore(muster): sync")?;
+        if only_push {
+            let mut report = crate::sync_transport::push(ctx, &link)?.report();
+            report["committed"] = json!(committed);
+            return Ok((report, Vec::new()));
+        }
+        let outcome = crate::sync_transport::pull(ctx, &link)?;
+        return Ok((
+            json!({"committed": committed, "pulled": outcome.label(), "pushed": false}),
+            Vec::new(),
+        ));
+    }
     if let Some(url) = remote {
         git::set_remote(&ctx.config_dir, url)?;
     }
     if !(git::has_remote(&ctx.config_dir) || only_pull || only_push) {
-        return Ok(Value::Null);
+        let updated = if auto_update {
+            crate::commands::skill::auto_update_in_sync(ctx)
+        } else {
+            Vec::new()
+        };
+        return Ok((Value::Null, updated));
     }
     let (do_pull, do_push) = match (only_pull, only_push) {
         (false, false) => (true, true),
@@ -86,9 +395,27 @@ fn transport(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let mut pulled = Value::Null;
     if do_pull {
         ctx.progress("Pulling config repo…");
-        pulled = match git::pull(&ctx.config_dir)? {
+        let previous = git::head_commit_opt(&ctx.config_dir);
+        // Snapshot BEFORE the pull: whether the pre-pull pin covered this
+        // machine's own scaffold (documented first join) or a fleet accepted
+        // from elsewhere (antirollback boundary).
+        let own_scaffold_pin = crate::trust::pin_covers_own_scaffold(ctx);
+        let pull_result = git::pull(&ctx.config_dir)?;
+        // Refuse (and undo) a pull that rolls the fleet back, forges its vault or
+        // changes its governance without a valid signature from an authorized signer.
+        let joined = matches!(pull_result, Pulled::Joined { .. });
+        crate::trust::verify_pulled(
+            ctx,
+            previous.as_deref(),
+            joined,
+            params.get_string("remote").is_some(),
+            own_scaffold_pin,
+        )?;
+        pulled = match pull_result {
             Pulled::Empty => json!("remote_empty"),
             Pulled::Updated => json!("updated"),
+            // A repo with no commits had no history to replace or back up.
+            Pulled::Joined { .. } if previous.is_none() => json!("joined"),
             Pulled::Joined { backup } => {
                 ctx.diag(Diagnostic::new(
                     Severity::Warning,
@@ -101,14 +428,22 @@ fn transport(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             }
         };
     }
+    let skills_updated = if auto_update {
+        crate::commands::skill::auto_update_in_sync(ctx)
+    } else {
+        Vec::new()
+    };
     if do_push {
         ctx.progress("Pushing config repo…");
         git::push(&ctx.config_dir)?;
     }
-    Ok(json!({
-        "config_path": ctx.config_dir,
-        "committed": committed,
-        "pulled": pulled,
-        "pushed": do_push,
-    }))
+    Ok((
+        json!({
+            "config_path": ctx.config_dir,
+            "committed": committed,
+            "pulled": pulled,
+            "pushed": do_push,
+        }),
+        skills_updated,
+    ))
 }

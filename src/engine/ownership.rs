@@ -8,7 +8,8 @@
 
 use serde_json::Value;
 
-use crate::adapters::{strip_markdown_block, FileFormat};
+use crate::adapters::{strip_markdown_block, yaml, FileFormat};
+use yaml_rust2::Yaml;
 
 const BLOCK: &str = "block";
 /// Owned key of a whole-file (managed dotfile) record.
@@ -22,25 +23,59 @@ pub fn owned_keys(format: FileFormat, rendered: &str) -> Vec<Vec<String>> {
         FileFormat::Json => match serde_json::from_str::<Value>(rendered) {
             Ok(Value::Object(map)) => map
                 .iter()
-                .flat_map(|(k, v)| match v {
-                    Value::Object(children) => children
-                        .keys()
-                        .map(|c| vec![k.clone(), c.clone()])
-                        .collect::<Vec<_>>(),
-                    _ => vec![vec![k.clone()]],
+                .flat_map(|(k, v)| {
+                    if k == "provider" {
+                        let mut keys = Vec::new();
+                        json_leaf_keys(v, vec![k.clone()], &mut keys);
+                        keys
+                    } else {
+                        match v {
+                            Value::Object(children) => children
+                                .keys()
+                                .map(|c| vec![k.clone(), c.clone()])
+                                .collect::<Vec<_>>(),
+                            _ => vec![vec![k.clone()]],
+                        }
+                    }
                 })
                 .collect(),
             _ => Vec::new(),
         },
+        FileFormat::Yaml => match yaml::mapping(rendered, "YAML") {
+            Ok(map) => map
+                .iter()
+                .flat_map(|(k, v)| {
+                    let Some(k) = k.as_str() else {
+                        return Vec::new();
+                    };
+                    match v {
+                        Yaml::Hash(children) => children
+                            .keys()
+                            .filter_map(|c| c.as_str().map(|c| vec![k.into(), c.into()]))
+                            .collect(),
+                        _ => vec![vec![k.into()]],
+                    }
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        },
         FileFormat::Toml => match rendered.parse::<toml_edit::DocumentMut>() {
             Ok(doc) => doc
                 .iter()
-                .flat_map(|(k, item)| match item.as_table_like() {
-                    Some(t) => t
-                        .iter()
-                        .map(|(c, _)| vec![k.to_string(), c.to_string()])
-                        .collect::<Vec<_>>(),
-                    None => vec![vec![k.to_string()]],
+                .flat_map(|(k, item)| {
+                    if k == "model_providers" {
+                        let mut keys = Vec::new();
+                        toml_leaf_keys(item, vec![k.to_string()], &mut keys);
+                        keys
+                    } else {
+                        match item.as_table_like() {
+                            Some(t) => t
+                                .iter()
+                                .map(|(c, _)| vec![k.to_string(), c.to_string()])
+                                .collect::<Vec<_>>(),
+                            None => vec![vec![k.to_string()]],
+                        }
+                    }
                 })
                 .collect(),
             Err(_) => Vec::new(),
@@ -72,46 +107,99 @@ pub fn prune(format: FileFormat, text: &str, keys: &[Vec<String>]) -> String {
             out.push('\n');
             out
         }
-        FileFormat::Toml => {
-            let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
+        FileFormat::Yaml => {
+            let Ok(mut map) = yaml::mapping(text, "YAML") else {
                 return text.to_string();
             };
+            let mut changed = false;
             for key in keys {
                 match key.as_slice() {
                     [k] => {
-                        doc.remove(k);
+                        changed |= map.remove(&yaml::key(k)).is_some();
                     }
                     [k, child] => {
-                        if let Some(t) = doc.get_mut(k).and_then(|i| i.as_table_like_mut()) {
-                            t.remove(child);
-                            if t.is_empty() {
-                                doc.remove(k);
+                        if let Some(Yaml::Hash(children)) = map.get_mut(&yaml::key(k)) {
+                            changed |= children.remove(&yaml::key(child)).is_some();
+                            if children.is_empty() {
+                                map.remove(&yaml::key(k));
                             }
                         }
                     }
                     _ => {}
                 }
             }
+            if changed {
+                yaml::merge(text, map)
+            } else {
+                text.to_string()
+            }
+        }
+        FileFormat::Toml => {
+            let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
+                return text.to_string();
+            };
+            for key in keys {
+                remove_toml(doc.as_table_mut(), key);
+            }
             doc.to_string()
         }
     }
 }
 
-fn remove_json(map: &mut serde_json::Map<String, Value>, key: &[String]) -> bool {
-    match key {
-        [k] => map.remove(k).is_some(),
-        [k, child] => {
-            let Some(Value::Object(children)) = map.get_mut(k) else {
-                return false;
-            };
-            let removed = children.remove(child).is_some();
-            if children.is_empty() {
-                map.remove(k);
-            }
-            removed
+// Provider entries own only the leaves they emit, not the whole endpoint.
+fn json_leaf_keys(value: &Value, prefix: Vec<String>, out: &mut Vec<Vec<String>>) {
+    if let Value::Object(children) = value {
+        for (key, value) in children {
+            let mut path = prefix.clone();
+            path.push(key.clone());
+            json_leaf_keys(value, path, out);
         }
-        _ => false,
+    } else {
+        out.push(prefix);
     }
+}
+
+fn toml_leaf_keys(item: &toml_edit::Item, prefix: Vec<String>, out: &mut Vec<Vec<String>>) {
+    if let Some(table) = item.as_table_like() {
+        for (key, value) in table.iter() {
+            let mut path = prefix.clone();
+            path.push(key.to_string());
+            toml_leaf_keys(value, path, out);
+        }
+    } else {
+        out.push(prefix);
+    }
+}
+
+fn remove_toml(table: &mut dyn toml_edit::TableLike, key: &[String]) {
+    let Some((head, tail)) = key.split_first() else {
+        return;
+    };
+    if tail.is_empty() {
+        table.remove(head);
+    } else if let Some(children) = table.get_mut(head).and_then(|i| i.as_table_like_mut()) {
+        remove_toml(children, tail);
+        if children.is_empty() {
+            table.remove(head);
+        }
+    }
+}
+
+fn remove_json(map: &mut serde_json::Map<String, Value>, key: &[String]) -> bool {
+    let Some((head, tail)) = key.split_first() else {
+        return false;
+    };
+    if tail.is_empty() {
+        return map.remove(head).is_some();
+    }
+    let Some(Value::Object(children)) = map.get_mut(head) else {
+        return false;
+    };
+    let removed = remove_json(children, tail);
+    if children.is_empty() {
+        map.remove(head);
+    }
+    removed
 }
 
 /// True when nothing but empty structure is left (a file Muster created and
@@ -124,12 +212,23 @@ pub fn is_empty(format: FileFormat, text: &str) -> bool {
             Ok(v) => json_empty(&v),
             Err(_) => text.trim().is_empty(),
         },
+        FileFormat::Yaml => match yaml::mapping(text, "YAML") {
+            Ok(map) => yaml_empty(&Yaml::Hash(map)),
+            Err(_) => text.trim().is_empty(),
+        },
         FileFormat::Toml => match text.parse::<toml_edit::DocumentMut>() {
             Ok(doc) => doc
                 .iter()
                 .all(|(_, item)| item.as_table_like().is_some_and(|t| t.is_empty())),
             Err(_) => text.trim().is_empty(),
         },
+    }
+}
+
+fn yaml_empty(v: &Yaml) -> bool {
+    match v {
+        Yaml::Hash(map) => map.values().all(yaml_empty),
+        _ => false,
     }
 }
 
