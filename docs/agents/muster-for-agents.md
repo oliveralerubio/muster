@@ -340,3 +340,25 @@ plaintext to the model:
 - **Self-declared `--agent`:** As with `secret.get`, `--agent` on the CLI is
   self-declared for policy selection and audit attribution, not cryptographically
   authenticated per process.
+
+## Recovery key during init
+
+Running `muster init --yes` from an agent environment writes the recovery key to a file with permissions 0600 instead of printing it to stdout. Muster detects the caller with the environment variables `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_AGENT`, `PI_CODING_AGENT`, and `AI_AGENT`.
+
+Pass `--recovery-key-file <path>` to choose the file path for any caller, interactive or non-interactive. Muster refuses to overwrite an existing file and exits with code 2. When no flag is given and an agent is detected in non-interactive mode, Muster writes to `<state_dir>/recovery.key`. When no agent is detected and no flag is given, `result.recovery_key` returns the key as before and no file is written.
+
+Result fields when a file is written:
+
+```json
+{
+  "recovery_key": null,
+  "recovery_key_file": "/abs/path/to/recovery.key"
+}
+```
+
+Diagnostics:
+
+- `recovery_key_saved_to_file`: warning emitted by `init` when Muster writes `<state_dir>/recovery.key` for a detected agent. `path` holds the file path. `suggestion` tells the user to move the file offline and delete it.
+- `recovery_key_on_disk`: warning emitted by `doctor` while `<state_dir>/recovery.key` exists. `path` holds the file path. `suggestion` repeats the offline move and delete instruction.
+
+Agents must not read or print the recovery key file. Tell the user the path from `result.recovery_key_file` so they can move it to a password manager or printed copy and delete it from disk.
