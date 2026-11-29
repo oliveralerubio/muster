@@ -168,6 +168,23 @@ fn adds_a_remote_machine_end_to_end_with_muster_already_installed() {
 #[test]
 fn copies_this_binary_when_the_remote_has_no_muster() {
     let fleet = Fleet::new(true);
+    let (out, envelope) = support::json(fleet.add_cmd(&["fakehost", "--name", "bob"]));
+    assert_eq!(out.status.code(), Some(2), "{}", envelope.raw);
+    assert!(!envelope.ok(), "{}", envelope.raw);
+    let [diagnostic] = envelope.diagnostics().as_array().unwrap().as_slice() else {
+        panic!("{}", envelope.raw);
+    };
+    assert_eq!(diagnostic["code"], "approval_required");
+    assert_eq!(diagnostic["severity"], "error");
+    assert!(diagnostic["message"].as_str().unwrap().contains("fakehost"));
+    let hint = diagnostic["suggestion"].as_str().unwrap();
+    assert!(
+        hint.contains("muster machine add") && hint.contains("terminal"),
+        "{hint}"
+    );
+    assert!(!hint.contains("--yes"), "{hint}");
+    assert!(!fleet.log.exists());
+
     let (out, envelope) = support::json(fleet.add_cmd(&["fakehost", "--name", "bob", "--yes"]));
     assert!(out.status.success(), "{}", envelope.raw);
     assert!(fleet.calls().contains("scp "), "{}", fleet.calls());
@@ -393,6 +410,24 @@ fn machine_sync_command_syncs_named_remote_machine_over_ssh() {
     fleet.install_muster_on_bob();
     let (out, envelope) = support::json(fleet.add_cmd(&["fakehost", "--name", "bob", "--yes"]));
     assert!(out.status.success(), "{}", envelope.raw);
+
+    let (out, envelope) = fleet
+        .alice
+        .run_json(&["--format", "json", "machine", "sync", "bob"]);
+    assert_eq!(out.status.code(), Some(2), "{}", envelope.raw);
+    assert!(!envelope.ok(), "{}", envelope.raw);
+    let [diagnostic] = envelope.diagnostics().as_array().unwrap().as_slice() else {
+        panic!("{}", envelope.raw);
+    };
+    assert_eq!(diagnostic["code"], "approval_required");
+    assert_eq!(diagnostic["severity"], "error");
+    assert!(diagnostic["message"].as_str().unwrap().contains("bob"));
+    let hint = diagnostic["suggestion"].as_str().unwrap();
+    assert!(
+        hint.contains("muster sync") && hint.contains("target machine"),
+        "{hint}"
+    );
+    assert!(!hint.contains("--yes"), "{hint}");
 
     let mut manifest =
         std::fs::read_to_string(fleet.alice.config_dir().join("muster.toml")).unwrap();

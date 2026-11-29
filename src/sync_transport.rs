@@ -827,6 +827,13 @@ fn checkout(
                     "user.email=muster@localhost",
                 ]);
             }
+            if let Some(journal) = journal {
+                let rebasing = PullJournal {
+                    rebasing: true,
+                    ..journal.clone()
+                };
+                write_journal(&ctx.state_dir, &rebasing).map_err(|e| e.to_string())?;
+            }
             args.extend(["rebase", "--quiet"]);
             if superseded.is_some() {
                 // The commit that held only the request stays, empty: the
@@ -1179,12 +1186,16 @@ const PULL_JOURNAL: &str = "pull-journal.json";
 /// Everything needed to undo a history-changing pull: the repository it ran
 /// on, the HEAD and pin it started from and the untracked files that existed
 /// before it.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PullJournal {
     config_dir: std::path::PathBuf,
     previous: Option<String>,
     pin: Option<crate::fleet_state::TrustAnchor>,
     untracked: Vec<String>,
+    /// Set just before the pull runs its own `git rebase` onto [`PULL_REF`]:
+    /// a rebase left stopped with this set is the pull's, not the user's.
+    #[serde(default)]
+    rebasing: bool,
 }
 
 fn journal_path(state_dir: &Path) -> std::path::PathBuf {
@@ -1214,11 +1225,16 @@ fn begin_journal(ctx: &Context, previous: Option<&str>) -> Result<PullJournal, M
         previous: previous.map(str::to_owned),
         pin: crate::fleet_state::TrustAnchor::load(&ctx.state_dir)?,
         untracked: untracked(&ctx.config_dir)?,
+        rebasing: false,
     };
-    let bytes = serde_json::to_vec_pretty(&journal)
-        .map_err(|_| failure("cannot record the pull journal"))?;
-    crate::vault::write_atomic(&journal_path(&ctx.state_dir), &bytes)?;
+    write_journal(&ctx.state_dir, &journal)?;
     Ok(journal)
+}
+
+fn write_journal(state_dir: &Path, journal: &PullJournal) -> Result<(), MusterError> {
+    let bytes = serde_json::to_vec_pretty(journal)
+        .map_err(|_| failure("cannot record the pull journal"))?;
+    crate::vault::write_atomic(&journal_path(state_dir), &bytes)
 }
 
 fn end_journal(state_dir: &Path) {
@@ -1258,6 +1274,28 @@ fn roll_back(state_dir: &Path, journal: &PullJournal) -> Result<(), MusterError>
     Ok(())
 }
 
+/// The unfinished Git operation in `dir` that is the user's, if any. A
+/// stopped rebase onto [`PULL_REF`], when the journal says the pull was
+/// `rebasing`, is the one the interrupted pull left behind; the rollback
+/// cancels it, so it is not reported.
+fn user_git_operation(
+    dir: &Path,
+    rebasing: bool,
+) -> Result<Option<crate::git::PendingOperation>, MusterError> {
+    let Some(pending) = crate::git::pending_operation(dir)? else {
+        return Ok(None);
+    };
+    let pull_tip = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "--verify", "--quiet", PULL_REF])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    let own = rebasing && pending.rebase_onto.is_some() && pending.rebase_onto == pull_tip;
+    Ok((!own).then_some(pending))
+}
+
 /// Whether a history-changing pull was interrupted (its journal remains).
 pub fn pull_interrupted(state_dir: &Path) -> bool {
     journal_path(state_dir).exists()
@@ -1274,6 +1312,10 @@ pub enum PullRecovery {
     /// The journal could not be used (unreadable, or its repository or
     /// commit is gone); it was set aside under the given name.
     SetAside(String),
+    /// The user has a Git operation of their own in progress in the
+    /// repository (described by `operation`): the rollback would discard
+    /// it, so the journal was set aside under `aside` instead.
+    LeftToUser { aside: String, operation: String },
 }
 
 /// Rolls an interrupted pull back to the history and pin it started from,
@@ -1310,6 +1352,25 @@ pub fn recover_interrupted_pull(state_dir: &Path) -> Result<PullRecovery, Muster
         }
         return Ok(PullRecovery::SetAside(aside));
     };
+    // The rollback runs `git rebase --abort` and `git reset --hard`: it
+    // would discard a merge, rebase or cherry-pick the user started since,
+    // and, once they finish it, the commit that concludes it. The user has
+    // taken the repository over from the interrupted pull, so the journal
+    // is set aside (renamed, never deleted) and the repository is verified
+    // as it is. Only the rebase this pull ran itself is still cancelled.
+    if let Some(pending) = user_git_operation(&journal.config_dir, journal.rebasing)? {
+        let stamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let aside = format!("pull-journal.unusable-{stamp}.json");
+        std::fs::rename(&path, path.with_file_name(&aside))
+            .map_err(|_| failure("cannot set the pull journal aside"))?;
+        if let Some(cloud) = path.parent() {
+            prune_unusable_journals(cloud, &aside);
+        }
+        return Ok(PullRecovery::LeftToUser {
+            aside,
+            operation: pending.message(&journal.config_dir),
+        });
+    }
     roll_back(state_dir, &journal)?;
     Ok(PullRecovery::RolledBack(journal.config_dir))
 }

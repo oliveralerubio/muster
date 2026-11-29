@@ -24,8 +24,8 @@ use crate::manifest::{self, Manifest, SkillRemote};
 use crate::output::{Diagnostic, Severity};
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
 use crate::skills::lifecycle::{
-    self, read_upstream, CheckFinding, CheckReport, CheckTarget, UpdateDiagnostic, UpdatePlan,
-    UpdateSelection, UpstreamSkill,
+    self, read_upstream, read_upstream_metadata, CheckFinding, CheckReport, CheckTarget,
+    UpdateDiagnostic, UpdatePlan, UpdateSelection, UpstreamSkill,
 };
 use crate::skills::lock::{self, LockEntry, SkillsLock};
 use crate::skills::upstream::{
@@ -63,11 +63,11 @@ pub const LIST: CommandSpec = CommandSpec {
 
 pub const ADD: CommandSpec = CommandSpec {
     name: "skill.add",
-    about: "Scaffold an own skill, or subscribe to a git repository of skills with --url",
+    about: "Scaffold an own skill, or subscribe to a git repository (owner/repo, owner/repo@skill, or --url)",
     params: &[
         param(
             "name",
-            "Name of a new own skill (omit with --url)",
+            "Name of a new own skill, or GitHub shorthand (owner/repo or owner/repo@skill)",
             ParamKind::String,
             false,
             true,
@@ -81,7 +81,7 @@ pub const ADD: CommandSpec = CommandSpec {
         ),
         param(
             "url",
-            "Git URL of an external skills repository to subscribe to",
+            "Git URL or owner/repo shorthand of an external skills repository to subscribe to",
             ParamKind::String,
             false,
             false,
@@ -111,6 +111,13 @@ pub const ADD: CommandSpec = CommandSpec {
             "source-name",
             "Id of the source in muster.toml and skills.lock (default: from the URL)",
             ParamKind::String,
+            false,
+            false,
+        ),
+        param(
+            "list",
+            "List available skills in the remote repository without installing anything",
+            ParamKind::Bool,
             false,
             false,
         ),
@@ -796,22 +803,215 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
 // add
 // ---------------------------------------------------------------------------
 
-fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
-    let manifest = Manifest::load(&ctx.config_dir)?;
-    let actor = admin(ctx, &manifest)?;
-    match params.get_string("url") {
-        Some(url) => {
-            if params.get_string("name").is_some() {
-                return Err(MusterError::Usage(
-                    "pass either a skill name (own skill) or --url (subscription), not both; \
-                     use --include to pick skills of the source"
-                        .into(),
-                ));
-            }
-            let fetcher = GitFetcher::from_env()?;
-            add_remote(ctx, params, &manifest, actor.as_ref(), url, &fetcher)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteTarget {
+    url: String,
+    inline_skill: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AddTarget {
+    Local,
+    Remote(RemoteTarget),
+}
+
+fn is_valid_github_ident(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with('-')
+        && segment != "."
+        && segment != ".."
+        && !segment.contains("..")
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Parse `owner/repo` or `owner/repo@skill` into a GitHub HTTPS git URL and
+/// optional inline skill selection. Rejects leading `-`, `..`, whitespace,
+/// schemes, extra path segments, and invalid skill names.
+fn parse_github_shorthand(raw: &str) -> Result<RemoteTarget, MusterError> {
+    let invalid = |why: &str| {
+        MusterError::Usage(format!(
+            "invalid GitHub shorthand '{raw}': {why} (expected owner/repo or owner/repo@skill; use --url for full git URLs)"
+        ))
+    };
+    if raw.is_empty() {
+        return Err(invalid("value is empty"));
+    }
+    if raw.starts_with('-') {
+        return Err(invalid("must not start with '-'"));
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(invalid("must not contain whitespace or control characters"));
+    }
+    if raw.contains(':') {
+        return Err(invalid("schemes and SSH URLs are not shorthand"));
+    }
+    let (repo_part, inline_skill) = match raw.split_once('@') {
+        Some((left, skill)) => {
+            let valid = validate_skill_name(skill).map_err(|_| {
+                invalid(&format!(
+                    "invalid skill name '{skill}' after '@' (use lowercase letters, digits and '-')"
+                ))
+            })?;
+            (left, Some(valid))
         }
-        None => add_local(ctx, params, &manifest, actor.as_ref()),
+        None => (raw, None),
+    };
+    let mut parts = repo_part.split('/');
+    let (Some(owner), Some(raw_repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(invalid("must have exactly two segments owner/repo"));
+    };
+    let repo = raw_repo
+        .strip_suffix(".git")
+        .filter(|r| !r.is_empty())
+        .unwrap_or(raw_repo);
+    if !is_valid_github_ident(owner) || !is_valid_github_ident(repo) {
+        return Err(invalid(
+            "owner and repo must use letters, digits, '.', '_' or '-' without '..' or leading '-'",
+        ));
+    }
+    Ok(RemoteTarget {
+        url: format!("https://github.com/{owner}/{repo}.git"),
+        inline_skill,
+    })
+}
+
+/// Normalize `--url`: keep full git URLs (`https://`, `http://`, `ssh://`,
+/// `file://`, `git@host:owner/repo`) and absolute local paths untouched, and
+/// expand `owner/repo[@skill]` shorthand.
+fn resolve_url_param(raw: &str) -> Result<RemoteTarget, MusterError> {
+    if raw.is_empty() {
+        return Err(MusterError::Usage("url must not be empty".into()));
+    }
+    if raw.starts_with('-') {
+        return Err(MusterError::Usage(format!(
+            "invalid url '{raw}': must not start with '-'"
+        )));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(MusterError::Usage(
+            "url must not contain control characters".into(),
+        ));
+    }
+    if raw.contains("://") || raw.contains(':') || raw.starts_with('/') {
+        return Ok(RemoteTarget {
+            url: raw.to_string(),
+            inline_skill: None,
+        });
+    }
+    parse_github_shorthand(raw)
+}
+
+fn resolve_add_target(params: &Params) -> Result<AddTarget, MusterError> {
+    match (params.get_string("name"), params.get_string("url")) {
+        (Some(_), Some(_)) => Err(MusterError::Usage(
+            "pass either a skill name/shorthand or --url, not both; \
+             use --include to pick skills of the source"
+                .into(),
+        )),
+        (None, Some(url)) => Ok(AddTarget::Remote(resolve_url_param(url)?)),
+        (Some(pos), None) => {
+            if pos.contains('/') || pos.contains('@') {
+                Ok(AddTarget::Remote(parse_github_shorthand(pos)?))
+            } else {
+                Ok(AddTarget::Local)
+            }
+        }
+        (None, None) => Err(MusterError::Usage(
+            "pass a skill name, owner/repo shorthand, or --url to subscribe to a repository".into(),
+        )),
+    }
+}
+
+struct PreviewTempDir(PathBuf);
+
+impl PreviewTempDir {
+    fn new() -> Result<Self, MusterError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = base.join(format!("muster-skill-preview-{pid}-{nanos}-{seq}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(MusterError::Operational(format!(
+                        "cannot create preview dir {}: {e}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Err(MusterError::Operational(
+            "cannot create unique temporary preview directory".into(),
+        ))
+    }
+}
+
+impl Drop for PreviewTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    if params.get_bool("list") {
+        // Preview uses an isolated temporary checkout so it never mutates or
+        // races with the shared skill-sources cache used by installs/updates.
+        let tmp = PreviewTempDir::new()?;
+        let fetcher = GitFetcher {
+            cache_dir: tmp.0.clone(),
+        };
+        return add_with(ctx, params, &fetcher);
+    }
+    let fetcher = GitFetcher::from_env()?;
+    add_with(ctx, params, &fetcher)
+}
+
+fn add_with(
+    ctx: &mut Context,
+    params: &Params,
+    fetcher: &dyn UpstreamFetcher,
+) -> Result<Value, MusterError> {
+    let list_only = params.get_bool("list");
+    let target = resolve_add_target(params)?;
+    match (target, list_only) {
+        (AddTarget::Local, true) => Err(MusterError::Usage(
+            "--list only works with a remote repository (pass owner/repo or --url)".into(),
+        )),
+        (AddTarget::Remote(remote_target), true) => {
+            list_remote(ctx, params, &remote_target, fetcher)
+        }
+        (AddTarget::Local, false) => {
+            let manifest = Manifest::load(&ctx.config_dir)?;
+            let actor = admin(ctx, &manifest)?;
+            add_local(ctx, params, &manifest, actor.as_ref())
+        }
+        (AddTarget::Remote(remote_target), false) => {
+            let manifest = Manifest::load(&ctx.config_dir)?;
+            let actor = admin(ctx, &manifest)?;
+            add_remote(
+                ctx,
+                params,
+                &manifest,
+                actor.as_ref(),
+                &remote_target,
+                fetcher,
+            )
+        }
     }
 }
 
@@ -981,6 +1181,44 @@ fn import_problem(name: &str, files: &BTreeMap<String, String>) -> Option<String
         )),
         _ => Some("SKILL.md needs frontmatter with a name and a description".into()),
     }
+}
+
+/// Best-effort skill counts for `GET /api/onboarding`: whether any managed
+/// skill exists in the config repo and how many unmanaged skills exist on disk.
+pub(crate) fn onboarding_skill_stats(
+    config_dir: &Path,
+    state_dir: &Path,
+    manifest: &Manifest,
+) -> (bool, usize) {
+    let source = manifest
+        .agents
+        .as_ref()
+        .and_then(|a| a.skills.as_ref())
+        .map(|s| s.source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SOURCE);
+    let dir = relative(source, "agents.skills.source")
+        .map(|rel| config_dir.join(rel))
+        .unwrap_or_else(|_| config_dir.join(DEFAULT_SOURCE));
+    let disk = disk_skills(&dir).unwrap_or_default();
+    let lock = SkillsLock::load(config_dir).unwrap_or_default();
+    let names: BTreeSet<String> = disk
+        .keys()
+        .cloned()
+        .chain(lock.skills.into_iter().map(|e| e.name))
+        .collect();
+    let has_managed = !names.is_empty();
+    let managed: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let layers = crate::engine::layer::global_layers(
+        config_dir,
+        manifest,
+        crate::machine::load_name(state_dir).as_deref(),
+    );
+    let merged = crate::engine::layer::merge(&layers);
+    let unmanaged_count = find_on_disk(config_dir, &merged.agents, &managed)
+        .map(|found| found.len())
+        .unwrap_or(0);
+    (has_managed, unmanaged_count)
 }
 
 /// Unmanaged skills for the dashboard: one entry per name, listing every
@@ -1188,7 +1426,7 @@ fn same_url(a: &str, b: &str) -> bool {
 fn same_path(a: Option<&str>, b: Option<&str>) -> bool {
     let norm = |p: Option<&str>| {
         p.map(|p| p.trim_matches('/').to_string())
-            .filter(|p| !p.is_empty())
+            .filter(|p| !p.is_empty() && p != ".")
     };
     norm(a) == norm(b)
 }
@@ -1575,57 +1813,98 @@ fn import(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     Ok(result_for(imported, skipped, false))
 }
 
-/// Default source id: the last URL segment without `.git`, as a valid name.
-fn source_name_from_url(url: &str) -> String {
-    let last = url
-        .trim_end_matches('/')
-        .rsplit(['/', ':'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches(".git");
-    let mut name: String = last
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    name = name.trim_matches('-').to_string();
-    if name.is_empty() {
-        "upstream".into()
+fn strip_git_suffix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".git") {
+        &s[..bytes.len() - 4]
     } else {
-        name
+        s
     }
 }
 
-fn add_remote(
-    ctx: &mut Context,
+fn is_generic_fs_root(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "tmp" | "var" | "home" | "root" | "users" | "mnt" | "opt" | "srv" | "private"
+    )
+}
+
+/// Default source id from a git URL or shorthand: `<owner>-<repo>` (or full
+/// namespace path for multi-level git hosts like GitLab subgroups) normalized
+/// to a valid source name, preventing collisions like `anthropics/skills` vs
+/// `mattpocock/skills`.
+fn source_name_from_url(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "upstream".into();
+    }
+    let is_local_path = trimmed.starts_with("file://") || trimmed.starts_with('/');
+    let path = if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest.strip_prefix("localhost/").unwrap_or(rest)
+    } else if let Some((_, rest)) = trimmed.split_once("://") {
+        match rest.split_once('/') {
+            Some((_, path)) => path,
+            None => "",
+        }
+    } else if let Some((_, rest)) = trimmed.split_once(':') {
+        rest
+    } else {
+        trimmed
+    };
+
+    let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return "upstream".into();
+    }
+    let last_raw = segments.pop().unwrap_or("");
+    let repo = slugify(strip_git_suffix(last_raw));
+
+    if !is_local_path {
+        let mut parts: Vec<String> = segments
+            .into_iter()
+            .map(slugify)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !repo.is_empty() {
+            parts.push(repo);
+        }
+        return if parts.is_empty() {
+            "upstream".into()
+        } else {
+            parts.join("-")
+        };
+    }
+
+    let owner = segments.pop().and_then(|parent| {
+        let only_generic_roots =
+            is_generic_fs_root(parent) && segments.iter().all(|s| is_generic_fs_root(s));
+        if only_generic_roots {
+            None
+        } else {
+            let s = slugify(parent);
+            (!s.is_empty()).then_some(s)
+        }
+    });
+
+    match (owner, repo.is_empty()) {
+        (Some(o), false) => format!("{o}-{repo}"),
+        (None, false) => repo,
+        (Some(o), true) => o,
+        (None, true) => "upstream".into(),
+    }
+}
+
+fn build_remote_request(
     params: &Params,
-    manifest: &Manifest,
-    actor: Option<&team::Actor>,
-    url: &str,
-    fetcher: &dyn UpstreamFetcher,
-) -> Result<Value, MusterError> {
+    target: &RemoteTarget,
+) -> Result<(SkillRemote, Option<String>), MusterError> {
     let source_name = match params.get_string("source-name") {
         Some(name) => validate_skill_name(name)
             .map_err(|_| MusterError::Usage(format!("invalid source name '{name}'")))?,
-        None => source_name_from_url(url),
+        None => source_name_from_url(&target.url),
     };
-    if remotes(manifest).iter().any(|r| r.name == source_name) {
-        return Err(MusterError::Usage(format!(
-            "skill source '{source_name}' is already subscribed; pass --source-name to add another"
-        )));
-    }
-    if source_name == lock::LOCAL {
-        return Err(MusterError::Usage(
-            "'local' is reserved for own skills".into(),
-        ));
-    }
-    let path = params.get_string("path").map(str::to_owned);
-    if let Some(p) = &path {
+    let explicit_path = params.get_string("path").map(str::to_owned);
+    if let Some(p) = &explicit_path {
         relative(p, "--path")?;
     }
     let mut include: Vec<String> = Vec::new();
@@ -1637,30 +1916,144 @@ fn add_remote(
             }
         }
     }
-    let remote = SkillRemote {
-        name: source_name.clone(),
-        url: url.to_string(),
-        git_ref: params.get_string("ref").map(str::to_owned),
-        path,
-        include,
-    };
-    if let Some(reference) = &remote.git_ref {
+    if let Some(inline) = &target.inline_skill {
+        if !include.is_empty() {
+            return Err(MusterError::Usage(
+                "cannot combine '@skill' shorthand with --include; pass one or the other".into(),
+            ));
+        }
+        include.push(inline.clone());
+    }
+    let git_ref = params.get_string("ref").map(str::to_owned);
+    if let Some(reference) = &git_ref {
         crate::adapters::config::validate_git_ref(reference).map_err(MusterError::Usage)?;
     }
+    let remote = SkillRemote {
+        name: source_name,
+        url: target.url.clone(),
+        git_ref,
+        path: explicit_path.clone(),
+        include,
+    };
+    Ok((remote, explicit_path))
+}
 
-    let checkout = fetcher.fetch(&remote)?;
-    let available = checkout.skill_names(&remote)?;
+fn no_skills_error(source_name: &str, explicit_path: Option<&str>) -> MusterError {
+    match explicit_path {
+        Some(p) => MusterError::Usage(format!("source '{source_name}' has no skills under {p}")),
+        None => MusterError::Usage(format!(
+            "source '{source_name}' has no skills under its root (also checked skills/, .agents/skills/, .claude/skills/, and root SKILL.md)"
+        )),
+    }
+}
+
+fn fetch_and_discover(
+    ctx: &mut Context,
+    remote: &mut SkillRemote,
+    explicit_path: Option<&str>,
+    fetcher: &dyn UpstreamFetcher,
+) -> Result<(Checkout, Vec<String>), MusterError> {
+    let checkout = fetcher.fetch(remote)?;
+    let discovered = checkout.discover_skills(remote)?;
+    if !discovered.alternatives.is_empty() {
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Info,
+                "skill_path_selected",
+                format!(
+                    "multiple skill directories found in source '{}'; using '{}' (also found: {})",
+                    remote.name,
+                    discovered.path.as_deref().unwrap_or("."),
+                    discovered.alternatives.join(", "),
+                ),
+            )
+            .with_suggestion("pass --path <dir> to select a different directory"),
+        );
+    }
+    remote.path = discovered.path;
+    let available = discovered.names;
     let wanted: Vec<String> = if remote.include.is_empty() {
         available.clone()
     } else {
+        if available.is_empty() {
+            return Err(no_skills_error(&remote.name, explicit_path));
+        }
         if let Some(missing) = remote.include.iter().find(|n| !available.contains(n)) {
             return Err(MusterError::Usage(format!(
-                "skill '{missing}' is not in source '{source_name}' (available: {})",
+                "skill '{missing}' is not in source '{}' (available: {})",
+                remote.name,
                 available.join(", ")
             )));
         }
         remote.include.clone()
     };
+    Ok((checkout, wanted))
+}
+
+fn list_remote(
+    ctx: &mut Context,
+    params: &Params,
+    target: &RemoteTarget,
+    fetcher: &dyn UpstreamFetcher,
+) -> Result<Value, MusterError> {
+    let (mut remote, explicit_path) = build_remote_request(params, target)?;
+    let (checkout, wanted) =
+        fetch_and_discover(ctx, &mut remote, explicit_path.as_deref(), fetcher)?;
+    let mut listed = Vec::new();
+    for name in &wanted {
+        if validate_skill_name(name).is_err() {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "skill_invalid",
+                format!("upstream skill '{name}' has an invalid name; skipped"),
+            ));
+            continue;
+        }
+        let meta = read_upstream_metadata(&checkout, &remote, name)?.ok_or_else(|| {
+            MusterError::Operational(format!("cannot read upstream skill '{name}'"))
+        })?;
+        listed.push(json!({
+            "name": name,
+            "description": meta.description,
+            "version": meta.version,
+            "deprecated": meta.deprecated,
+        }));
+    }
+    if listed.is_empty() {
+        return Err(no_skills_error(&remote.name, explicit_path.as_deref()));
+    }
+    Ok(json!({
+        "source": remote.name,
+        "url": remote.url,
+        "path": remote.path.as_deref().unwrap_or("."),
+        "commit": checkout.commit,
+        "skills": listed,
+    }))
+}
+
+fn add_remote(
+    ctx: &mut Context,
+    params: &Params,
+    manifest: &Manifest,
+    actor: Option<&team::Actor>,
+    target: &RemoteTarget,
+    fetcher: &dyn UpstreamFetcher,
+) -> Result<Value, MusterError> {
+    let (mut remote, explicit_path) = build_remote_request(params, target)?;
+    let source_name = remote.name.clone();
+    if remotes(manifest).iter().any(|r| r.name == source_name) {
+        return Err(MusterError::Usage(format!(
+            "skill source '{source_name}' is already subscribed; pass --source-name to add another"
+        )));
+    }
+    if source_name == lock::LOCAL {
+        return Err(MusterError::Usage(
+            "'local' is reserved for own skills".into(),
+        ));
+    }
+
+    let (checkout, wanted) =
+        fetch_and_discover(ctx, &mut remote, explicit_path.as_deref(), fetcher)?;
     let (dir, _) = skills_dir(ctx, manifest)?;
     let mut lock = SkillsLock::load(&ctx.config_dir)?;
     let mut vendored = Vec::new();
@@ -1684,14 +2077,12 @@ fn add_remote(
         vendored.push((name.clone(), skill));
     }
     if vendored.is_empty() {
-        return Err(MusterError::Usage(format!(
-            "source '{source_name}' has no skills under {}",
-            remote.path.as_deref().unwrap_or("its root")
-        )));
+        return Err(no_skills_error(&source_name, explicit_path.as_deref()));
     }
     let result = json!({
         "source": source_name,
-        "url": url,
+        "url": remote.url,
+        "path": remote.path.as_deref().unwrap_or("."),
         "commit": checkout.commit,
         "skills": vendored.iter().map(|(n, s)| json!({ "name": n, "version": s.version })).collect::<Vec<_>>(),
     });
@@ -2348,14 +2739,233 @@ mod tests {
     fn source_name_defaults_from_url() {
         assert_eq!(
             source_name_from_url("https://github.com/anthropics/skills.git"),
-            "skills"
+            "anthropics-skills"
+        );
+        assert_eq!(
+            source_name_from_url("https://github.com/mattpocock/skills"),
+            "mattpocock-skills"
         );
         assert_eq!(
             source_name_from_url("git@github.com:org/My_Skills"),
-            "my-skills"
+            "org-my-skills"
+        );
+        assert_eq!(
+            source_name_from_url("ssh://git@github.com/vercel-labs/agent-skills.git"),
+            "vercel-labs-agent-skills"
+        );
+        assert_eq!(
+            source_name_from_url("https://gitlab.com/org-a/team/skills.git"),
+            "org-a-team-skills"
+        );
+        assert_eq!(
+            source_name_from_url("https://gitlab.com/org-b/team/skills.git"),
+            "org-b-team-skills"
+        );
+        assert_eq!(
+            source_name_from_url("anthropics/skills"),
+            "anthropics-skills"
+        );
+        assert_eq!(
+            source_name_from_url("file:///tmp/work/org-a/skills"),
+            "org-a-skills"
+        );
+        assert_eq!(
+            source_name_from_url("file:///tmp/work/org-b/skills"),
+            "org-b-skills"
         );
         assert_eq!(source_name_from_url("file:///tmp/.tmpAbC"), "tmpabc");
+        assert_eq!(source_name_from_url("file:///tmp/caféabc"), "caf-abc");
+        assert_eq!(source_name_from_url("file:///tmp/café.GIT"), "caf");
+        assert_eq!(
+            source_name_from_url("/tmp/upstream/local-skill-repo"),
+            "upstream-local-skill-repo"
+        );
+        assert_eq!(
+            source_name_from_url("https://example.com/skills.git"),
+            "skills"
+        );
         assert_eq!(source_name_from_url(""), "upstream");
+    }
+
+    #[test]
+    fn parse_github_shorthand_expands_valid_inputs_and_rejects_unsafe_ones() {
+        assert_eq!(
+            parse_github_shorthand("anthropics/skills").unwrap(),
+            RemoteTarget {
+                url: "https://github.com/anthropics/skills.git".into(),
+                inline_skill: None,
+            }
+        );
+        assert_eq!(
+            parse_github_shorthand("owner/repo.git").unwrap(),
+            RemoteTarget {
+                url: "https://github.com/owner/repo.git".into(),
+                inline_skill: None,
+            }
+        );
+        assert_eq!(
+            parse_github_shorthand("owner/repo@pdf").unwrap(),
+            RemoteTarget {
+                url: "https://github.com/owner/repo.git".into(),
+                inline_skill: Some("pdf".into()),
+            }
+        );
+        assert_eq!(
+            parse_github_shorthand("My_Org.1/Agent_Skills@my-skill-2").unwrap(),
+            RemoteTarget {
+                url: "https://github.com/My_Org.1/Agent_Skills.git".into(),
+                inline_skill: Some("my-skill-2".into()),
+            }
+        );
+
+        for bad in [
+            "",
+            "plain",
+            "../evil",
+            "owner/../evil",
+            "./repo",
+            "-flag/repo",
+            "owner/-repo",
+            "owner/repo@../bad",
+            "owner/repo@-bad",
+            "owner/repo@",
+            "owner/repo@BadUpper",
+            "a/b/c",
+            "owner/repo with space",
+            "https://github.com/owner/repo",
+            "git@github.com:owner/repo",
+            "file:///tmp/repo",
+            "only@skill",
+        ] {
+            let err = parse_github_shorthand(bad).unwrap_err();
+            assert!(
+                matches!(err, MusterError::Usage(_)),
+                "{bad:?} must be rejected as usage error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_url_param_preserves_full_urls_and_normalizes_shorthand() {
+        assert_eq!(
+            resolve_url_param("owner/repo").unwrap(),
+            RemoteTarget {
+                url: "https://github.com/owner/repo.git".into(),
+                inline_skill: None,
+            }
+        );
+        assert_eq!(
+            resolve_url_param("owner/repo@skill").unwrap(),
+            RemoteTarget {
+                url: "https://github.com/owner/repo.git".into(),
+                inline_skill: Some("skill".into()),
+            }
+        );
+        for full in [
+            "https://github.com/anthropics/skills.git",
+            "http://example.com/skills.git",
+            "ssh://git@github.com/anthropics/skills.git",
+            "git@github.com:anthropics/skills.git",
+            "file:///tmp/my-repo",
+            "/tmp/upstream/local-skill-repo",
+        ] {
+            assert_eq!(
+                resolve_url_param(full).unwrap(),
+                RemoteTarget {
+                    url: full.into(),
+                    inline_skill: None,
+                }
+            );
+        }
+        for bad in ["", "-flag/repo", "--upload-pack=evil", "../evil", "a/b/c"] {
+            assert!(resolve_url_param(bad).is_err(), "{bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn shorthand_at_skill_dry_run_expands_url_and_include_without_network() {
+        use std::sync::Mutex;
+
+        struct RecordingFetcher {
+            seen: Mutex<Vec<SkillRemote>>,
+            checkout_dir: PathBuf,
+        }
+
+        impl UpstreamFetcher for RecordingFetcher {
+            fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
+                self.seen.lock().unwrap().push(remote.clone());
+                Ok(Checkout {
+                    dir: self.checkout_dir.clone(),
+                    commit: "deadbeef123456".into(),
+                })
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_dir = tmp.path().join("config");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(config_dir.join("muster.toml"), "version = 1\n").unwrap();
+
+        let repo_dir = tmp.path().join("fake-checkout");
+        let skill_dir = repo_dir.join("skills/skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: skill\ndescription: A skill\nversion: 1.0.0\n---\nBody\n",
+        )
+        .unwrap();
+
+        let fetcher = RecordingFetcher {
+            seen: Mutex::new(Vec::new()),
+            checkout_dir: repo_dir,
+        };
+
+        let mut ctx = Context::new(crate::context::Globals {
+            config: Some(config_dir.clone()),
+            dry_run: true,
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap();
+        ctx.state_dir = state_dir;
+        ctx.is_tty = false;
+
+        let mut params = Params::default();
+        params.set("name", Value::from("owner/repo@skill"));
+        let result = add_with(&mut ctx, &params, &fetcher).unwrap();
+
+        let seen = fetcher.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "owner-repo");
+        assert_eq!(seen[0].url, "https://github.com/owner/repo.git");
+        assert_eq!(seen[0].include, vec!["skill".to_string()]);
+
+        assert_eq!(result["source"], "owner-repo");
+        assert_eq!(result["url"], "https://github.com/owner/repo.git");
+        assert_eq!(result["path"], "skills");
+        assert_eq!(result["skills"][0]["name"], "skill");
+        assert!(!config_dir.join("skills/skill").exists());
+        assert!(!config_dir.join("skills.lock").exists());
+
+        // Combining @skill with --include is rejected.
+        let mut conflict = Params::default();
+        conflict.set("name", Value::from("owner/repo@skill"));
+        conflict.set("include", json!(["other"]));
+        let err = add_with(&mut ctx, &conflict, &fetcher).unwrap_err();
+        assert!(matches!(err, MusterError::Usage(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_temp_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PreviewTempDir::new().unwrap();
+        let mode = std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "preview temp dir must be 0700, got {mode:o}");
+        let path = dir.0.clone();
+        drop(dir);
+        assert!(!path.exists());
     }
 
     #[test]

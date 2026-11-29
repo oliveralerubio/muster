@@ -467,12 +467,14 @@ fn run_cosign(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> 
             check_content: true,
         },
     )
-    .map_err(|e| match e {
-        MusterError::Security(m) => MusterError::Security(format!(
-            "refusing to co-sign: the working tree does not match the proposed fleet state \
-             ({m})"
-        )),
-        other => other,
+    .map_err(|e| {
+        e.map_source(|source| match source {
+            MusterError::Security(m) => MusterError::Security(format!(
+                "refusing to co-sign: the working tree does not match the proposed fleet state \
+                 ({m})"
+            )),
+            other => other,
+        })
     })?;
     // Show the operator the exact governance diff vs their pinned baseline,
     // and which vault groups changed (names only, never values).

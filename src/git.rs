@@ -1,7 +1,7 @@
 //! Thin wrapper over the `git` binary for the config repo (commit, remote,
 //! push, pull). Git is the spec's only external dependency.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::errors::MusterError;
@@ -26,12 +26,184 @@ pub fn is_repo(dir: &Path) -> bool {
     dir.join(".git").exists()
 }
 
+/// A Git operation the user started in the config repo and has not finished,
+/// or an index that still holds conflicts. While one exists, muster must not
+/// stage, commit, pull, push or apply: `git add -A` would mark the conflicts
+/// as resolved and a commit or rebase would conclude or discard the
+/// operation for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOperation {
+    /// The operation in progress, e.g. "a merge"; `None` when only the index
+    /// has conflicts (for instance after a conflicting `git stash pop`).
+    pub operation: Option<&'static str>,
+    /// How the user finishes or cancels it with Git.
+    pub finish: &'static str,
+    /// Paths with unmerged index entries.
+    pub unmerged: Vec<String>,
+    /// For a stopped rebase, the commit it replays onto (its `onto` file).
+    pub rebase_onto: Option<String>,
+}
+
+impl PendingOperation {
+    pub fn message(&self, dir: &Path) -> String {
+        let conflicts = if self.unmerged.is_empty() {
+            String::new()
+        } else {
+            format!(" with unresolved conflicts in {}", self.unmerged.join(", "))
+        };
+        let what = match self.operation {
+            Some(operation) => format!("has {operation} in progress{conflicts}"),
+            None => format!("has an index{conflicts}"),
+        };
+        format!(
+            "the config repo at {} {what}; muster left it untouched. {}, then run `muster sync` again",
+            dir.display(),
+            self.finish
+        )
+    }
+}
+
+/// Git state files that mark an unfinished operation, checked in this order.
+/// Each name is resolved with [`git_path`], so linked worktrees and a
+/// relocated `GIT_DIR` are covered.
+const OPERATION_MARKERS: [(&str, &str, &str); 6] = [
+    (
+        "rebase-merge",
+        "a rebase",
+        "Finish it with `git rebase --continue` or cancel it with `git rebase --abort`",
+    ),
+    (
+        "rebase-apply",
+        "a rebase",
+        "Finish it with `git rebase --continue` or cancel it with `git rebase --abort`",
+    ),
+    (
+        "MERGE_HEAD",
+        "a merge",
+        "Resolve the files, `git add` them and run `git commit`, or cancel with `git merge --abort`",
+    ),
+    (
+        "CHERRY_PICK_HEAD",
+        "a cherry-pick",
+        "Finish it with `git cherry-pick --continue` or cancel it with `git cherry-pick --abort`",
+    ),
+    (
+        "REVERT_HEAD",
+        "a revert",
+        "Finish it with `git revert --continue` or cancel it with `git revert --abort`",
+    ),
+    (
+        "sequencer",
+        "a cherry-pick or revert sequence",
+        "Finish it with `git cherry-pick --continue` (or `git revert --continue`), or cancel it with `--abort`",
+    ),
+];
+
+/// The unfinished Git operation or index conflict in `dir`, if any. Asks Git
+/// itself: unmerged index entries via `git ls-files --unmerged`, and the
+/// operation via its state files at their real paths.
+pub fn pending_operation(dir: &Path) -> Result<Option<PendingOperation>, MusterError> {
+    if !is_repo(dir) {
+        return Ok(None);
+    }
+    let listed = run(dir, &["ls-files", "--unmerged", "-z"])?;
+    if !listed.status.success() {
+        return Err(MusterError::Operational(format!(
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&listed.stderr).trim()
+        )));
+    }
+    let mut unmerged: Vec<String> = Vec::new();
+    // Each record is "<mode> <object> <stage>\t<path>".
+    for record in String::from_utf8_lossy(&listed.stdout).split('\0') {
+        if let Some((_, path)) = record.split_once('\t') {
+            if !unmerged.iter().any(|seen| seen == path) {
+                unmerged.push(path.to_owned());
+            }
+        }
+    }
+    let mut found = None;
+    for marker in &OPERATION_MARKERS {
+        let path = git_path(dir, marker.0)?;
+        if path.exists() {
+            found = Some((marker, path));
+            break;
+        }
+    }
+    // A stopped rebase records the commit it replays onto.
+    let rebase_onto = |state: &Path| {
+        std::fs::read_to_string(state.join("onto"))
+            .ok()
+            .map(|onto| onto.trim().to_owned())
+    };
+    let pending = match found {
+        // `git am` keeps its state in `rebase-apply` too, plus an `applying` file.
+        Some((("rebase-apply", _, _), path)) if path.join("applying").exists() => {
+            Some(PendingOperation {
+                operation: Some("a `git am`"),
+                finish: "Finish it with `git am --continue` or cancel it with `git am --abort`",
+                unmerged,
+                rebase_onto: None,
+            })
+        }
+        Some((&(marker, operation, finish), path)) => Some(PendingOperation {
+            operation: Some(operation),
+            finish,
+            unmerged,
+            rebase_onto: marker
+                .starts_with("rebase-")
+                .then(|| rebase_onto(&path))
+                .flatten(),
+        }),
+        None if !unmerged.is_empty() => Some(PendingOperation {
+            operation: None,
+            finish: "Resolve the files and `git add` them",
+            unmerged,
+            rebase_onto: None,
+        }),
+        None => None,
+    };
+    Ok(pending)
+}
+
+/// Where Git keeps `name` for the repository in `dir`
+/// (`git rev-parse --git-path`): a linked worktree's own git dir, or the
+/// common one for shared files. Git prints the path followed by one newline;
+/// the bytes before it are the path exactly, even with newlines or non-UTF-8
+/// bytes in it. A relative path is relative to `dir`.
+fn git_path(dir: &Path, name: &str) -> Result<PathBuf, MusterError> {
+    let out = run(dir, &["rev-parse", "--git-path", name])?;
+    if !out.status.success() {
+        return Err(MusterError::Operational(format!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let bytes = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+    #[cfg(unix)]
+    let path = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes));
+    #[cfg(not(unix))]
+    let path = PathBuf::from(String::from_utf8_lossy(bytes).into_owned());
+    Ok(dir.join(path))
+}
+
+/// Refuses with a diagnostic naming the operation when the user has an
+/// unfinished Git operation or index conflict in `dir`.
+pub fn ensure_no_pending_operation(dir: &Path) -> Result<(), MusterError> {
+    match pending_operation(dir)? {
+        Some(pending) => Err(MusterError::Operational(pending.message(dir))),
+        None => Ok(()),
+    }
+}
+
 /// Stages everything and commits when the config dir is a git repo with
-/// changes. Returns whether a commit was created.
+/// changes. Returns whether a commit was created. Refuses while the user has
+/// an unfinished Git operation or index conflict ([`pending_operation`]).
 pub fn commit_if_configured(dir: &Path, message: &str) -> Result<bool, MusterError> {
     if !is_repo(dir) {
         return Ok(false);
     }
+    ensure_no_pending_operation(dir)?;
     check(dir, &["add", "-A"])?;
     if run(dir, &["diff", "--cached", "--quiet"])?.status.success() {
         return Ok(false);
@@ -88,9 +260,11 @@ pub fn init_repo(dir: &Path) -> Result<(), MusterError> {
     check(dir, &["symbolic-ref", "HEAD", "refs/heads/main"])
 }
 
-/// Adds or updates the `origin` remote.
+/// Adds or updates the `origin` remote. Like [`push`] and [`pull`], refuses
+/// while the user has an unfinished Git operation ([`pending_operation`]).
 pub fn set_remote(dir: &Path, url: &str) -> Result<(), MusterError> {
     require_repo(dir)?;
+    ensure_no_pending_operation(dir)?;
     if has_remote(dir) {
         check(dir, &["remote", "set-url", REMOTE, url])
     } else {
@@ -101,6 +275,7 @@ pub fn set_remote(dir: &Path, url: &str) -> Result<(), MusterError> {
 /// Pushes the current branch to `origin` (no-op without local commits).
 pub fn push(dir: &Path) -> Result<(), MusterError> {
     require_remote(dir)?;
+    ensure_no_pending_operation(dir)?;
     if !has_commits(dir) {
         return Ok(());
     }
@@ -115,6 +290,7 @@ pub fn push(dir: &Path) -> Result<(), MusterError> {
 /// with its own history is refused by name instead of silently looking empty.
 pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
     require_remote(dir)?;
+    ensure_no_pending_operation(dir)?;
     check(dir, &["fetch", "--quiet", REMOTE])?;
     let branch = current_branch(dir)?;
     let upstream = format!("{REMOTE}/{branch}");

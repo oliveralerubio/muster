@@ -489,7 +489,7 @@ fn select_adapters(
 ) -> Result<Vec<&'static Adapter>, MusterError> {
     if let Some(id) = agent {
         let adapter = adapters::find(id)
-            .ok_or_else(|| MusterError::Usage(format!("unknown agent `{id}`")))?;
+            .ok_or_else(|| adapters::unknown_agent_error(format!("unknown agent `{id}`")))?;
         if !adapter.available() {
             return Err(MusterError::Unavailable(format!(
                 "agent `{id}` is unavailable"
@@ -521,15 +521,16 @@ fn instructions(
         Err(_) => return Ok(Vec::new()),
     };
     let text = String::from_utf8(bytes).map_err(|e| MusterError::Operational(e.to_string()))?;
-    let desired = empty.desired(inputs.config_dir, Some(&text));
     let roots = Roots::from_env()?;
+    let enabled_agents = enabled_adapters(Some(&merged.agents))?.len();
     let mut views: BTreeMap<String, InstructionsView> = BTreeMap::new();
     for &adapter in selected {
-        if merged
-            .agents
-            .skip_instructions
-            .as_ref()
-            .is_some_and(|ids| ids.iter().any(|id| id == adapter.id))
+        if project.is_none()
+            && merged
+                .agents
+                .skip_instructions
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|id| id == adapter.id))
         {
             views.insert(adapter.id.to_owned(), InstructionsView::skipped());
             continue;
@@ -540,7 +541,22 @@ fn instructions(
                 current.insert(file.path, content);
             }
         }
-        let rendered = adapter.render(&desired, &current)?;
+        let overlay =
+            super::read_optional(&path.with_file_name(format!("AGENTS.{}.md", adapter.id)))?;
+        let instructions = adapter.instruction_text(
+            Some(&text),
+            overlay.as_deref(),
+            project.is_some(),
+            enabled_agents,
+        );
+        let desired = empty.desired(inputs.config_dir, instructions.as_deref());
+        let project_overlay = if adapter.shared_project_instructions {
+            None
+        } else {
+            overlay.as_deref()
+        };
+        let rendered =
+            adapter.render_scoped(&desired, &current, project.is_some(), project_overlay)?;
         let files: Vec<_> = rendered
             .files
             .iter()
@@ -586,6 +602,11 @@ fn mcp(
     register_builtin_mcp: bool,
 ) -> Result<Vec<McpItem>, MusterError> {
     let empty = Empty::new();
+    let shared_readers = if project.is_some() {
+        super::shared_project_mcp_readers(&enabled_adapters(Some(&merged.agents))?, selected)
+    } else {
+        Vec::new()
+    };
     let mut items = Vec::new();
     let builtin_name = super::BUILTIN_MCP_NAME;
     let builtin = (register_builtin_mcp
@@ -623,7 +644,10 @@ fn mcp(
             if is_builtin && !adapter.supports(Capability::McpStdio) {
                 continue;
             }
-            if merged.disabled("mcp", name, adapter.id).is_some() {
+            if merged
+                .mcp_disabled(name, adapter, &shared_readers)
+                .is_some()
+            {
                 views.insert(adapter.id.to_owned(), State::Disabled);
                 continue;
             }

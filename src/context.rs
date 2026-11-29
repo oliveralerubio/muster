@@ -131,13 +131,37 @@ impl Context {
     /// Ask before a destructive action. `--yes` approves; without a TTY there is
     /// never a prompt, so the action fails with a usage error (exit 2).
     pub fn confirm(&self, question: &str) -> Result<(), MusterError> {
+        self.confirm_with(question, || {
+            MusterError::Usage(format!(
+                "{question}: confirmation required but no terminal is attached; re-run with --yes"
+            ))
+            .with_diagnostic("confirmation_required", None)
+        })
+    }
+
+    pub(crate) fn confirm_approval(
+        &self,
+        question: &str,
+        suggestion: &str,
+    ) -> Result<(), MusterError> {
+        self.confirm_with(question, || {
+            MusterError::Usage(format!(
+                "{question}: approval required but no terminal is attached"
+            ))
+            .with_diagnostic("approval_required", Some(suggestion.into()))
+        })
+    }
+
+    fn confirm_with(
+        &self,
+        question: &str,
+        without_terminal: impl FnOnce() -> MusterError,
+    ) -> Result<(), MusterError> {
         if self.yes {
             return Ok(());
         }
         if !self.is_tty {
-            return Err(MusterError::Usage(format!(
-                "{question}: confirmation required but no terminal is attached; re-run with --yes"
-            )));
+            return Err(without_terminal());
         }
         eprint!("{question} [y/N] ");
         let _ = std::io::stderr().flush();

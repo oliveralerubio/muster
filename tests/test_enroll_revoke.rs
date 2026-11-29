@@ -848,6 +848,95 @@ fn interrupted_revocation_publication_is_completed_by_the_next_run() {
     assert_eq!(env.raw["result"]["status"], "verified", "{}", env.raw);
 }
 
+/// While the user has a merge in progress in the config repo, an
+/// interrupted revocation waits: no command that changes the fleet runs (a
+/// second revocation would replace its journal). Once the user finishes the
+/// merge, the next command completes the revocation.
+#[test]
+fn interrupted_revocation_waits_for_the_users_merge() {
+    let (alice, bob, _key) = alice_and_bob();
+    add_secret(&alice, "g1/s", "sec1");
+    let out = alice
+        .run_isolated(&["--format", "json", "revoke", "bob", "--yes"])
+        .env("MUSTER_TEST_REVOCATION_FAIL_AFTER", "1")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the injected failure must surface");
+    let journal = alice
+        .path()
+        .join(".local/state/muster/revocation-tx/journal.json");
+    let journal_bytes = fs::read(&journal).expect("the journal survives the crash");
+
+    let config = alice.config_dir();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&config)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@muster.invalid",
+            ])
+            .args(args)
+            .env("HOME", alice.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    // The crash left part of the publication in the working tree; the user
+    // puts it aside and starts a merge of their own.
+    assert!(git(&["stash", "push", "--include-untracked", "--quiet"]).0);
+    assert!(git(&["switch", "--quiet", "-c", "lateral"]).0);
+    fs::write(config.join("notes.txt"), "side\n").unwrap();
+    assert!(git(&["add", "notes.txt"]).0);
+    assert!(git(&["commit", "--quiet", "-m", "side"]).0);
+    assert!(git(&["switch", "--quiet", "main"]).0);
+    fs::write(config.join("notes.txt"), "main\n").unwrap();
+    assert!(git(&["add", "notes.txt"]).0);
+    assert!(git(&["commit", "--quiet", "-m", "main"]).0);
+    assert!(
+        !git(&["merge", "lateral"]).0,
+        "precondition: merge conflict"
+    );
+
+    for args in [
+        &["--format", "json", "revoke", "bob", "--yes"][..],
+        &["--format", "json", "sync", "--yes"][..],
+    ] {
+        let (out, env) = alice.run_json(args);
+        assert!(!out.status.success(), "{args:?}: {}", env.raw);
+        let text = env.raw.to_string();
+        assert!(
+            text.contains("an interrupted revocation waits") && text.contains("a merge"),
+            "{args:?}: {text}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), journal_bytes, "{args:?}");
+    }
+    assert!(git(&["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).0);
+
+    fs::write(config.join("notes.txt"), "resolved\n").unwrap();
+    assert!(git(&["add", "notes.txt"]).0);
+    assert!(git(&["commit", "--quiet", "--no-edit"]).0);
+    let (out, env) = alice.run_json(&["--format", "json", "machine", "list"]);
+    assert!(out.status.success(), "{}", env.raw);
+    assert!(
+        env.raw.to_string().contains("revocation_recovered"),
+        "{}",
+        env.raw
+    );
+    let manifest = Manifest::load(&alice.config_dir()).unwrap();
+    assert!(!manifest.machines.contains_key("bob"));
+    assert!(!bob_reads(&bob, &alice, "native://g1/s"));
+    assert_eq!(
+        fs::read_to_string(config.join("notes.txt")).unwrap(),
+        "resolved\n"
+    );
+}
+
 #[test]
 fn revocation_that_fails_before_the_journal_changes_nothing_and_rerun_completes() {
     let (alice, bob, _key) = alice_and_bob();

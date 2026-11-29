@@ -446,7 +446,7 @@ fn use_provider(ctx: &mut Context, params: &Params) -> Result<Value, MusterError
         .get_string("agent")
         .ok_or_else(|| MusterError::Usage("--agent required".into()))?;
     if crate::adapters::find(agent).is_none() {
-        return Err(MusterError::Usage("unknown agent".into()));
+        return Err(crate::adapters::unknown_agent_error("unknown agent"));
     }
     let mut manifest = Manifest::load(&ctx.config_dir)?;
     let actor = actor(ctx, &manifest)?;

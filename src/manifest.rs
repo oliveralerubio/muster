@@ -404,7 +404,8 @@ impl Manifest {
                 return Err(MusterError::Operational(format!(
                     "not initialized: {} does not exist; run `muster init` (new fleet) or `muster sync --remote <url> --pull` then `muster enroll` (join an existing fleet)",
                     path.display()
-                )))
+                ))
+                .with_diagnostic("not_initialized", Some("muster init".into())))
             }
             Err(e) => return Err(MusterError::Operational(format!("{}: {e}", path.display()))),
         };

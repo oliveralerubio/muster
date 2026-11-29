@@ -60,12 +60,33 @@ const SECURITY_CONSUMING: &[&str] = &[
 /// repo has one (a pin or a `fleet.state.json`), and migrate a legacy repo
 /// when a mutating command runs on an enrolled machine.
 pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), MusterError> {
+    // Commands that diagnose or repair trust are never blocked by the
+    // recoveries below.
+    let exempt =
+        matches!(command, "init" | "uninstall" | "doctor") || command.starts_with("trust.");
     // A revocation interrupted mid-publication is completed (or discarded)
     // before anything reads the repo: no user action needed.
     // Recovery shares the mutation lock: while another command runs, its
     // staged transaction is live, not debris, and is left alone.
+    // It writes and commits in the config repo, so while the user has an
+    // unfinished merge, rebase or cherry-pick there it waits, and commands
+    // that change the fleet (a second revocation would replace its journal)
+    // wait with it.
     if !ctx.dry_run && crate::revocation_tx::pending(&ctx.state_dir) {
-        if let Some(_lock) = crate::lock::try_acquire(&ctx.state_dir)? {
+        if let Some(pending) = crate::git::pending_operation(&ctx.config_dir)? {
+            let message = format!(
+                "an interrupted revocation waits to be completed: {}",
+                pending.message(&ctx.config_dir)
+            );
+            if mutating && !exempt {
+                return Err(MusterError::Operational(message));
+            }
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "revocation_recovery_waiting",
+                message,
+            ));
+        } else if let Some(_lock) = crate::lock::try_acquire(&ctx.state_dir)? {
             if crate::revocation_tx::recover(&ctx.config_dir, &ctx.state_dir)? {
                 ctx.diag(Diagnostic::new(
                     Severity::Warning,
@@ -76,13 +97,12 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
         }
     }
     // Likewise a Cloud pull interrupted while it changed local history is
-    // rolled back to where it started; the next pull redoes it. Commands that
-    // diagnose or repair trust are never blocked by it.
+    // rolled back to where it started; the next pull redoes it. When the
+    // user has started a Git operation of their own since, the rollback is
+    // dropped instead (see `recover_interrupted_pull`).
     if !ctx.dry_run && crate::sync_transport::pull_interrupted(&ctx.state_dir) {
         if let Some(_lock) = crate::lock::try_acquire(&ctx.state_dir)? {
             use crate::sync_transport::PullRecovery;
-            let exempt =
-                matches!(command, "init" | "uninstall" | "doctor") || command.starts_with("trust.");
             match crate::sync_transport::recover_interrupted_pull(&ctx.state_dir) {
                 Ok(PullRecovery::None) => {}
                 Ok(PullRecovery::RolledBack(dir)) => ctx.diag(Diagnostic::new(
@@ -103,6 +123,16 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
                          verified as it is"
                     ),
                 )),
+                Ok(PullRecovery::LeftToUser { aside, operation }) => ctx.diag(Diagnostic::new(
+                    Severity::Warning,
+                    "cloud_pull_left_to_user",
+                    format!(
+                        "an interrupted Cloud pull was not rolled back, because the rollback \
+                         would discard a Git operation started since; its journal was kept as \
+                         {aside} in the Cloud state directory and the repository is verified \
+                         as it is: {operation}"
+                    ),
+                )),
                 Err(e) if exempt => ctx.diag(Diagnostic::new(
                     Severity::Warning,
                     "cloud_pull_journal_unusable",
@@ -111,6 +141,13 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
                 Err(e) => return Err(e),
             }
         }
+    }
+    // `sync` refuses while the user has an unfinished merge, rebase or
+    // cherry-pick (or index conflicts) in the config repo, before the
+    // manifest check below can stop on its conflicted files without naming
+    // it.
+    if command == "sync" {
+        crate::git::ensure_no_pending_operation(&ctx.config_dir)?;
     }
     if command == "init" || command == "uninstall" || command.starts_with("trust.") {
         return Ok(());
@@ -194,12 +231,14 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     let persist = !ctx.dry_run && !joining_cloud_pull;
     let verification = match verify(ctx, &manifest, persist) {
         // `doctor` reports a failed verification next to its other findings.
-        Err(MusterError::Security(message)) if command == "doctor" => {
+        Err(error)
+            if command == "doctor" && matches!(error.unreported(), MusterError::Security(_)) =>
+        {
             ctx.fleet_state_invalid = true;
             ctx.diag(Diagnostic::new(
                 Severity::Error,
                 "fleet_state_invalid",
-                message,
+                error.to_string(),
             ));
             return Ok(());
         }
@@ -825,7 +864,7 @@ fn rollout_note_err(e: MusterError, restored: Result<(), MusterError>) -> Muster
              the working repository ({re}); the previous pin was kept. Original error: {e}"
         ));
     };
-    match e {
+    e.map_source(|source| match source {
         MusterError::Security(m) => MusterError::Security(format!(
             "{m}; the pulled changes were discarded and nothing was applied"
         )),
@@ -837,7 +876,7 @@ fn rollout_note_err(e: MusterError, restored: Result<(), MusterError>) -> Muster
             // impossible here (restore succeeded), so nothing is silenced.
             other
         }
-    }
+    })
 }
 
 /// Whether `state_dir` already holds a pin (used by `doctor`).

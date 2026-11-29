@@ -84,9 +84,11 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         };
     }
     let selected = if let Some(id) = params.get_string("agent") {
-        let adapter = adapters::find(id)
-            .filter(|a| a.available())
-            .ok_or_else(|| MusterError::Usage(format!("unknown or unavailable agent `{id}`")))?;
+        let message = || format!("unknown or unavailable agent `{id}`");
+        let adapter = adapters::find(id).ok_or_else(|| adapters::unknown_agent_error(message()))?;
+        if !adapter.available() {
+            return Err(MusterError::Usage(message()));
+        }
         vec![adapter]
     } else {
         engine::enabled_adapters(Some(&merged.agents))?

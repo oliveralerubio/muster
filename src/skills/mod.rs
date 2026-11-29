@@ -24,7 +24,7 @@ pub use lifecycle::{
     UpstreamSkill,
 };
 pub use lock::{LockEntry, SkillsLock};
-pub use upstream::{SkillStatus, UpstreamFetcher};
+pub use upstream::{DiscoveredSkills, SkillStatus, UpstreamFetcher};
 
 /// Ignore common editor backups and generated directories at every depth.
 pub fn is_ignored_skill_name(name: &str, is_dir: bool) -> bool {
