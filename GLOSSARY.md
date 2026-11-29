@@ -191,7 +191,8 @@ It does not replace the accepted revision while pending.
 **Cloud reader**:
 Muster Cloud declared in `[cloud]` of `muster.toml` as a reader of some vault
 groups, with the workspace's Cloud public key. Cloud can decrypt those groups
-and no others. Marking is per group, because a group is one ciphertext.
+and no others. Marking is per group, because a group is one ciphertext. With
+no groups left, `[cloud]` still pins the workspace and its key.
 _Avoid_: cloud sharing, cloud sync (for this)
 
 **Machine receipt**:

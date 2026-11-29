@@ -743,6 +743,11 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
             let reference = format!("native://{group}/{}", meta.name);
             let policy = manifest.as_ref().and_then(|m| m.secrets.get(&reference));
             let allow = policy.map(|p| p.allow_list().to_vec()).unwrap_or_default();
+            let cloud_listed = manifest.as_ref().is_some_and(|m| m.cloud_reads(&group));
+            let cloud_in_vault = manifest
+                .as_ref()
+                .and_then(|m| m.cloud.as_ref())
+                .is_some_and(|c| meta.recipients.contains(&c.recipient));
             secrets.push(json!({
                 "group": group,
                 "name": meta.name,
@@ -763,8 +768,11 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
                 "created_by": meta.created_by,
                 "updated_by": meta.updated_by,
                 "readers": readers(&manifest, &meta.recipients),
-                // Usable from Muster Cloud: its group is in `[cloud] groups`.
-                "cloud": manifest.as_ref().is_some_and(|m| m.cloud_reads(&group)),
+                // Usable from Muster Cloud: its group is in `[cloud] groups`
+                // and its ciphertext really has the Cloud key. Listed in the
+                // manifest but not yet re-encrypted is pending.
+                "cloud": cloud_listed && cloud_in_vault,
+                "cloud_pending": cloud_listed && !cloud_in_vault,
             }));
         }
     }
@@ -813,6 +821,10 @@ fn apply_cloud_change(
     manifest: &Manifest,
     summary: &str,
 ) -> Result<Vec<String>, MusterError> {
+    // The manifest to be written must load again: validated before any write.
+    let text = toml::to_string_pretty(manifest)
+        .map_err(|e| MusterError::Operational(format!("cannot serialize manifest: {e}")))?;
+    Manifest::parse(&text, "muster.toml")?;
     let identity = team::unlock(ctx, params, manifest)?;
     let mut vault = Vault::open(&ctx.config_dir)?;
     let changes = team::pending_rekeys(ctx, &vault, before, manifest)?;
@@ -820,8 +832,19 @@ fn apply_cloud_change(
     if ctx.dry_run {
         return Ok(changes.into_iter().map(|(g, _)| g).collect());
     }
+    // Saved first so re-encryption authorizes the new readers; a failed
+    // re-encryption restores the previous manifest, never half applied.
+    let path = ctx.config_dir.join(crate::manifest::FILE_NAME);
+    let previous = std::fs::read(&path)
+        .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
     manifest.save(&ctx.config_dir)?;
-    let groups = team::rekey(&mut vault, &changes, &identity)?;
+    let groups = match team::rekey(&mut vault, &changes, &identity) {
+        Ok(groups) => groups,
+        Err(e) => {
+            crate::vault::write_atomic(&path, &previous)?;
+            return Err(e);
+        }
+    };
     team::commit(ctx, actor, summary)?;
     Ok(groups)
 }
@@ -847,6 +870,15 @@ fn cloud_enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError
         )
     })?;
     let account = crate::cloud_client::CloudAccount::load(&ctx.state_dir)?;
+    // The key comes from the account's endpoint: it must be the Cloud this
+    // machine is linked to, or another Cloud could answer for the workspace.
+    if account.endpoint.trim_end_matches('/') != link.endpoint.trim_end_matches('/') {
+        return Err(MusterError::Security(format!(
+            "the Cloud login ({}) is not the Cloud this machine is linked to ({}); run `muster \
+             cloud login` against {} before marking secrets",
+            account.endpoint, link.endpoint, link.endpoint
+        )));
+    }
     if let Some(cloud) = &before.cloud {
         if cloud.workspace != link.workspace {
             return Err(MusterError::Security(format!(
@@ -866,7 +898,8 @@ fn cloud_enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError
             )));
         }
     }
-    if before.cloud_reads(&group) {
+    let in_vault = vault.readers(&group)?.contains(&key.recipient);
+    if before.cloud_reads(&group) && in_vault {
         return Ok(json!({
             "group": group,
             "workspace": link.workspace,
@@ -877,6 +910,11 @@ fn cloud_enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError
         }));
     }
     team::materialize(&mut before);
+    // Listed in the manifest but not in the ciphertext (pending): re-encrypt
+    // as if the group were being added now.
+    if let Some(cloud) = before.cloud.as_mut() {
+        cloud.groups.retain(|g| g != &group);
+    }
     let mut manifest = before.clone();
     let cloud = manifest
         .cloud
@@ -888,9 +926,12 @@ fn cloud_enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError
     cloud.groups.push(group.clone());
     cloud.groups.sort();
     ctx.confirm(&format!(
-        "Muster Cloud will be able to decrypt EVERY secret in group '{group}': {}. For these \
-         secrets you give up \"Cloud cannot read your secrets\"; agents that muster.toml allows \
-         will be able to use them through Cloud. Mark group '{group}' for Cloud?",
+        "Muster Cloud at {} (workspace {}) will be able to decrypt EVERY secret in group \
+         '{group}': {}. For these secrets you give up \"Cloud cannot read your secrets\"; agents \
+         that muster.toml allows will be able to use them through Cloud. Mark group '{group}' \
+         for Cloud?",
+        link.endpoint,
+        link.workspace,
         secrets.join(", ")
     ))?;
     let groups = apply_cloud_change(
@@ -915,7 +956,7 @@ fn cloud_enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError
 }
 
 /// `muster secret cloud-disable <ref>`: removes the secret's group from
-/// `[cloud] groups` (dropping `[cloud]` when none is left) and re-encrypts it
+/// `[cloud] groups` (keeping the pinned key) and re-encrypts it
 /// without the Cloud key. Values Cloud already read stay exposed: rotate them.
 fn cloud_disable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let group = cloud_group(params)?;
@@ -938,11 +979,10 @@ fn cloud_disable(ctx: &mut Context, params: &Params) -> Result<Value, MusterErro
     }
     team::materialize(&mut before);
     let mut manifest = before.clone();
+    // `[cloud]` stays even with no groups left: the workspace and its key
+    // remain pinned, so a later enable cannot accept another key.
     if let Some(cloud) = manifest.cloud.as_mut() {
         cloud.groups.retain(|g| g != &group);
-        if cloud.groups.is_empty() {
-            manifest.cloud = None;
-        }
     }
     ctx.confirm(&format!(
         "Re-encrypt group '{group}' without Muster Cloud? Agents connected to Cloud lose access \
@@ -1006,6 +1046,9 @@ fn format_list_text(secrets: &[Value]) -> String {
         };
         let cloud = if s["cloud"] == Value::Bool(true) {
             "\n  usable from Muster Cloud (Cloud can decrypt its group)"
+        } else if s["cloud_pending"] == Value::Bool(true) {
+            "\n  marked for Muster Cloud but not yet re-encrypted for Muster Cloud (run `muster \
+             secret cloud-enable`)"
         } else {
             ""
         };

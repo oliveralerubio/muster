@@ -117,17 +117,27 @@ recipient = "age1..."
 groups = ["work"]
 ```
 
+Your login and this machine's link must name the same Cloud; otherwise the
+command refuses. Once `[cloud]` names a workspace key, the command never
+replaces it with another one.
+
 `[cloud]` is signed governance: under `[team] required_approvals = 2` the change
-stays pending until a second admin co-signs. `muster secret list` shows
-`cloud: true` for every secret Cloud can decrypt. Only `native://` secrets can
-be marked; keep secrets Cloud must never read in a group that is not marked.
+stays pending until a second admin co-signs. With a quorum, Cloud receives the
+re-encrypted group together with the pending proposal but uses only the
+accepted revision, and the admin running the command must already read the
+group. `muster secret list` shows `cloud: true` for every secret whose group
+Cloud can decrypt, and `cloud_pending: true` when `muster.toml` lists the group
+but its ciphertext does not have the Cloud key yet (run `cloud-enable` to
+re-encrypt it). Only `native://` secrets can be marked; keep secrets Cloud must
+never read in a group that is not marked.
 
 ```sh
 muster secret cloud-disable native://work/api
 ```
 
 re-encrypts the group without the Cloud key. Cloud could read the earlier
-values, so rotate them.
+values, so rotate them. `[cloud]` stays in `muster.toml` with `groups = []`
+after the last group is unmarked, so the workspace and its key stay pinned.
 
 ## Export a verified copy and leave Cloud
 

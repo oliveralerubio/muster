@@ -236,7 +236,8 @@ pub struct CloudReader {
     pub workspace: String,
     /// The workspace's Cloud public key (`age1...`), fetched from Cloud.
     pub recipient: String,
-    /// Vault groups Cloud reads (declared under `[groups]` or not).
+    /// Vault groups Cloud reads (declared under `[groups]` or not). Empty
+    /// keeps the workspace and its key pinned after the last group is unmarked.
     #[serde(default)]
     pub groups: Vec<String>,
 }
@@ -795,7 +796,9 @@ impl Manifest {
             }
             let mut seen = std::collections::BTreeSet::new();
             for group in &cloud.groups {
-                crate::machine::validate_name(group)
+                // The vault's own rule for group names, so every group the
+                // vault holds can be marked.
+                crate::vault::validate_segment("group", group)
                     .map_err(|_| invalid(format!("cloud.groups: invalid group name `{group}`")))?;
                 if !seen.insert(group) {
                     return Err(invalid(format!("cloud.groups: `{group}` is listed twice")));
@@ -875,6 +878,14 @@ mod tests {
         assert_eq!(cloud.recipient, recipient);
         assert_eq!(cloud.groups, ["work"]);
         assert!(m.cloud_reads("work") && !m.cloud_reads("personal"));
+        // Every name the vault accepts for a group, and no group at all
+        // (a pinned key after the last group is unmarked).
+        for groups in ["[\"work_api\", \"team.prod\"]", "[]"] {
+            cloud_manifest(&format!(
+                "workspace = \"{CLOUD_WS}\"\nrecipient = \"{recipient}\"\ngroups = {groups}"
+            ))
+            .unwrap_or_else(|e| panic!("refused {groups}: {e}"));
+        }
         // Round-trips through save's serializer.
         let text = toml::to_string_pretty(&m).unwrap();
         assert_eq!(Manifest::parse(&text, "muster.toml").unwrap(), m);

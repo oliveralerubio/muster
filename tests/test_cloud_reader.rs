@@ -276,8 +276,21 @@ fn cloud_enable_makes_only_the_marked_group_decryptable_and_disable_undoes_it() 
     );
     assert_eq!(decrypts(&config, &cloud, "work", "api"), None);
     assert_eq!(decrypts(&config, &cloud, "work", "other"), None);
-    let manifest = std::fs::read_to_string(config.join("muster.toml")).unwrap();
-    assert!(!manifest.contains("[cloud]"), "{manifest}");
+    // The last group gone, `[cloud]` stays with no groups: the workspace and
+    // its key remain pinned for a later enable.
+    let manifest: toml::Table = std::fs::read_to_string(config.join("muster.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(manifest["cloud"]["workspace"].as_str(), Some(WORKSPACE));
+    assert_eq!(
+        manifest["cloud"]["recipient"].as_str(),
+        Some(cloud.recipient().as_str())
+    );
+    assert_eq!(
+        manifest["cloud"]["groups"].as_array().map(Vec::len),
+        Some(0)
+    );
     let list = ok(&env, &config, &["secret", "list"]);
     assert!(
         list.as_array()
@@ -383,4 +396,190 @@ fn cloud_enable_needs_a_team_admin() {
     );
     let manifest = std::fs::read_to_string(config.join("muster.toml")).unwrap();
     assert!(!manifest.contains("[cloud]"), "{manifest}");
+}
+
+/// Review finding: a group name the vault accepts (`work_api`) must be
+/// markable, and a step failing after the manifest is written must leave
+/// `muster.toml` as it was.
+#[test]
+fn cloud_enable_accepts_every_vault_group_name_and_never_leaves_a_half_applied_manifest() {
+    let env = MusterEnv::new();
+    let config = init_with_secrets(&env);
+    add_secret(&env, &config, "work_api/key", "UNDERSCORE_VALUE");
+    let cloud = Identity::generate();
+    let stub = CloudStub::start(cloud.recipient());
+    link_to(&env, &stub.endpoint);
+    let before = std::fs::read_to_string(config.join("muster.toml")).unwrap();
+
+    // Re-encryption fails (read-only vault): nothing is half applied.
+    use std::os::unix::fs::PermissionsExt;
+    let vault_dir = config.join("vault");
+    let mode = std::fs::metadata(&vault_dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&vault_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (out, envelope) = on(
+        &env,
+        &config,
+        &["secret", "cloud-enable", "native://work_api/key", "--yes"],
+    );
+    std::fs::set_permissions(&vault_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    assert!(!out.status.success(), "{}", envelope.raw);
+    assert_eq!(
+        std::fs::read_to_string(config.join("muster.toml")).unwrap(),
+        before,
+        "a failed re-encryption left muster.toml changed"
+    );
+
+    let result = ok(
+        &env,
+        &config,
+        &["secret", "cloud-enable", "native://work_api/key", "--yes"],
+    );
+    assert_eq!(result["group"], "work_api", "{result}");
+    assert_eq!(
+        decrypts(&config, &cloud, "work_api", "key").as_deref(),
+        Some("UNDERSCORE_VALUE")
+    );
+}
+
+/// Review finding: `secret list` says Cloud can use a secret only when the
+/// group's ciphertext really has the Cloud key; a manifest listing it before
+/// the vault does is pending, and `cloud-enable` re-encrypts it.
+#[test]
+fn secret_list_reports_cloud_only_when_the_vault_grants_it_and_enable_completes_it() {
+    let env = MusterEnv::new();
+    let config = init_with_secrets(&env);
+    let cloud = Identity::generate();
+    let stub = CloudStub::start(cloud.recipient());
+    link_to(&env, &stub.endpoint);
+    let path = config.join("muster.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "{text}\n[cloud]\nworkspace = \"{WORKSPACE}\"\nrecipient = \"{}\"\ngroups = [\"work\"]\n",
+            cloud.recipient()
+        ),
+    )
+    .unwrap();
+    ok(&env, &config, &["trust", "resign", "--yes"]);
+    assert_eq!(decrypts(&config, &cloud, "work", "api"), None);
+
+    let list = ok(&env, &config, &["secret", "list"]);
+    for s in list.as_array().unwrap() {
+        assert_eq!(s["cloud"], Value::Bool(false), "{s}");
+        assert_eq!(s["cloud_pending"], Value::Bool(s["group"] == "work"), "{s}");
+    }
+    let text = env
+        .run(&["--config", config.to_str().unwrap(), "secret", "list"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("not yet re-encrypted for Muster Cloud"),
+        "{text}"
+    );
+
+    let result = ok(
+        &env,
+        &config,
+        &["secret", "cloud-enable", "native://work/api", "--yes"],
+    );
+    assert_eq!(result["changed"], Value::Bool(true), "{result}");
+    assert_eq!(
+        decrypts(&config, &cloud, "work", "api").as_deref(),
+        Some("WORK_SECRET_VALUE")
+    );
+    let list = ok(&env, &config, &["secret", "list"]);
+    for s in list.as_array().unwrap() {
+        assert_eq!(s["cloud"], Value::Bool(s["group"] == "work"), "{s}");
+        assert_eq!(s["cloud_pending"], Value::Bool(false), "{s}");
+    }
+}
+
+/// Review finding: the login (account) and the link must name the same
+/// Cloud; otherwise another endpoint could hand out its own key for the
+/// linked workspace. The confirmation names endpoint and workspace.
+#[test]
+fn cloud_enable_refuses_a_login_on_another_cloud_and_names_the_cloud_it_trusts() {
+    let env = MusterEnv::new();
+    let config = init_with_secrets(&env);
+    let linked = Identity::generate();
+    let stub = CloudStub::start(linked.recipient());
+    link_to(&env, &stub.endpoint);
+
+    // Without --yes the confirmation is the error text: it names the Cloud.
+    let (out, envelope) = on(
+        &env,
+        &config,
+        &["secret", "cloud-enable", "native://work/api"],
+    );
+    assert!(!out.status.success());
+    let raw = envelope.raw.to_string();
+    assert!(
+        raw.contains(&stub.endpoint) && raw.contains(WORKSPACE),
+        "{raw}"
+    );
+
+    // Log in to another Cloud that answers for the same workspace id.
+    let other = Identity::generate();
+    let other_stub = CloudStub::start(other.recipient());
+    let dir = env.path().join(".local/state/muster/cloud");
+    std::fs::write(
+        dir.join("account.json"),
+        serde_json::json!({"endpoint": other_stub.endpoint, "account_id": "acct", "token": ACCOUNT_TOKEN})
+            .to_string(),
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(config.join("muster.toml")).unwrap();
+    let (out, envelope) = on(
+        &env,
+        &config,
+        &["secret", "cloud-enable", "native://work/api", "--yes"],
+    );
+    assert_eq!(out.status.code(), Some(5), "{}", envelope.raw);
+    assert!(
+        other_stub.seen.lock().unwrap().is_empty(),
+        "asked the other Cloud"
+    );
+    assert_eq!(
+        std::fs::read_to_string(config.join("muster.toml")).unwrap(),
+        before
+    );
+    assert_eq!(decrypts(&config, &other, "work", "api"), None);
+}
+
+/// Review finding: disabling the last group must not erase the key pin, so a
+/// later enable cannot accept a new key for the same workspace.
+#[test]
+fn disabling_the_last_group_keeps_the_key_pinned_for_a_later_enable() {
+    let env = MusterEnv::new();
+    let config = init_with_secrets(&env);
+    let cloud = Identity::generate();
+    let stub = CloudStub::start(cloud.recipient());
+    link_to(&env, &stub.endpoint);
+    ok(
+        &env,
+        &config,
+        &["secret", "cloud-enable", "native://work/api", "--yes"],
+    );
+    ok(
+        &env,
+        &config,
+        &["secret", "cloud-disable", "native://work/api", "--yes"],
+    );
+    let before = std::fs::read_to_string(config.join("muster.toml")).unwrap();
+
+    let impostor = Identity::generate();
+    *stub.recipient.lock().unwrap() = impostor.recipient();
+    let (out, envelope) = on(
+        &env,
+        &config,
+        &["secret", "cloud-enable", "native://work/api", "--yes"],
+    );
+    assert_eq!(out.status.code(), Some(5), "{}", envelope.raw);
+    assert_eq!(
+        std::fs::read_to_string(config.join("muster.toml")).unwrap(),
+        before
+    );
+    assert_eq!(decrypts(&config, &impostor, "work", "api"), None);
 }
