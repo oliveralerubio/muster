@@ -50,6 +50,17 @@ _Avoid_: threshold
 The deny-by-default rule that decides which agents may receive a secret: `[secrets."<reference>"] allow` in `muster.toml`, with `agent` for everywhere or `agent@project` for one project. Four distinct states, never flattened: no policy declared (agents never receive it; the human CLI still can), approval policy only (no allow list, but a per-use approval requirement survives removing the list), an explicit empty list `allow = []` (deny everyone), and a list of allowed agents. `secret allow --remove` takes only the allow list; the approval policy (`approval`, `approval_ttl`) is preserved.
 _Avoid_: whitelist
 
+**Connection**:
+An account a person authorized Muster to use through OAuth ("connect with ..."), referenced as `oauth://<id>` and declared in `muster.toml` like a secret with `service = "<provider id>"`. Its `allow` and `approval` work as for any secret; its access token is never revealed and only reaches a provider through `secret_fetch`. States: `active`, `expiring`, `needs_reconnect`, `not_connected`.
+_Avoid_: integration, linked account
+
+**Token store**:
+Where the access and refresh tokens of connections live: on a self-hosted machine, age files in its local state encrypted to its identity; never the vault, so renewals never touch the config repository or the signed fleet state.
+_Avoid_: token vault
+
+**OAuth app**:
+The client a person registers with a provider for Muster. Its client id and client secret are vault secrets in the `oauth` group (`muster connection app`).
+
 **Secret request**:
 A pending request for a named agent to use a secret whose policy requires human
 approval. Stored locally with the reference and agent, never the value.
