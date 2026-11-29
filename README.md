@@ -24,13 +24,13 @@ Linux, WSL2 and macOS. Native Windows is not supported.
 ## Quick start
 
 ```sh
-muster init          # config repo, this machine's identity, recovery key, empty vault
-muster agents apply  # write the canonical config into each enabled agent's files
-muster ui            # web admin on 127.0.0.1 with a one-time login token
+muster init --only-detected --import  # config repo, identity, recovery key, vault; imports what your agents already use
+muster agents apply                   # write the canonical config into each enabled agent's files
+muster ui                             # web admin on 127.0.0.1 with a one-time login token
 ```
 
-1. **`muster init`** creates your config repository (`$XDG_CONFIG_HOME/muster` by default), generates this machine's identity and an empty age vault, and shows your recovery key once — store it somewhere safe.
-2. **`muster agents apply`** renders your configuration into the native files of every agent in `[agents].enabled` — by default every stable adapter (the five in the table below), whether or not its binary is installed on this machine. List the agents you want in `muster.toml` to restrict the set; preview first with `muster plan` if you want the exact diff.
+1. **`muster init`** creates your config repository (`$XDG_CONFIG_HOME/muster` by default), generates this machine's identity and an empty age vault, and shows your recovery key once — store it somewhere safe. `--only-detected` enables only the agents installed on this machine. `--import` runs [`muster import agents`](docs/reference/import.md) right away (an interactive `init` asks instead).
+2. **`muster agents apply`** renders your configuration into the native files of every agent in `[agents].enabled` — by default every stable adapter in the table below, whether or not its binary is installed on this machine. List the agents you want in `muster.toml` to restrict the set; preview first with `muster plan` if you want the exact diff.
 3. **`muster ui`** opens the web admin interface in your browser: machines, secrets, agents, skills and history in one panel.
 
 Everything the UI does has a CLI equivalent, and every ordinary command answers `--format json` with a stable envelope for scripts and AI agents. Two commands are their own protocol: `muster mcp` speaks JSON-RPC over stdio, and `muster ui` prints one startup JSON object (`url`, `port`, `token`) before serving.
@@ -48,14 +48,21 @@ warning, never silently lost.
 | OpenCode | `opencode` | `opencode` | instructions, MCP (stdio + remote), models, skills, subagents | `$XDG_CONFIG_HOME/opencode/skills/<skill>/` | `.opencode/skills/<skill>/` |
 | Antigravity CLI | `antigravity` | `agy` | instructions, MCP (stdio + remote), skills, subagents | `~/.gemini/antigravity-cli/skills/<skill>/` | `.agents/skills/<skill>/` |
 | Pi | `pi` | `pi` | instructions, MCP (stdio + remote), models, skills, subagents, packages | `~/.pi/agent/skills/<skill>/` | `.pi/skills/<skill>/` |
+| Cursor | `cursor` | `cursor` | instructions, MCP (stdio + remote), skills, subagents | `~/.cursor/skills/<skill>/` | `.cursor/skills/<skill>/` |
+| GitHub Copilot | `copilot` | `copilot` | instructions, MCP (stdio + remote), skills, subagents | `~/.copilot/skills/<skill>/` | `.github/skills/<skill>/` |
 
 - Instructions are written once in `AGENTS.md`; each agent gets its native copy (Claude Code's `CLAUDE.md` imports it through a managed block).
 - MCP servers, models, permissions and hooks are merged into the agent's own config files, rewriting only the keys Muster manages.
 - Project scope comes from `<project>/.muster/muster.toml`. Codex and Antigravity share `.agents/skills` in a project; the file is written once.
 - Skills removed from the source are deleted on the next apply; skills you add by hand are left alone (bring them under Muster with `muster skill import`).
 
+Cursor uses `AGENTS.md` and `.cursor/mcp.json` at the project root. For user scope, Muster writes `~/.cursor/rules/muster.mdc` and `~/.cursor/mcp.json`. Copilot CLI uses `.github/copilot-instructions.md` and `.mcp.json` in projects, and `copilot-instructions.md` and `mcp-config.json` under `~/.copilot/` for user scope.
+
+With both Claude Code and Copilot enabled for a project, disabling a managed MCP server for either agent removes it from their shared `.mcp.json`. Muster writes a secret to that file only when both agents have a grant.
+
 ## What you get
 
+- [Importing what your agents already use](docs/reference/import.md). `muster import agents` brings existing instructions, MCP servers, models, subagents and skills into the config repo without overwriting anything.
 - [Agent Skills](docs/reference/skills.md). Vendor own or subscribed skills, pin them in `skills.lock`, import unmanaged skills, and enable opt-in auto-update.
 - [Subagents and Pi packages](docs/reference/subagents.md). Write canonical subagents once, translate them per adapter, and declare Pi extension packages.
 - [AI providers](docs/reference/providers.md). Sync named model endpoints, use Claude's `api_key_helper` with runtime leases, and run local subscription logins.
@@ -70,7 +77,7 @@ warning, never silently lost.
 
 ### How do I sync Claude Code, Codex, and OpenCode skills, subagents, and MCP servers across machines?
 
-Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, and Pi.
+Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), join more machines with the `muster join` command that `muster trust show` prints, and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor, and GitHub Copilot.
 
 ### How is Muster different from dotfile managers (`chezmoi`, `stow`) and secret managers (`1Password CLI`, `Bitwarden`)?
 

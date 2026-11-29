@@ -278,6 +278,17 @@ Parameters: none.
 
 ## `import`
 
+### `muster import agents`
+
+Import what the agents on this machine already use (instructions, MCP servers, models, permissions, hooks, packages, providers, subagents, skills); secret values are never copied.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--agent` | `list` | no | Agent to import from, repeatable [default: every stable agent with configuration on this machine] |
+| `--no-skills` | `bool` | no | Leave unmanaged skills alone (by default they are imported too) |
+
 ### `muster import bws`
 
 Import a Bitwarden Secrets Manager project into the native vault (values never shown).
@@ -320,6 +331,22 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `--machine` | `string` | no | Name of this machine in the fleet [default: hostname] |
+| `--import` | `bool` | no | Import the configuration the agents on this machine already use (same as `muster import agents` right after init) |
+| `--only-detected` | `bool` | no | Enable only the agents installed here, or else the ones with configuration here ([agents] enabled), so `agents apply` does not create folders for agents you do not use |
+| `--recovery-key-file` | `string` | no | Write the recovery key to this new file (mode 0600) instead of printing it |
+
+## `join`
+
+### `muster join`
+
+Join an existing fleet from its Git remote and request enrollment, in one step.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<remote>` | `string` | yes | Git URL of the fleet's config repo (`muster trust show` on an enrolled machine prints the full command) |
+| `--name` | `string` | no | Name of this machine in the fleet [default: hostname] |
 
 ## `machine`
 
@@ -388,7 +415,7 @@ Changes state: yes.
 
 ### `muster mcp`
 
-Run the MCP server over stdio (tools: status, doctor, plan, effective, why, usage, provider_list, secret_list_meta, propose_change, secret_reveal).
+Run the Muster MCP server over stdio.
 
 Changes state: no.
 
@@ -413,6 +440,17 @@ Changes state: yes.
 | `--env` | `list` | no | Environment entry KEY=VALUE (repeat; VALUE may be a secret reference) |
 | `--header` | `list` | no | Remote header KEY=VALUE (repeat; VALUE may be a secret reference) |
 
+### `muster mcp-server builtin`
+
+Show or change registration of Muster's built-in MCP server.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--on` | `bool` | no | Register the built-in server on sync |
+| `--off` | `bool` | no | Remove the built-in server on sync |
+
 ### `muster mcp-server list`
 
 List the MCP servers declared in the manifest.
@@ -420,6 +458,17 @@ List the MCP servers declared in the manifest.
 Changes state: no.
 
 Parameters: none.
+
+### `muster mcp-server reveal`
+
+Add or remove a secret reference on the built-in MCP server's reveal list.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<reference>` | `string` | yes | Secret reference (e.g. native://ci/token) |
+| `--remove` | `bool` | no | Remove the reference from the reveal list |
 
 ### `muster mcp-server rm`
 
@@ -733,7 +782,9 @@ Export the manifest JSON Schema and the command list.
 
 Changes state: no.
 
-Parameters: none.
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--command` | `string` | no | Export one command by its dotted name |
 
 ## `secret`
 
@@ -897,19 +948,20 @@ Changes state: no.
 
 ### `muster skill add`
 
-Scaffold an own skill, or subscribe to a git repository of skills with --url.
+Scaffold an own skill, or subscribe to a git repository (owner/repo, owner/repo@skill, or --url).
 
 Changes state: yes.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `<name>` | `string` | no | Name of a new own skill (omit with --url) |
+| `<name>` | `string` | no | Name of a new own skill, or GitHub shorthand (owner/repo or owner/repo@skill) |
 | `--description` | `string` | no | Description of a new own skill (SKILL.md frontmatter) |
-| `--url` | `string` | no | Git URL of an external skills repository to subscribe to |
+| `--url` | `string` | no | Git URL or owner/repo shorthand of an external skills repository to subscribe to |
 | `--ref` | `string` | no | Branch or tag to follow (default: the remote's default branch) |
 | `--path` | `string` | no | Directory of the repository holding one directory per skill |
 | `--include` | `list` | no | Only vendor these skills (repeatable or comma-separated) |
 | `--source-name` | `string` | no | Id of the source in muster.toml and skills.lock (default: from the URL) |
+| `--list` | `bool` | no | List available skills in the remote repository without installing anything |
 
 ### `muster skill auto-update`
 

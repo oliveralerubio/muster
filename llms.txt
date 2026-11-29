@@ -36,6 +36,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 - [Connect a machine to Muster Cloud](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/cloud.md): Optional hosted transport (`muster cloud` login, workspaces, link, verified sync, export, and local cleanup).
 - [Team mode guide](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/team-mode.md): Multi-user GitOps setup, roles (`admin`/`member`), secret groups, and quorum approvals.
 - [Installation and pinned agent CLIs](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/installation.md): Installer environment variables, Cargo builds, and `muster.lock` binary pins.
+- [Importing what your agents already use](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/import.md): `muster import agents` for existing instructions, MCP servers, models, subagents and skills.
 - [Agent Skills](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/skills.md): Own and subscribed skills, `skills.lock`, imports, and opt-in auto-update.
 - [Subagents and Pi packages](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/subagents.md): Canonical subagent translation and Pi extension packages.
 - [AI providers](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/providers.md): Named endpoints, `api_key_helper`, runtime leases, and local subscription logins.

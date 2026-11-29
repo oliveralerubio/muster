@@ -59,8 +59,7 @@ muster trust resign    # after an intentional hand edit of muster.toml
   recipient, signing key, member, role, profile, created_at, nonce). Altering
   any of them invalidates earlier approvals; bare-name approvals never count.
 - Not covered: no TLA+ model of the epoch chain yet (the existing model still
-  abstracts crypto); `clientInfo` of an MCP client stays advisory, so pin the
-  agent with `muster mcp-server --agent <name>` in MCP client configs (muster
-  does not write its own MCP entry, so there is nothing to pin automatically);
-  history is not walked when the remote jumps several epochs, any state signed
-  by a key authorized under the last accepted state is accepted.
+  abstracts crypto). MCP `clientInfo` remains advisory. Muster pins the agent in
+  entries for its built-in MCP server. In a manual entry, use `muster mcp --agent <id>`.
+  When the remote jumps several epochs, Muster accepts a state signed by a key
+  authorized under the last accepted state without walking the history.

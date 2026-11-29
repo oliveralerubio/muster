@@ -95,7 +95,14 @@ fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result
         });
     }
     push_skills(desired, Base::Home, SKILLS_DIR, PROJECT_SKILLS_DIR, plan);
-    push_subagents_raw(desired, Base::Home, AGENTS_DIR, PROJECT_AGENTS_DIR, plan);
+    push_subagents_raw(
+        desired,
+        Base::Home,
+        AGENTS_DIR,
+        PROJECT_AGENTS_DIR,
+        ".md",
+        plan,
+    );
     Ok(())
 }
 

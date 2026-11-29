@@ -126,7 +126,17 @@ pub(super) fn plan(
     for (target, spec) in &manifest.files {
         let at = format!("{}: files.\"{target}\"", manifest::FILE_NAME);
         let path = match locate_in(roots, &ctx.config_dir, &ctx.state_dir, target) {
-            Ok(path) if !entries.contains_key(&path) => path,
+            // An agent's file stays the agent's, also while it is kept from
+            // a missing source and therefore has no entry in this plan.
+            Ok(path)
+                if !entries.contains_key(&path)
+                    // Compare paths, not strings: `a//b` is the file `a/b`.
+                    && !records.iter().any(|(owned, r)| {
+                        r.target == key && r.agent != OWNER && Path::new(owned) == path
+                    }) =>
+            {
+                path
+            }
             Ok(_) => {
                 let message = format!("`{target}` is already managed by an agent adapter");
                 ctx.diag(Diagnostic::error("dotfile_conflict", message).with_path(at));

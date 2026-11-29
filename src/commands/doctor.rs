@@ -37,10 +37,14 @@ pub const SPEC: CommandSpec = CommandSpec {
 
 fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let fix = params.get_bool("fix");
-    doctor::run(
+    let result = doctor::run(
         ctx,
         fix,
         params.get_bool("check-keys"),
         params.get_bool("offline"),
-    )
+    )?;
+    let ran = fix && !ctx.dry_run;
+    Ok(super::text::human(ctx, result, |r| {
+        super::text::doctor(r, ran)
+    }))
 }

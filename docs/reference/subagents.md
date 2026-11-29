@@ -11,6 +11,8 @@ Declare a subagents folder in `muster.toml` (`[agents.subagents] source = "subag
 | OpenCode | `$XDG_CONFIG_HOME/opencode/agents/<name>.md` | `.opencode/agents/<name>.md` |
 | Antigravity CLI | `~/.gemini/antigravity-cli/agents/<name>.md` | `.agents/agents/<name>.md` |
 | Pi | `~/.pi/agent/agents/<name>.md` | `.pi/agents/<name>.md` |
+| Cursor | `~/.cursor/agents/<name>.md` | `.cursor/agents/<name>.md` |
+| GitHub Copilot | `~/.copilot/agents/<name>.agent.md` | `.github/agents/<name>.agent.md` |
 
 Pi has no built-in subagents: its subagent extension (for example Pi's official example) discovers these files, so install it with `[agents.packages]` (below). Codex gets a TOML custom-agent file (`developer_instructions`); OpenCode gets a Markdown agent file with `mode: subagent` (the file name is the agent name); generated frontmatter is serialized as proper YAML/TOML, so descriptions with colons, quotes or line breaks stay valid. Fields a target cannot express (`tools`, and any other non-canonical frontmatter key, for Codex and OpenCode) are skipped with a `subagent_field_untranslated` warning. Subagents removed from the source are deleted on the next apply; files you add by hand are left alone. A file without valid frontmatter (missing fields or malformed YAML) is skipped with a `subagent_invalid` warning.
 

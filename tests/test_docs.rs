@@ -25,6 +25,7 @@ const LLMS_FULL_SOURCES: &[&str] = &[
     "docs/reference/overview.md",
     CLI_REF_REL,
     "docs/reference/installation.md",
+    "docs/reference/import.md",
     "docs/reference/skills.md",
     "docs/reference/subagents.md",
     "docs/reference/providers.md",

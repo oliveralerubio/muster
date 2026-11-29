@@ -87,6 +87,8 @@ impl MusterEnv {
             "OPENCODE_SESSION_ID",
             "ANTIGRAVITY_AGENT",
             "PI_CODING_AGENT",
+            "CURSOR_AGENT",
+            "COPILOT_CLI",
         ] {
             cmd.env_remove(k);
         }

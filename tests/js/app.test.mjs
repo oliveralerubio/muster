@@ -11,9 +11,10 @@
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import vm from "node:vm";
 
-const appJsPath = process.env.APP_JS;
+const appJsPath = process.env.APP_JS || new URL("../../src/web/assets/app.js", import.meta.url);
 assert.ok(appJsPath, "APP_JS must point at src/web/assets/app.js");
 const appSource = readFileSync(appJsPath, "utf8");
 
@@ -36,7 +37,11 @@ class FakeElement {
     this.checked = false;
     this.tabIndex = 0;
     this.open = false;
+    this.parentNode = null;
     allElements.push(this);
+  }
+  get isConnected() {
+    return this.parentNode !== null;
   }
   setAttribute(name, v) {
     this.attributes[name] = String(v);
@@ -48,10 +53,34 @@ class FakeElement {
     return this.attributes[name] ?? null;
   }
   append(...kids) {
-    for (const kid of kids) if (kid !== null && kid !== undefined) this.children.push(kid);
+    for (const kid of kids) {
+      if (kid === null || kid === undefined) continue;
+      if (kid instanceof FakeElement) kid.parentNode = this;
+      this.children.push(kid);
+    }
+  }
+  appendChild(kid) {
+    if (kid instanceof FakeElement) kid.parentNode = this;
+    this.children.push(kid);
+    return kid;
+  }
+  removeChild(kid) {
+    const idx = this.children.indexOf(kid);
+    if (idx >= 0) this.children.splice(idx, 1);
+    if (kid instanceof FakeElement) kid.parentNode = null;
+    return kid;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
   }
   replaceChildren(...kids) {
+    for (const old of this.children) {
+      if (old instanceof FakeElement) old.parentNode = null;
+    }
     this.children = kids.filter((k) => k !== null && k !== undefined);
+    for (const kid of this.children) {
+      if (kid instanceof FakeElement) kid.parentNode = this;
+    }
   }
   addEventListener(type, fn) {
     (this.listeners[type] ??= []).push(fn);
@@ -123,10 +152,11 @@ seed("code", "cli");
 seed("h1", "title");
 const nav = seed("nav", "nav");
 const tabs = [];
-for (const name of ["dashboard", "machines", "team", "secrets", "providers", "skills", "effective", "profiles", "history", "doctor"]) {
+for (const name of ["dashboard", "machines", "team", "secrets", "providers", "skills", "effective", "profiles", "proposals", "history", "doctor"]) {
   const tab = seed("button", null, nav);
   tab.setAttribute("role", "tab");
   tab.dataset.view = name;
+  tab.textContent = name;
   tabs.push(tab);
 }
 seed("span", "skills-dot");
@@ -178,6 +208,10 @@ const skillText = seed("textarea", "skill-text", skillForm);
 const skillSave = seed("button", "skill-save", skillForm);
 const skillClose = seed("button", "skill-close", skillForm);
 const skillError = seed("p", "skill-error", skillForm);
+const machineAddDialog = seed("dialog", "machine-add");
+seed("h2", "machine-add-title", machineAddDialog);
+const machineAddBody = seed("div", "machine-add-body", machineAddDialog);
+const machineAddClose = seed("button", "machine-add-close", machineAddDialog);
 
 // --- browser globals ----------------------------------------------------------
 
@@ -298,6 +332,27 @@ async function testDashboardSyncOperationsRedesign() {
   assert.match(fleetRendered, /ssh root@onesafe/, "Fleet table must display machine SSH host");
   assert.ok(liveButton("Sync"), "Remote machine row must provide a Sync button");
   setResponder();
+}
+
+// #84 shipped two conflicting `.fleet-table.actions-end` width blocks: the
+// later one silently won, so the earlier percentages were dead code that could
+// bite the next editor. Column rules for a given table must be declared once.
+async function testFleetTableColumnWidthsDeclaredOnce() {
+  const css = readFileSync(join(dirname(appJsPath), "style.css"), "utf8");
+  const count = (selector) => css.split(selector).length - 1;
+  for (const child of [1, 2, 3, 4, 5]) {
+    const selector = `.table-wrap.fleet-table.actions-end th:nth-child(${child})`;
+    assert.equal(count(selector), 1, `${selector} must be declared exactly once`);
+  }
+  // The surviving five-column shares must partition the table width.
+  const widths = [...css.matchAll(/\.table-wrap\.fleet-table\.actions-end th:nth-child\(\d\) \{ width: (\d+)%; \}/g)]
+    .map((m) => Number(m[1]));
+  assert.equal(widths.length, 5, "five-column fleet table needs five width rules");
+  assert.equal(widths.reduce((a, b) => a + b, 0), 100, "fleet column widths must sum to 100%");
+  const fourCol = [...css.matchAll(/\.table-wrap\.fleet-table th:nth-child\(\d\) \{ width: (\d+)%; \}/g)]
+    .map((m) => Number(m[1]));
+  assert.equal(fourCol.length, 4, "four-column fleet table needs four width rules");
+  assert.equal(fourCol.reduce((a, b) => a + b, 0), 100, "four-column widths must sum to 100%");
 }
 
 
@@ -1203,6 +1258,7 @@ async function testSkillSaveKeepsLaterEditsAndIgnoresOldSessions() {
 
     skillText.value = submitted;
     skillForm.fire("submit", { preventDefault() {} });
+    await flush();
     assert.equal(skillSave.disabled, true);
     assert.deepEqual(lastCall().body, { name: "demo", path: "SKILL.md", content: submitted, confirm: true });
     skillText.value = laterEdit;
@@ -1212,9 +1268,11 @@ async function testSkillSaveKeepsLaterEditsAndIgnoresOldSessions() {
     assert.equal(stored, submitted);
 
     skillClose.fire("click");
+    await flush();
     assert.equal(skillDialog.open, true, "declining to discard keeps the editor open");
     let canceled = false;
     skillDialog.fire("cancel", { preventDefault() { canceled = true; } });
+    await flush();
     assert.equal(canceled, true, "Escape also asks before discarding the later edit");
     assert.deepEqual(discardPrompts, Array(2).fill("Discard unsaved changes to SKILL.md?"));
 
@@ -1228,9 +1286,11 @@ async function testSkillSaveKeepsLaterEditsAndIgnoresOldSessions() {
 
     skillText.value = laterEdit;
     skillForm.fire("submit", { preventDefault() {} });
+    await flush();
     discard = true;
     skillFile.value = "notes.md";
     skillFile.fire("change");
+    await flush();
     finishSave(false);
     await flush();
     assert.equal(skillError.textContent, "", "the old save cannot update an editor loading another file");
@@ -1243,7 +1303,9 @@ async function testSkillSaveKeepsLaterEditsAndIgnoresOldSessions() {
     await flush();
     skillText.value = laterEdit;
     skillForm.fire("submit", { preventDefault() {} });
+    await flush();
     skillClose.fire("click");
+    await flush();
     assert.equal(skillDialog.open, false);
     await flush();
     liveButton("Edit").fire("click");
@@ -1259,10 +1321,492 @@ async function testSkillSaveKeepsLaterEditsAndIgnoresOldSessions() {
   }
 }
 
+function renderText(node) {
+  if (typeof node === "string") return node;
+  if (!node) return "";
+  return [node.textContent || "", ...(node.children || []).map(renderText)].join(" ");
+}
+
+async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
+  let initialized = false;
+  setResponder((call) => {
+    if (call.path === "onboarding") {
+      return {
+        ok: true,
+        diagnostics: [],
+        result: initialized
+          ? {
+              initialized: true,
+              config_path: "/tmp/fresh/.config/muster",
+              has_remote: false,
+              remote_url: null,
+              signer_fingerprint: "SHA256:0000",
+              machine_count: 1,
+              team_mode: false,
+              has_synced: false,
+              schedule_enabled: false,
+              unmanaged_skills_count: 0,
+              has_agent_config: false,
+            }
+          : {
+              initialized: false,
+              config_path: "/tmp/fresh/.config/muster",
+              has_remote: false,
+              remote_url: null,
+              signer_fingerprint: null,
+              machine_count: 0,
+              team_mode: false,
+              has_synced: false,
+              schedule_enabled: false,
+              unmanaged_skills_count: 0,
+              has_agent_config: false,
+            },
+      };
+    }
+    if (call.path === "status") {
+      return {
+        ok: true,
+        diagnostics: [],
+        result: {
+          machines: [{ name: "laptop", platform: "linux-x86_64", version: "0.1.0", status: "current", is_current: true }],
+          sync: null,
+        },
+      };
+    }
+    if (call.path === "schedule") {
+      return { ok: true, diagnostics: [], result: { enabled: false } };
+    }
+    if (call.path === "agents") {
+      return { ok: true, diagnostics: [], result: { agents: [] } };
+    }
+    return { ok: true, diagnostics: [], result: {} };
+  });
+
+  const mark = baseline();
+  await sandbox.show("dashboard");
+  await flush();
+
+  // Must not hit fleet endpoints that return HTTP 500 when uninitialized.
+  assert.equal(callSince(mark, "status"), undefined, "uninitialized dashboard must not call /api/status");
+  assert.equal(callSince(mark, "machines"), undefined, "uninitialized dashboard must not call /api/machines");
+  assert.equal(callSince(mark, "skills"), undefined, "uninitialized dashboard must not call /api/skills");
+  assert.equal(callSince(mark, "effective"), undefined, "uninitialized dashboard must not call /api/effective");
+
+  const welcomeText = renderText(view);
+  assert.match(welcomeText, /Welcome to Muster/, "renders Welcome to Muster heading");
+  assert.match(welcomeText, /muster init/, "includes muster init command");
+  assert.match(welcomeText, /muster sync --remote <git-url> --pull/, "includes fleet join pull command");
+  assert.match(welcomeText, /muster enroll/, "includes muster enroll command");
+  assert.doesNotMatch(welcomeText, /Diagnostics/, "must not show a failed Diagnostics table");
+  assert.ok(liveButton("Check again"), "includes Check again button");
+  assert.equal(need("cli").textContent, "muster init", "footer CLI shows muster init");
+
+  // Navigating to a fleet-requiring tab while uninitialized shows a friendly setup notice.
+  const tabMark = baseline();
+  await sandbox.show("machines");
+  await flush();
+  assert.equal(callSince(tabMark, "machines"), undefined, "uninitialized Machines tab must not call /api/machines");
+  assert.match(renderText(view), /Initialize Muster before opening/, "uninitialized tab shows friendly setup notice");
+
+  // Once initialized, clicking Check again on Dashboard transitions to the live Dashboard.
+  await sandbox.show("dashboard");
+  await flush();
+  initialized = true;
+  const retryMark = baseline();
+  liveButton("Check again").fire("click");
+  await flush();
+  assert.ok(callSince(retryMark, "status"), "Check again reloads live status after init");
+  assert.match(renderText(view), /laptop/, "transitions to live Dashboard with enrolled machine");
+  assert.match(renderText(view), /Get started/, "shows setup checklist right after init");
+  setResponder();
+}
+
+async function testSoloDashboardChecklistUpdatesDismissesAndHidesWhenComplete() {
+  sandbox.localStorage.removeItem("muster-onboarding-dismissed");
+  let obState = {
+    initialized: true,
+    config_path: "/tmp/solo/.config/muster",
+    has_remote: false,
+    remote_url: null,
+    signer_fingerprint: "SHA256:abcdef123456",
+    machine_count: 1,
+    team_mode: false,
+    has_synced: false,
+    schedule_enabled: false,
+    unmanaged_skills_count: 2,
+    has_agent_config: false,
+  };
+  setResponder((call) => {
+    if (call.path === "onboarding") return { ok: true, diagnostics: [], result: obState };
+    if (call.path === "status") {
+      return {
+        ok: true,
+        diagnostics: [],
+        result: {
+          machines: [{ name: "solo-box", platform: "linux-x86_64", version: "0.1.0", status: "current", is_current: true }],
+          sync: null,
+        },
+      };
+    }
+    if (call.path === "schedule") return { ok: true, diagnostics: [], result: { enabled: obState.schedule_enabled } };
+    if (call.path === "agents") return { ok: true, diagnostics: [], result: { agents: [] } };
+    return { ok: true, diagnostics: [], result: {} };
+  });
+
+  await sandbox.show("dashboard");
+  await flush();
+  const initial = renderText(view);
+  assert.match(initial, /Get started/, "renders Get started checklist");
+  assert.match(initial, /0 of 4 complete/, "shows 0 of 4 complete initially");
+  assert.match(initial, /2 unmanaged skills found on disk/, "shows unmanaged skill count");
+  assert.match(initial, /muster sync --remote <your-git-repo-url>/, "shows remote setup command");
+
+  // Remote configured without a successful sync must NOT check off step 2.
+  obState = {
+    ...obState,
+    has_agent_config: true,
+    unmanaged_skills_count: 0,
+    has_remote: true,
+    has_synced: false,
+    remote_url: "git@github.com:solo/fleet.git",
+  };
+  await sandbox.show("dashboard");
+  await flush();
+  const unsyncedRemote = renderText(view);
+  assert.match(unsyncedRemote, /1 of 4 complete/, "unsynced remote does not check off Git remote step");
+  assert.match(unsyncedRemote, /no successful sync has completed yet/, "unsynced remote keeps first-sync guidance");
+
+  // Once synced, step 2 checks off and real join command includes admin-side pull hint.
+  obState = { ...obState, has_synced: true };
+  await sandbox.show("dashboard");
+  await flush();
+  const partial = renderText(view);
+  assert.match(partial, /2 of 4 complete/, "checks off completed steps after successful sync");
+  assert.match(partial, /muster sync --remote git@github\.com:solo\/fleet\.git --pull --expect-signer SHA256:abcdef123456/, "shows real join command with signer fingerprint");
+  assert.match(partial, /muster sync --pull/, "mentions admin-side pull before approving");
+
+  // Team mode hides the solo checklist even with 1 machine.
+  obState = { ...obState, team_mode: true };
+  await sandbox.show("dashboard");
+  await flush();
+  assert.doesNotMatch(renderText(view), /Get started/, "solo checklist must not appear in team mode");
+  obState = { ...obState, team_mode: false };
+  await sandbox.show("dashboard");
+  await flush();
+
+  // Dismiss persists in localStorage and hides checklist.
+  liveButton("Dismiss").fire("click");
+  await flush();
+  assert.equal(sandbox.localStorage.getItem("muster-onboarding-dismissed"), "1");
+  await sandbox.show("dashboard");
+  await flush();
+  assert.doesNotMatch(renderText(view), /Get started/, "dismissed checklist stays hidden");
+
+  // When all 4 core steps are complete, checklist auto-hides even without dismiss.
+  sandbox.localStorage.removeItem("muster-onboarding-dismissed");
+  obState = {
+    ...obState,
+    machine_count: 2,
+    schedule_enabled: true,
+    has_synced: true,
+  };
+  await sandbox.show("dashboard");
+  await flush();
+  assert.doesNotMatch(renderText(view), /Get started/, "auto-hides checklist when all core steps are complete");
+  setResponder();
+}
+
+async function testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands() {
+  let obState = {
+    initialized: true,
+    has_remote: false,
+    remote_url: null,
+    signer_fingerprint: "SHA256:deadbeef",
+    machine_count: 1,
+    team_mode: false,
+  };
+  setResponder((call) => {
+    if (call.path === "onboarding") return { ok: true, diagnostics: [], result: obState };
+    if (call.path === "machines") {
+      return {
+        ok: true,
+        diagnostics: [],
+        result: {
+          machines: [{ name: "box-1", platform: "linux-x86_64", version: "0.1.0", status: "current", is_current: true }],
+          pending: [],
+        },
+      };
+    }
+    return { ok: true, diagnostics: [], result: {} };
+  });
+
+  await sandbox.show("machines");
+  await flush();
+  assert.ok(liveButton("Add a machine"), "Machines view has Add a machine button");
+  liveButton("Add a machine").fire("click");
+  await flush();
+  assert.equal(machineAddDialog.open, true, "Add a machine opens modal dialog");
+  const noRemoteText = renderText(machineAddBody);
+  assert.match(noRemoteText, /Connect a Git remote first/, "explains remote is required first");
+  assert.match(noRemoteText, /muster sync --remote <your-git-repo-url>/, "gives copyable remote command");
+  machineAddClose.fire("click");
+  assert.equal(machineAddDialog.open, false, "Close button closes dialog");
+
+  // Reopening Add a machine WITHOUT reloading the Machines tab refreshes onboarding state.
+  obState = {
+    initialized: true,
+    has_remote: true,
+    remote_url: "https://github.com/org/muster-fleet.git",
+    signer_fingerprint: "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    machine_count: 1,
+    team_mode: false,
+  };
+  liveButton("Add a machine").fire("click");
+  await flush();
+  assert.equal(machineAddDialog.open, true);
+  const withRemoteText = renderText(machineAddBody);
+  assert.match(
+    withRemoteText,
+    /muster sync --remote https:\/\/github\.com\/org\/muster-fleet\.git --pull --expect-signer SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/,
+    "reopening dialog prefills fresh remote URL and signer fingerprint without reloading Machines"
+  );
+  assert.match(withRemoteText, /muster enroll/, "includes muster enroll step");
+  assert.match(withRemoteText, /muster sync --pull/, "instructs admin to pull before approving");
+  assert.match(withRemoteText, /muster machine add <ssh-host>/, "includes SSH one-liner option");
+  machineAddClose.fire("click");
+  setResponder();
+}
+
+async function testTeamSoloModeCalloutAndActionableEmptyStates() {
+  setResponder((call) => {
+    if (call.path === "onboarding") return { ok: true, diagnostics: [], result: { initialized: true, team_mode: false } };
+    if (call.path === "members") return { ok: true, diagnostics: [], result: { members: [] } };
+    if (call.path === "groups") return { ok: true, diagnostics: [], result: { groups: [] } };
+    if (call.path === "secrets" || call.path === "secret/requests" || call.path === "secret/leases" || call.path === "proposals") {
+      return { ok: true, diagnostics: [], result: [] };
+    }
+    if (call.path === "profiles") return { ok: true, diagnostics: [], result: { profiles: [] } };
+    if (call.path === "mcp-servers") return { ok: true, diagnostics: [], result: { servers: [] } };
+    if (call.path === "plan") return { ok: true, diagnostics: [], result: { agents: [] } };
+    if (call.path === "effective") return { ok: true, diagnostics: [], result: { layers: [], totals: {}, extra_on_disk: {} } };
+    if (call.path === "providers") return { ok: true, diagnostics: [], result: { providers: [], subscriptions: [] } };
+    return { ok: true, diagnostics: [], result: {} };
+  });
+
+  await sandbox.show("team");
+  await flush();
+  const teamText = renderText(view);
+  assert.match(teamText, /You are currently in solo mode \(implicit owner\)\. Inviting your first member activates team mode\./);
+  assert.ok(liveButton("Invite first member"));
+  assert.ok(liveButton("Create first group"));
+
+  await sandbox.show("secrets");
+  await flush();
+  assert.match(renderText(view), /Store API keys and tokens encrypted with age/);
+
+  await sandbox.show("profiles");
+  await flush();
+  const profilesText = renderText(view);
+  assert.match(profilesText, /Profiles override agent models/);
+  assert.match(profilesText, /Declare shared stdio or remote MCP servers/);
+
+  await sandbox.show("effective");
+  await flush();
+  assert.match(renderText(view), /No agent configuration yet/);
+
+  await sandbox.show("providers");
+  await flush();
+  assert.match(renderText(view), /No custom providers configured/);
+
+  await sandbox.show("proposals");
+  await flush();
+  assert.match(renderText(view), /Proposals stage file changes for review/);
+  setResponder();
+}
+
+async function testAllFiveFormerlyNativeConfirmAndPromptFlowsUseAccessibleDialogs() {
+  // Attach a fake document.body so askConfirm and askPrompt mount real <dialog> modals,
+  // and poison window.confirm / window.prompt so any native call fails the test immediately.
+  const body = new FakeElement("body");
+  sandbox.document.body = body;
+  const origConfirm = sandbox.confirm;
+  const origPrompt = sandbox.prompt;
+  sandbox.confirm = () => { throw new Error("native window.confirm must not be called"); };
+  sandbox.prompt = () => { throw new Error("native window.prompt must not be called"); };
+
+  const activeDialog = () => body.children.filter((n) => n.tagName === "DIALOG").at(-1);
+  const findIn = (node, id) => {
+    if (!(node instanceof FakeElement)) return null;
+    if (node.id === id) return node;
+    for (const k of node.children) {
+      const f = findIn(k, id);
+      if (f) return f;
+    }
+    return null;
+  };
+  const findTag = (node, tag) => {
+    if (!(node instanceof FakeElement)) return null;
+    if (node.tagName === tag) return node;
+    for (const k of node.children) {
+      const f = findTag(k, tag);
+      if (f) return f;
+    }
+    return null;
+  };
+
+  setResponder((call) => {
+    if (call.path === "onboarding") return { ok: true, diagnostics: [], result: { initialized: true, team_mode: true } };
+    if (call.path === "members") {
+      return { ok: true, diagnostics: [], result: { members: [{ name: "alice", role: "member", status: "active", groups: [], profile: "dev" }] } };
+    }
+    if (call.path === "groups") return { ok: true, diagnostics: [], result: { groups: [] } };
+    if (call.path === "skills") return { ok: true, diagnostics: [], result: { skills: [{ name: "review", origin: "local", status: "local", enabled: true, customized: false }] } };
+    if (call.path === "skills/files?name=review") return { ok: true, diagnostics: [], result: { files: [{ path: "SKILL.md" }] } };
+    if (call.path === "skills/file?name=review&path=SKILL.md") return { ok: true, diagnostics: [], result: { content: "base\n" } };
+    return { ok: true, diagnostics: [], result: {} };
+  });
+
+  try {
+    // Flow 1: Team -> Set profile (formerly window.prompt + act confirm)
+    await sandbox.show("team");
+    await flush();
+    const mark1 = baseline();
+    liveButton("Set profile").fire("click");
+    await flush();
+    let dlg = activeDialog();
+    assert.ok(dlg && dlg.open, "Set profile opens accessible prompt <dialog>");
+    const profileInput = findIn(dlg, "prompt-input");
+    assert.equal(profileInput.value, "dev", "prefills existing profile");
+    profileInput.value = "ops";
+    findTag(dlg, "FORM").fire("submit", { preventDefault() {} });
+    await flush();
+    dlg = activeDialog();
+    assert.ok(dlg && dlg.open, "Set profile opens accessible confirm <dialog>");
+    findIn(dlg, "confirm-ok").fire("click");
+    await flush();
+    assert.deepEqual(callSince(mark1, "member/profile").body, { confirm: true, name: "alice", profile: "ops" });
+    assert.equal(body.children.length, 0, "dialogs clean up from document.body");
+
+    // Flow 2: Team -> Invite member (formerly window.confirm)
+    // Simulate realistic browser focus: disabled buttons cannot receive focus,
+    // and removing a dialog containing activeElement resets focus to body.
+    const origFocus = FakeElement.prototype.focus;
+    const origRemove = FakeElement.prototype.remove;
+    const containsNode = (root, target) => root === target || (root.children || []).some((c) => c instanceof FakeElement && containsNode(c, target));
+    FakeElement.prototype.focus = function focus() {
+      if (!this.disabled) sandbox.document.activeElement = this;
+    };
+    FakeElement.prototype.remove = function remove() {
+      if (sandbox.document.activeElement && containsNode(this, sandbox.document.activeElement)) {
+        sandbox.document.activeElement = body;
+      }
+      origRemove.call(this);
+    };
+    try {
+      const inputs = [];
+      const selects = [];
+      const collectControls = (n) => {
+        if (!(n instanceof FakeElement)) return;
+        if (n.tagName === "INPUT") inputs.push(n);
+        if (n.tagName === "SELECT") selects.push(n);
+        for (const k of n.children) collectControls(k);
+      };
+      collectControls(view);
+      inputs[0].value = "bob";
+      selects[0].value = "member";
+      const inviteBtn = liveButton("Invite member");
+      inviteBtn.focus();
+      assert.equal(sandbox.document.activeElement, inviteBtn);
+
+      // Canceling Invite member must restore keyboard focus to the button, not body.
+      const cancelMark = baseline();
+      inviteBtn.fire("click");
+      await flush();
+      dlg = activeDialog();
+      assert.ok(dlg && dlg.open, "Invite member opens accessible confirm <dialog>");
+      findIn(dlg, "confirm-cancel").fire("click");
+      await flush();
+      assert.equal(callSince(cancelMark, "member/add"), undefined, "canceled invite does not post");
+      assert.equal(sandbox.document.activeElement, inviteBtn, "canceling Invite member restores focus to opener");
+
+      // Confirming Invite member posts member/add.
+      const mark2 = baseline();
+      inviteBtn.fire("click");
+      await flush();
+      dlg = activeDialog();
+      assert.ok(dlg && dlg.open, "Invite member opens accessible confirm <dialog>");
+      findIn(dlg, "confirm-ok").fire("click");
+      await flush();
+      assert.deepEqual(callSince(mark2, "member/add").body, { confirm: true, name: "bob", role: "member" });
+      assert.equal(body.children.length, 0);
+    } finally {
+      FakeElement.prototype.focus = origFocus;
+      FakeElement.prototype.remove = origRemove;
+    }
+
+    // Flow 3: Skills -> Customize (formerly window.prompt + act confirm)
+    await sandbox.show("skills");
+    await flush();
+    const mark3 = baseline();
+    liveButton("Customize").fire("click");
+    await flush();
+    dlg = activeDialog();
+    assert.ok(dlg && dlg.open, "Customize opens accessible prompt <dialog>");
+    const mdInput = findIn(dlg, "prompt-input");
+    assert.equal(mdInput.tagName, "TEXTAREA", "Customize prompt uses a multiline textarea");
+    mdInput.value = "## Extra rule\nKeep diffs small.";
+    findTag(dlg, "FORM").fire("submit", { preventDefault() {} });
+    await flush();
+    dlg = activeDialog();
+    assert.ok(dlg && dlg.open, "Customize opens accessible confirm <dialog>");
+    findIn(dlg, "confirm-ok").fire("click");
+    await flush();
+    assert.deepEqual(callSince(mark3, "skills/customize").body, { confirm: true, name: "review", append: "## Extra rule\nKeep diffs small." });
+    assert.equal(body.children.length, 0);
+
+    // Flow 4: Skill editor -> Save file (formerly window.confirm)
+    liveButton("Edit").fire("click");
+    await flush();
+    skillText.value = "updated\n";
+    const mark4 = baseline();
+    skillForm.fire("submit", { preventDefault() {} });
+    await flush();
+    dlg = activeDialog();
+    assert.ok(dlg && dlg.open, "Skill save opens accessible confirm <dialog>");
+    findIn(dlg, "confirm-ok").fire("click");
+    await flush();
+    assert.deepEqual(callSince(mark4, "skills/file").body, { name: "review", path: "SKILL.md", content: "updated\n", confirm: true });
+    assert.equal(body.children.length, 0);
+
+    // Flow 5: Skill editor -> Discard unsaved changes (formerly window.confirm)
+    skillText.value = "unsaved\n";
+    skillClose.fire("click");
+    await flush();
+    dlg = activeDialog();
+    assert.ok(dlg && dlg.open, "Discard prompt opens accessible confirm <dialog>");
+    findIn(dlg, "confirm-cancel").fire("click");
+    await flush();
+    assert.equal(skillDialog.open, true, "canceling discard keeps skill editor open");
+    skillClose.fire("click");
+    await flush();
+    dlg = activeDialog();
+    findIn(dlg, "confirm-ok").fire("click");
+    await flush();
+    assert.equal(skillDialog.open, false, "confirming discard closes skill editor");
+    assert.equal(body.children.length, 0);
+  } finally {
+    delete sandbox.document.body;
+    sandbox.confirm = origConfirm;
+    sandbox.prompt = origPrompt;
+    setResponder();
+  }
+}
+
 const tests = {
   testSkillsViewRendersUnmanagedSectionAndEscapesNames,
   testEffectiveViewShowsStatesAndEscapesNames,
   testDashboardSyncOperationsRedesign,
+  testFleetTableColumnWidthsDeclaredOnce,
   testSkillToggleControls,
   testMcpToggleShowsOnlyValidAction,
   testCliFooterNotOverwrittenByBackgroundFetch,
@@ -1283,6 +1827,11 @@ const tests = {
   testDoctorDistinguishesWarningsFromErrorsAndShowsFixConsequences,
   testModifiedSkillShowsResolutionAndHistoryLabelsUnverifiedGitCommits,
   testSkillSaveKeepsLaterEditsAndIgnoresOldSessions,
+  testUninitializedDashboardShowsWelcomeAndCheckAgain,
+  testSoloDashboardChecklistUpdatesDismissesAndHidesWhenComplete,
+  testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands,
+  testTeamSoloModeCalloutAndActionableEmptyStates,
+  testAllFiveFormerlyNativeConfirmAndPromptFlowsUseAccessibleDialogs,
 };
 
 let failed = 0;
