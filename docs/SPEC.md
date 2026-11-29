@@ -461,6 +461,23 @@ Opciones globales: `--config`, `--format text|json`, `--yes`, `--dry-run` (en to
   - La métrica de éxito es completar el alta en una segunda máquina y seguir usándolo, no las estrellas.
 
 
+## Runtime MCP secrets
+
+`[mcp.<name>].runtime_secrets = true` defers resolution of stdio `env` secret
+references until server launch. Adapters write plain settings in their native
+environment map and put authorized references in `muster secret exec` arguments.
+With the setting omitted or false, sync resolves references into native agent
+configuration. Remote servers use the existing header handling.
+
+`muster secret exec` accepts repeatable `--env VAR=<reference>`, optional
+`--agent <id>` and `--project <name>`, and the command and its arguments after
+`--`. Grants come from the config repository. With `approval = "each"` and
+no active lease, a launch creates a pending request, writes a diagnostic on
+stderr, and exits with code 5. Project launches request project-scoped leases.
+On success the command inherits all three streams and returns the child's exit
+status. `--dry-run` checks the bindings, agent grants, and command arguments
+without resolving secrets, creating requests, or starting the command.
+
 ## AI providers (issue #36)
 
 AI providers are named model endpoints, distinct from secret providers. The

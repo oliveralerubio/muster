@@ -25,7 +25,7 @@ where
     T: Into<OsString>,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let matches = match command().try_get_matches_from(&args) {
+    let matches = match parse_args(&args) {
         Ok(matches) => matches,
         Err(err) => return clap_failure(&err, &args),
     };
@@ -50,8 +50,69 @@ where
             p.set("expect-signer", Value::from(signer.as_str()));
         }
     }
+    if spec.name == crate::commands::secret::EXEC.name {
+        return secret_exec(globals, &p);
+    }
     let (envelope, code) = execute(spec, globals, &p, true);
     output::render(&envelope, format, quiet);
+    code
+}
+
+fn parse_args(args: &[OsString]) -> Result<ArgMatches, clap::Error> {
+    let mut parser = command();
+    let error = match parser.try_get_matches_from_mut(args) {
+        Ok(matches) => return Ok(matches),
+        Err(error) => error,
+    };
+    if error.kind() == ErrorKind::UnknownArgument && args.iter().any(|arg| arg == "mcp-server") {
+        // Support --args '-c,SCRIPT' without consuming Muster flags or splitting
+        // any argument the normal parser already accepts.
+        let mut rest = args.iter().peekable();
+        let mut expanded = Vec::new();
+        while let Some(arg) = rest.next() {
+            let pair = rest
+                .peek()
+                .and_then(|arg| arg.to_str())
+                .filter(|arg| arg.starts_with('-'))
+                .and_then(|arg| arg.split_once(','));
+            if let Some((flag, value)) = pair.filter(|_| arg == "--args") {
+                expanded.push(OsString::from(format!("--args={flag}")));
+                expanded.push(OsString::from(format!("--args={value}")));
+                rest.next();
+            } else {
+                expanded.push(arg.clone());
+                if arg == "--" {
+                    expanded.extend(rest.cloned());
+                    break;
+                }
+            }
+        }
+        return parser
+            .try_get_matches_from(expanded)
+            .ok()
+            .filter(|matches| leaf(matches).0 == crate::commands::mcp_server::ADD.name)
+            .ok_or(error);
+    }
+    Err(error)
+}
+
+fn secret_exec(globals: Globals, params: &Params) -> i32 {
+    let quiet = globals.quiet;
+    let mut diagnostics = Vec::new();
+    let result = Context::new(globals).and_then(|mut ctx| {
+        let name = crate::commands::secret::EXEC.name;
+        ctx.expect_signer = params.get_string("expect-signer").map(str::to_owned);
+        ctx.expect_state = params.get_string("expect-state").map(str::to_owned);
+        let result = crate::trust::guard(&mut ctx, name, false)
+            .and_then(|()| crate::commands::secret::exec_with_secrets(&mut ctx, params));
+        diagnostics = ctx.take_diagnostics();
+        result
+    });
+    let code = result.unwrap_or_else(|error| {
+        diagnostics.push(error.to_diagnostic());
+        error.exit_code()
+    });
+    output::render_stderr(&diagnostics, quiet);
     code
 }
 
@@ -366,9 +427,11 @@ fn with_params(cmd: Command, spec: &'static CommandSpec) -> Command {
                 ParamKind::String => arg,
                 ParamKind::Bool => arg.action(ArgAction::SetTrue),
                 ParamKind::Int => arg.value_parser(clap::value_parser!(i64)),
-                // List values that look like flags themselves (MCP `--args -y`)
-                // need the `--args=-y` form: `allow_hyphen_values` would swallow
-                // following global flags (`--args --dry-run`, `--args --yes`).
+                ParamKind::List
+                    if spec.name == crate::commands::secret::EXEC.name && p.positional =>
+                {
+                    arg.action(ArgAction::Append).num_args(1..).last(true)
+                }
                 ParamKind::List if p.positional => arg
                     .action(ArgAction::Append)
                     .num_args(1..)
@@ -440,7 +503,11 @@ fn clap_failure(err: &clap::Error, args: &[OsString]) -> i32 {
         let _ = err.print();
         return 0;
     }
-    if requested_format(args) == Format::Text {
+    let secret_exec = args
+        .windows(2)
+        .take_while(|pair| pair[0] != "--")
+        .any(|pair| pair[0] == "secret" && pair[1] == "exec");
+    if secret_exec || requested_format(args) == Format::Text {
         let _ = err.print();
         return 2;
     }

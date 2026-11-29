@@ -160,6 +160,7 @@ fn init_machine(env: &MusterEnv) {
     env.fake_exe("codex", "echo 'codex-cli 1.4.2'");
     env.fake_exe("claude", "echo '2.1.0 (Claude Code)'");
     env.fake_exe("opencode", "echo '0.5.0'");
+    env.fake_exe("pi", "echo '1.2.0'");
     let (output, envelope) = env.run_json(&["--format", "json", "--yes", "init"]);
     assert!(
         output.status.success() && envelope.ok(),
