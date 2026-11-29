@@ -36,6 +36,8 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 - [Connect a machine to Muster Cloud](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/cloud.md): Optional hosted transport (`muster cloud` login, workspaces, link, verified sync, export, and local cleanup).
 - [Updating Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/updating.md): `muster self update` (`--check`, `--version`), the opt-in `muster schedule enable --self-update`, SHA256SUMS verification and rollback to an older release.
 - [Releasing Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/releasing.md): Automatic releases after CI on `main`, static Linux builds, and the prerelease install gate.
+- [Connect accounts with OAuth](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/oauth-connections.md): `muster connection` to register an OAuth app, connect GitHub, Google, Slack, Linear or Notion in the browser, and let agents use the account without seeing tokens.
+- [OAuth connections research](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/research/oauth-connections.md): How Nango refreshes tokens and how Composio models connected account states.
 - [Connect remote agents to a self-hosted Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/remote-agents.md): `muster mcp --http`, remote agent identities and bearer tokens, usage rules (`service` or `fetch`), `secret_fetch`, Caddy, and setup for Claude web, Hermes and OpenClaw.
 - [Team mode guide](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/team-mode.md): Multi-user GitOps setup, roles (`admin`/`member`), secret groups, and quorum approvals.
 - [Installation and pinned agent CLIs](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/installation.md): Installer environment variables, Cargo builds, and `muster.lock` binary pins.
@@ -59,6 +61,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 - [ADR 0005: Signed fleet state](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0005-signed-fleet-state.md): Ed25519 signed fleet state and quorum governance.
 - [ADR 0006: Self-update](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0006-self-update.md): Why `muster self update` is CLI-only, opt-in when scheduled, and verified against `SHA256SUMS`.
 - [ADR 0007: Remote MCP server and secret_fetch](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0007-remote-mcp-and-secret-fetch.md): Streamable HTTP in both protocol eras, bearer identities, usage rules, check order, SSRF and scrubbing, pluggable stores, and rejected approaches.
+- [ADR 0008: OAuth connections](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0008-oauth-connections.md): Connections as `oauth://` secrets with tokens in a local encrypted token store, never in the vault.
 
 ## Optional
 

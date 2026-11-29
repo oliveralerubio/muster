@@ -6,6 +6,7 @@
 //! provider on first use and closes every opened provider when dropped.
 
 pub mod cli;
+pub mod connection;
 mod env;
 mod native;
 
@@ -155,5 +156,6 @@ fn build(scheme: Scheme, config_dir: &Path, state_dir: &Path) -> Box<dyn Provide
         Scheme::Bws => Box::new(cli::Cli::new(&cli::BWS)),
         Scheme::Doppler => Box::new(cli::Cli::new(&cli::DOPPLER)),
         Scheme::Infisical => Box::new(cli::Cli::new(&cli::INFISICAL)),
+        Scheme::Oauth => Box::new(connection::Connection::new(config_dir, state_dir)),
     }
 }

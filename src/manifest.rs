@@ -302,7 +302,9 @@ pub struct SecretPolicy {
     pub approval_ttl: Option<String>,
     /// A known service from the catalog (`github`, `slack`, `openai`, ...):
     /// `secret_fetch` takes its hosts, methods, paths and credential
-    /// placement from there. Mutually exclusive with `fetch`.
+    /// placement from there. Mutually exclusive with `fetch`. Required for a
+    /// connection (`oauth://<id>`), where it names the OAuth provider; a
+    /// provider outside the catalog then needs a `fetch` rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     /// A hand-written usage rule for `secret_fetch`, for services outside the
@@ -705,11 +707,37 @@ impl Manifest {
             }
             crate::secrets::SecretRef::parse(reference)
                 .map_err(|e| invalid(format!("secrets: {e}")))?;
+            if let Some(service) = &policy.service {
+                if !crate::secrets::is_name(service) {
+                    return Err(invalid(format!(
+                        "secrets.\"{reference}\".service: invalid service id `{service}`"
+                    )));
+                }
+            } else if crate::connections::connection_id(reference).is_some() {
+                return Err(invalid(format!(
+                    "secrets.\"{reference}\": a connection needs `service = \"<provider id>\"`"
+                )));
+            }
             for entry in policy.allow_list() {
                 validate_allow_entry_in(entry, &manifest.remote_agents)
                     .map_err(|e| invalid(format!("secrets.\"{reference}\".allow: {e}")))?;
             }
-            crate::broker::rule::validate_policy(policy)
+            // A connection's provider may be one this machine added outside
+            // the broker's catalog: it then needs its own `fetch` rule.
+            let custom_provider = crate::connections::connection_id(reference).is_some()
+                && policy
+                    .service
+                    .as_deref()
+                    .is_some_and(|s| crate::broker::services::find(s).is_none());
+            let checked = if custom_provider {
+                &SecretPolicy {
+                    service: None,
+                    ..policy.clone()
+                }
+            } else {
+                policy
+            };
+            crate::broker::rule::validate_policy(checked)
                 .map_err(|e| invalid(format!("secrets.\"{reference}\": {e}")))?;
         }
         let mut seen = std::collections::BTreeSet::new();

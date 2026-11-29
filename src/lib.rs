@@ -8,6 +8,7 @@ pub mod cli;
 pub mod cloud_client;
 pub mod cloud_protocol;
 pub mod commands;
+pub mod connections;
 pub mod context;
 pub mod doctor;
 pub mod engine;

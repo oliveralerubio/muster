@@ -442,6 +442,45 @@ function restoreFocus(key) {
   if (main) main.focus();
 }
 
+// "Connect with ...": the panel opens the provider in a new tab, Muster waits
+// for the redirect on a loopback port, and this tab polls for the outcome.
+async function startConnect(service, id) {
+  // Open the tab inside the click so pop-up blockers allow it.
+  const tab = typeof window !== "undefined" && typeof window.open === "function" ? window.open("", "_blank") : null;
+  const body = { service };
+  if (id && id !== service) body.id = id;
+  const started = await api("connection/connect", body);
+  if (!started.ok) {
+    if (tab) tab.close();
+    toast(failMessage(started));
+    return;
+  }
+  const url = started.result.authorize_url;
+  if (tab) {
+    tab.opener = null;
+    tab.location.href = url;
+    toast("Authorize Muster in the new tab. This page updates when you are done.", "info", true);
+  } else {
+    // The browser blocked the new tab: offer a real link, which a click opens.
+    const link = el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: "btn primary", id: "connect-link" },
+      "Open the authorization page");
+    viewEl.prepend(el("div", { class: "callout callout-info", role: "status" },
+      el("strong", {}, "Authorize Muster"),
+      el("p", {}, "Your browser blocked the new tab. Open the provider's page to finish connecting:"), link));
+  }
+  const attempt = started.result.attempt;
+  for (let i = 0; i < 400; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const status = await api("connection/attempt?id=" + encodeURIComponent(attempt), undefined, true);
+    const result = status.result || {};
+    if (!status.ok || result.state !== "done") continue;
+    if (result.ok) toast(`Connected ${result.result.reference}.`, "info");
+    else toast(failMessage(result));
+    if (current === "connections") await show("connections");
+    return;
+  }
+}
+
 // Run a state-changing command after an explicit confirmation, then reload.
 async function act(question, path, body, trigger) {
   const ctx = trigger ? { node: trigger } : triggerCtx;
@@ -522,6 +561,7 @@ const descriptions = {
   "Members & groups": "People who can read the vault, and the groups that scope access.",
   "AI providers": "Subscription sign-in status on this machine, and optional custom endpoints for agents.",
   "Secrets": "Vault entries by reference. Values stay encrypted until you reveal them.",
+  "Connections": "Accounts connected with OAuth. Muster keeps and renews the tokens; agents use them without ever seeing them.",
   "Skills": "Skills installed for your agents, their sources and update status.",
   "Effective": "The configuration each agent actually receives on this machine.",
   "Profiles & diff preview": "Agent profiles and MCP servers declared in muster.toml.",
@@ -1278,6 +1318,57 @@ const views = {
       diagnostics(members), diagnostics(groups));
   },
 
+  async connections(token) {
+    const [data, providers] = await Promise.all([api("connections"), api("connection/providers")]);
+    if (token !== undefined && token !== navToken) return;
+    showCli("muster connection list");
+    const connections = Array.isArray(data.result) ? data.result : [];
+    const catalog = Array.isArray(providers.result) ? providers.result : [];
+    const STATE = {
+      active: ["success", "Active"],
+      expiring: ["warning", "Expires soon"],
+      needs_reconnect: ["danger", "Needs reconnect"],
+      not_connected: ["", "Not connected here"],
+      unreadable: ["danger", "Unreadable"],
+    };
+    const stateCell = (c) => {
+      const [tone, label] = STATE[c.state] || ["", c.state || "unknown"];
+      return el("span", {},
+        el("span", { class: "badge " + tone, "data-state": c.state || "" }, label),
+        c.message ? el("p", { class: "muted" }, c.message) : null);
+    };
+    const connectionRows = connections.map((c) => [
+      el("code", {}, c.reference),
+      c.service || "",
+      stateCell(c),
+      timeCell(c.expires_at),
+      (c.allow || []).length ? (c.allow || []).join(", ") : el("span", { class: "muted" }, "no agent yet"),
+      el("div", { class: "actions" },
+        c.state !== "active" && c.service ? button("Reconnect", () => startConnect(c.service, c.id)) : null,
+        button("Disconnect", () => act(`Disconnect ${c.reference}? Muster revokes its access at the provider when it can and deletes the tokens.`, "connection/rm", { id: c.id }), "danger")),
+    ]);
+    const providerRows = catalog.map((p) => [
+      el("strong", {}, p.display_name),
+      p.app_configured
+        ? el("span", { class: "badge success" }, "App configured")
+        : el("span", {}, el("span", { class: "badge" }, "No app yet"),
+          el("p", { class: "muted" }, "Register an OAuth app, then pipe its client id and secret, one per line, to:"),
+          commandBlock(`muster connection app ${p.id} --value-stdin`)),
+      (p.default_scopes || []).join(" ") || el("span", { class: "muted" }, "—"),
+      el("div", { class: "actions" },
+        p.app_configured ? button("Connect", () => startConnect(p.id), "primary") : null,
+        p.setup_url ? el("a", { href: p.setup_url, target: "_blank", rel: "noopener noreferrer", class: "btn" }, "Register app") : null),
+    ]);
+    render("Connections", [],
+      el("p", {}, "Connect an account instead of pasting an API key. Muster stores the tokens encrypted on this machine, renews them, and agents use them through secret_fetch without seeing them."),
+      el("h2", {}, "Connected accounts"),
+      table(["Reference", "Service", "State", "Access token expires", "Allowed agents", ""], connectionRows,
+        emptyCard("No connections yet", "Press Connect next to a provider below.")),
+      el("h2", {}, "Providers"),
+      table(["Provider", "OAuth app", "Default scopes", ""], providerRows),
+      diagnostics(data), diagnostics(providers));
+  },
+
   async secrets(token) {
     const [data, requests, leases, remote] = await Promise.all([
       api("secrets"), api("secret/requests"), api("secret/leases"), api("remote-agents"),
@@ -1871,6 +1962,7 @@ const VIEW_CLI = {
   machines: "muster machine list",
   team: "muster member list",
   secrets: "muster secret list",
+  connections: "muster connection list",
   providers: "muster provider list",
   skills: "muster skill list",
   effective: "muster effective",

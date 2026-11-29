@@ -2193,7 +2193,7 @@ fn prompt_via_local_web(
     ))
 }
 
-fn launch_prompt_browser(url: &str) -> Result<(), MusterError> {
+pub(crate) fn launch_prompt_browser(url: &str) -> Result<(), MusterError> {
     use std::process::{Command, Stdio};
     let program = if let Some(custom) = std::env::var_os(BROWSER_ENV).filter(|v| !v.is_empty()) {
         custom

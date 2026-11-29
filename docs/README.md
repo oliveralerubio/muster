@@ -7,6 +7,7 @@ Index of documentation, references, guides, security notes, and architectural de
 - [Updating Muster](guides/updating.md). `muster self update`, the opt-in scheduled update, what is verified and how to go back to an older version.
 - [Connect a machine to Muster Cloud](guides/cloud.md). Account login, linking, verified sync, export, and local cleanup on the CLI side.
 - [Releasing Muster](guides/releasing.md). How a merge to `main` becomes a tested release, and the prerelease gate before the installer serves it.
+- [Connect accounts with OAuth](guides/oauth-connections.md). Register an OAuth app per provider, connect accounts in the browser, and let agents use them without seeing tokens.
 - [Connect remote agents to a self-hosted Muster](guides/remote-agents.md). `muster mcp --http`, remote agent tokens, usage rules and `secret_fetch`, with setup for Claude web, Hermes and OpenClaw.
 - [Guía del Modo Equipo (Team Mode)](guides/team-mode.md). Guía paso a paso para configurar repositorios compartidos, flujos de invitación, enrolamiento de máquinas, quórum de administradores, revocación y rotación de secretos.
 
@@ -31,6 +32,7 @@ Index of documentation, references, guides, security notes, and architectural de
 
 ## Research
 
+- [OAuth connections](research/oauth-connections.md). How Nango refreshes tokens and how Composio models connected account states.
 - [Local session transcript investigation](research/session-transcripts.md). Observed local transcript schemas for Claude Code, Codex, OpenCode, and Antigravity.
 - [Agent credential brokers](research/agent-credential-brokers.md). How Infisical Agent Vault, Composio and Arcade attach credentials for agents, and what Muster took.
 
@@ -55,3 +57,4 @@ Index of documentation, references, guides, security notes, and architectural de
 - [ADR 0005: Signed fleet state](adr/0005-signed-fleet-state.md)
 - [ADR 0006: Self-update](adr/0006-self-update.md)
 - [ADR 0007: Remote MCP server and `secret_fetch`](adr/0007-remote-mcp-and-secret-fetch.md)
+- [ADR 0008: OAuth connections and their token store](adr/0008-oauth-connections.md)
