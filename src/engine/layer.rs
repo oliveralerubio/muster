@@ -153,17 +153,22 @@ pub fn digest(config_dir: &Path, manifest: &Manifest, machine: &str) -> String {
         .instructions_path()
         .ok()
         .and_then(|(path, _)| std::fs::read_to_string(path).ok());
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "agents": merged.agents,
         "toggles": merged.toggles,
         "mcp": merged.mcp,
         "providers": merged.ai_providers,
         "instructions": instructions,
-    })
-    .to_string();
-    let hash = canonical.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
+    if manifest.registers_builtin_mcp() && !merged.mcp.contains_key(super::BUILTIN_MCP_NAME) {
+        canonical["register_builtin_mcp"] = serde_json::Value::Bool(true);
+    }
+    let hash = canonical
+        .to_string()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
     format!("{hash:016x}")
 }
 

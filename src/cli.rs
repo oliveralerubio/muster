@@ -8,6 +8,7 @@ use clap::error::ErrorKind;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::Value;
 
+use crate::commands::mcp_server;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
 use crate::output::{self, Envelope, Format};
@@ -63,6 +64,14 @@ pub fn execute(
     params: &Params,
     interactive: bool,
 ) -> (Envelope, i32) {
+    let spec = if spec.name == mcp_server::BUILTIN.name
+        && !params.get_bool("on")
+        && !params.get_bool("off")
+    {
+        &mcp_server::BUILTIN_STATUS
+    } else {
+        spec
+    };
     let expect_signer = params.get_string("expect-signer").map(str::to_owned);
     let expect_state = params.get_string("expect-state").map(str::to_owned);
     // A Cloud pull joins a possibly different history: the signer the user

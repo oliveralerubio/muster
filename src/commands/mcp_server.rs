@@ -18,6 +18,11 @@ use crate::manifest::{Manifest, FILE_NAME};
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
 use crate::team;
 
+pub(crate) const BUILTIN_STATUS: CommandSpec = CommandSpec {
+    mutating: false,
+    ..BUILTIN
+};
+
 const NAME: ParamSpec = ParamSpec {
     name: "name",
     about: "Server name (lowercase letters, digits and '-')",
@@ -85,6 +90,29 @@ pub const RM: CommandSpec = CommandSpec {
     params: &[NAME],
     mutating: true,
     handler: rm,
+};
+
+pub const BUILTIN: CommandSpec = CommandSpec {
+    name: "mcp-server.builtin",
+    about: "Show or change registration of Muster's built-in MCP server",
+    params: &[
+        ParamSpec {
+            name: "on",
+            about: "Register the built-in server on sync",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "off",
+            about: "Remove the built-in server on sync",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+    ],
+    mutating: true,
+    handler: builtin,
 };
 
 /// Team mode: declared MCP servers are part of the team profile.
@@ -238,6 +266,37 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         ctx,
         actor.as_ref(),
         &format!("feat(mcp): remove MCP server {name}"),
+    )?;
+    Ok(result)
+}
+
+fn builtin(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    let mut manifest = Manifest::load(&ctx.config_dir)?;
+    let current = manifest.registers_builtin_mcp();
+    let register = match (params.get_bool("on"), params.get_bool("off")) {
+        (true, true) => return Err(MusterError::Usage("choose either --on or --off".into())),
+        (false, false) => return Ok(json!({ "register": current })),
+        (on, _) => on,
+    };
+    let actor = actor(ctx, &manifest)?;
+    let result = json!({ "register": register, "changed": current != register });
+    if current == register || ctx.dry_run {
+        return Ok(result);
+    }
+    let action = if register { "enable" } else { "disable" };
+    ctx.confirm(&format!(
+        "{} Muster's built-in MCP server?",
+        if register { "Enable" } else { "Disable" }
+    ))?;
+    manifest
+        .mcp_server
+        .get_or_insert_with(Default::default)
+        .register = Some(register);
+    manifest.save(&ctx.config_dir)?;
+    commit(
+        ctx,
+        actor.as_ref(),
+        &format!("feat(mcp): {action} built-in server"),
     )?;
     Ok(result)
 }

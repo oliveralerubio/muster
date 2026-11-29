@@ -337,12 +337,7 @@ fn every_read_only_tool_matches_its_cli_command() {
     let env = MusterEnv::new();
     init_machine(&env);
     seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
-    let manifest = format!(
-        "{}\n[mcp_server]\nreveal = [\"native://ci/deploy_token\"]\n\n\
-         [secrets.\"native://ci/deploy_token\"]\nallow = [\"claude\"]\n",
-        manifest_text(&env)
-    );
-    std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
+    reveal_granted_to_claude(&env);
 
     let cases: [(&str, Value, &[&str]); 3] = [
         ("plan", json!({}), &["--format", "json", "plan"]),
@@ -664,10 +659,7 @@ fn secret_reveal_is_denied_without_an_explicit_per_secret_allowance() {
     seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
     seed_secret(&env, "ci/other", "muster-OTHER-not-allowed-55");
     // Allowing a different secret does not allow this one.
-    let manifest = format!(
-        "{}\n[mcp_server]\nreveal = [\"native://ci/other-x\"]\n",
-        manifest_text(&env)
-    );
+    let manifest = manifest_with_reveal(&env, "native://ci/other-x");
     std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
 
     let mut server = McpServer::spawn(&env);
@@ -694,13 +686,7 @@ fn secret_reveal_returns_only_the_explicitly_allowed_secret() {
     let env = MusterEnv::new();
     init_machine(&env);
     seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
-    let manifest = format!(
-        "{}\n[mcp_server]\nreveal = [\"native://ci/deploy_token\"]\n\n\
-         [secrets.\"native://ci/deploy_token\"]\nallow = [\"claude\"]\n",
-        manifest_text(&env)
-    );
-    std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
-    env.run(&["trust", "resign", "--yes"]).assert().success();
+    reveal_granted_to_claude(&env);
 
     let mut server = McpServer::spawn(&env);
     server.initialize_as("claude-code");
@@ -718,12 +704,19 @@ fn secret_reveal_returns_only_the_explicitly_allowed_secret() {
     server.shutdown();
 }
 
+fn manifest_with_reveal(env: &MusterEnv, reference: &str) -> String {
+    let mut manifest: toml_edit::DocumentMut = manifest_text(env).parse().unwrap();
+    let mut reveal = toml_edit::Array::new();
+    reveal.push(reference);
+    manifest["mcp_server"]["reveal"] = toml_edit::value(reveal);
+    manifest.to_string()
+}
+
 /// Manifest listing the token for MCP reveal and granting it only to claude.
 fn reveal_granted_to_claude(env: &MusterEnv) {
     let manifest = format!(
-        "{}\n[mcp_server]\nreveal = [\"native://ci/deploy_token\"]\n\n\
-         [secrets.\"native://ci/deploy_token\"]\nallow = [\"claude\"]\n",
-        manifest_text(env)
+        "{}\n[secrets.\"native://ci/deploy_token\"]\nallow = [\"claude\"]\n",
+        manifest_with_reveal(env, "native://ci/deploy_token")
     );
     std::fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
     env.run(&["trust", "resign", "--yes"]).assert().success();

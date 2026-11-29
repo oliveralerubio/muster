@@ -88,6 +88,10 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     create_dir(&config_dir.join("vault"))?;
 
     let mut manifest = Manifest::new();
+    manifest.mcp_server = Some(manifest::McpServerConfig {
+        register: Some(true),
+        ..Default::default()
+    });
     let signer = Signer::load_or_create(&state_dir)?;
     manifest.recovery = Some(Recovery {
         recipient: recovery.recipient(),
