@@ -38,9 +38,13 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         .map(|(_, state)| state.files.into_keys().collect())
         .unwrap_or_default();
 
-    let units = crate::commands::schedule::remove_units(ctx)?;
     let state_dir = ctx.state_dir.clone();
-    let state_exists = state_dir.exists();
+    let state_exists = state_dir.symlink_metadata().is_ok();
+    if state_exists {
+        ensure_muster_state_dir(&state_dir)?;
+    }
+
+    let units = crate::commands::schedule::remove_units(ctx)?;
     let recovery_key = state_dir.join(RECOVERY_KEY_FILE);
     let recovery_key_present = recovery_key.symlink_metadata().is_ok();
     if state_exists && !ctx.dry_run {
@@ -124,6 +128,16 @@ fn ensure_muster_state_dir(dir: &Path) -> Result<(), MusterError> {
     if dir.file_name().and_then(|n| n.to_str()) != Some("muster") {
         return Err(MusterError::Operational(format!(
             "refusing to delete {}: not a Muster state directory",
+            dir.display()
+        )));
+    }
+    if std::fs::symlink_metadata(dir)
+        .map_err(|e| MusterError::Operational(format!("{}: {e}", dir.display())))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(MusterError::Operational(format!(
+            "refusing to delete {}: state directory is a symlink",
             dir.display()
         )));
     }

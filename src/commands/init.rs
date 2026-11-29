@@ -1,6 +1,7 @@
 //! `muster init`: create the config repo, this machine's identity, the offline
 //! recovery key and an empty vault.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -60,6 +61,9 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let interactive = !ctx.yes;
 
     let key_file_target = resolve_recovery_key_target(params, interactive, &state_dir)?;
+    if let Some((ref path, auto_saved)) = key_file_target {
+        validate_recovery_key_destination(path, &config_dir, &state_dir, auto_saved)?;
+    }
     if let Some((ref path, false)) = key_file_target {
         ensure_recovery_key_file_absent(path)?;
     }
@@ -150,13 +154,14 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             applied_profile: None,
         },
     );
-    manifest.save(&config_dir)?;
-    let _ = crate::fleet_state::seal(&config_dir, &state_dir, &manifest, &signer, true)?;
-    let _ = crate::git::commit_if_configured(&config_dir, "chore(fleet): initialize fleet")?;
-
+    // Once the manifest is written, the fleet records `recovery.recipient`, so
+    // the key file must never be removed if sealing or the initial git commit fails.
     if let Some(guard) = key_file_guard.as_mut() {
         guard.disarm();
     }
+    manifest.save(&config_dir)?;
+    let _ = crate::fleet_state::seal(&config_dir, &state_dir, &manifest, &signer, true)?;
+    let _ = crate::git::commit_if_configured(&config_dir, "chore(fleet): initialize fleet")?;
 
     if !agents.is_empty() {
         ctx.diag(Diagnostic::new(
@@ -329,13 +334,17 @@ fn resolve_recovery_key_target(
     state_dir: &Path,
 ) -> Result<Option<(PathBuf, bool)>, MusterError> {
     if let Some(raw) = params.get_string("recovery-key-file") {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if raw.trim().is_empty() {
             return Err(MusterError::Usage(
                 "--recovery-key-file must not be empty".into(),
             ));
         }
-        let abs = absolutize(Path::new(trimmed))?;
+        if raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\')) {
+            return Err(MusterError::Usage(format!(
+                "--recovery-key-file must point to a file path, got {raw}"
+            )));
+        }
+        let abs = absolutize(Path::new(raw))?;
         if abs.file_name().is_none() {
             return Err(MusterError::Usage(format!(
                 "--recovery-key-file must point to a file path, got {}",
@@ -352,6 +361,56 @@ fn resolve_recovery_key_target(
     Ok(None)
 }
 
+const RESERVED_STATE_ENTRIES: &[&str] = &[
+    crate::fleet_state::TRUST_FILE,
+    "machine-name",
+    "identity.txt",
+    "signing.key",
+    "generations",
+    "secret-leases.json",
+    "mutation.lock",
+    "history.jsonl",
+];
+
+fn validate_recovery_key_destination(
+    target: &Path,
+    config_dir: &Path,
+    state_dir: &Path,
+    auto_saved: bool,
+) -> Result<(), MusterError> {
+    let resolved_target = resolve_canonical_path(target)?;
+    let resolved_config = resolve_canonical_path(config_dir)?;
+    if resolved_target == resolved_config || resolved_target.starts_with(&resolved_config) {
+        return Err(MusterError::Usage(format!(
+            "refusing to write recovery key inside the config repository: {}",
+            target.display()
+        )));
+    }
+    if !auto_saved {
+        let resolved_state = resolve_canonical_path(state_dir)?;
+        if resolved_target == resolved_state {
+            return Err(MusterError::Usage(format!(
+                "--recovery-key-file must not be the state directory: {}",
+                target.display()
+            )));
+        }
+        if let Ok(rel) = resolved_target.strip_prefix(&resolved_state) {
+            if let Some(Component::Normal(first)) = rel.components().next() {
+                if RESERVED_STATE_ENTRIES
+                    .iter()
+                    .any(|entry| first == OsStr::new(entry))
+                {
+                    return Err(MusterError::Usage(format!(
+                        "refusing to write recovery key to Muster state file: {}",
+                        target.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn absolutize(path: &Path) -> Result<PathBuf, MusterError> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -364,10 +423,53 @@ fn absolutize(path: &Path) -> Result<PathBuf, MusterError> {
     for component in joined.components() {
         match component {
             Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
             other => normalized.push(other.as_os_str()),
         }
     }
     Ok(normalized)
+}
+
+fn resolve_canonical_path(path: &Path) -> Result<PathBuf, MusterError> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| MusterError::Operational(format!("cannot read current directory: {e}")))?
+            .join(path)
+    };
+    if let Ok(canon) = fs::canonicalize(&joined) {
+        return Ok(canon);
+    }
+    if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return Ok(canon_parent.join(name));
+        }
+    }
+    let abs = absolutize(&joined)?;
+    let mut existing = abs.as_path();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut base = if existing.exists() {
+        fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf())
+    } else {
+        existing.to_path_buf()
+    };
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
 }
 
 fn ensure_recovery_key_file_absent(path: &Path) -> Result<(), MusterError> {

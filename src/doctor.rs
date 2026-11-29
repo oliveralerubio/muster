@@ -437,8 +437,8 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
         expect_mode(&leases, 0o600, &mut diags, repairs);
     }
     let recovery_key = ctx.state_dir.join(crate::commands::init::RECOVERY_KEY_FILE);
-    if recovery_key.symlink_metadata().is_ok() {
-        if recovery_key.is_file() {
+    if let Ok(meta) = recovery_key.symlink_metadata() {
+        if meta.file_type().is_file() {
             expect_mode(&recovery_key, 0o600, &mut diags, repairs);
         }
         diags.push(

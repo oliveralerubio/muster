@@ -458,3 +458,167 @@ fn second_init_and_uninstall_preserve_recovery_key_file() {
     assert!(fresh_env.ok());
     assert_valid_recovery_key_file(&key_path);
 }
+
+#[test]
+fn explicit_recovery_key_file_rejects_config_repo_and_reserved_state_paths() {
+    let cases = [
+        "config_file",
+        "config_manifest",
+        "config_parent_traversal",
+        "state_identity",
+    ];
+    for case in cases {
+        let env = MusterEnv::new();
+        let target = match case {
+            "config_file" => env.config_dir().join("recovery.key"),
+            "config_manifest" => env.config_dir().join("muster.toml"),
+            "config_parent_traversal" => env.config_dir().join("../muster/recovery.key"),
+            "state_identity" => state_dir(&env).join("identity.txt"),
+            _ => unreachable!(),
+        };
+        let target_str = target.to_str().expect("utf-8 path");
+        let (out, res) = env.run_json(&[
+            "--format",
+            "json",
+            "init",
+            "--yes",
+            "--recovery-key-file",
+            target_str,
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{case}: must fail with usage error exit 2"
+        );
+        assert!(!res.ok());
+        assert!(
+            !env.config_dir().join("muster.toml").exists(),
+            "{case}: fleet must remain uninitialised"
+        );
+        assert!(
+            !state_dir(&env).join("identity.txt").exists(),
+            "{case}: machine identity must not be created"
+        );
+    }
+}
+
+#[test]
+fn explicit_recovery_key_file_preserves_trailing_spaces() {
+    let env = MusterEnv::new();
+    let target = env.path().join("backup.key ");
+    let trimmed = env.path().join("backup.key");
+    let target_str = target.to_str().expect("utf-8 path");
+
+    let (output, envelope) = env.run_json(&[
+        "--format",
+        "json",
+        "init",
+        "--yes",
+        "--recovery-key-file",
+        target_str,
+    ]);
+    assert!(
+        output.status.success(),
+        "trailing space filename must exit 0"
+    );
+    assert_no_key_in_output(&output);
+    assert_eq!(envelope.result()["recovery_key_file"], target_str);
+    assert_valid_recovery_key_file(&target);
+    assert!(
+        !trimmed.exists(),
+        "trimmed filename must not be created instead of requested path"
+    );
+}
+
+#[test]
+fn failed_git_commit_keeps_recovery_key_file() {
+    let env = MusterEnv::new();
+    let hooks_dir = env.path().join("hooks");
+    std::fs::create_dir_all(&hooks_dir).expect("hooks dir");
+    let pre_commit = hooks_dir.join("pre-commit");
+    std::fs::write(&pre_commit, "#!/bin/sh\nexit 1\n").expect("write hook");
+    std::fs::set_permissions(&pre_commit, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod hook");
+
+    let gitconfig = env.path().join(".gitconfig");
+    std::fs::write(
+        &gitconfig,
+        format!(
+            "[user]\n\tname = Test\n\temail = test@localhost\n[core]\n\thooksPath = {}\n",
+            hooks_dir.display()
+        ),
+    )
+    .expect("write gitconfig");
+
+    let mut cmd = env.run(&["--format", "json", "init", "--yes"]);
+    cmd.env("CLAUDECODE", "1");
+    let (output, envelope) = support::json(cmd);
+    assert!(
+        !output.status.success(),
+        "failing pre-commit hook must cause init to fail"
+    );
+    assert!(!envelope.ok());
+    assert!(
+        env.config_dir().join("muster.toml").is_file(),
+        "manifest was already written before commit"
+    );
+    assert_valid_recovery_key_file(&default_recovery_key_path(&env));
+}
+
+#[test]
+fn uninstall_refuses_symlinked_state_dir_and_preserves_target_files() {
+    let env = MusterEnv::new();
+    let real_target = env.path().join("external-state");
+    std::fs::create_dir_all(&real_target).expect("create external state dir");
+    std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod external state dir");
+    std::os::unix::fs::symlink(&real_target, state_dir(&env)).expect("symlink state dir");
+
+    let mut init_cmd = env.run(&["--format", "json", "init", "--yes"]);
+    init_cmd.env("CLAUDECODE", "1");
+    let (init_out, _) = support::json(init_cmd);
+    assert!(init_out.status.success());
+
+    let unrelated = real_target.join("unrelated.txt");
+    std::fs::write(&unrelated, "keep-unrelated\n").expect("write unrelated file");
+
+    let (un_out, un_env) = env.run_json(&["--format", "json", "uninstall", "--yes"]);
+    assert_eq!(
+        un_out.status.code(),
+        Some(1),
+        "uninstall must refuse symlinked state_dir"
+    );
+    assert!(!un_env.ok());
+    assert_eq!(
+        std::fs::read_to_string(&unrelated).expect("read unrelated file"),
+        "keep-unrelated\n",
+        "unrelated file in symlink target must not be deleted"
+    );
+    assert_valid_recovery_key_file(&real_target.join("recovery.key"));
+}
+
+#[test]
+fn doctor_fix_does_not_chmod_symlink_target_of_recovery_key() {
+    let env = MusterEnv::new();
+    let (init_out, _) = env.run_json(&["--format", "json", "init", "--yes"]);
+    assert!(init_out.status.success());
+
+    let unrelated = env.path().join("unrelated-target.txt");
+    std::fs::write(&unrelated, "not-a-key\n").expect("write unrelated");
+    std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod unrelated");
+    std::os::unix::fs::symlink(&unrelated, default_recovery_key_path(&env))
+        .expect("symlink recovery.key");
+
+    let (doc_out, doc_env) = env.run_json(&["--format", "json", "doctor", "--offline", "--fix"]);
+    assert!(doc_out.status.success());
+    assert!(
+        diag_by_code(&doc_env, "recovery_key_on_disk").is_some(),
+        "doctor must still warn on recovery.key entry"
+    );
+    assert_eq!(
+        file_mode(&unrelated),
+        0o644,
+        "doctor --fix must not chmod symlink target of recovery.key"
+    );
+}
