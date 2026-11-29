@@ -334,6 +334,26 @@ impl crate::broker::CredentialResolver for LocalCredentials {
             return Ok(None);
         }
         let local = Local::open(&self.config_dir, &self.state_dir)?;
+        // The usage rule comes from the declared `service`; the token must be
+        // that provider's, or it would go to another provider's hosts.
+        let declared = crate::manifest::Manifest::load(&self.config_dir)?
+            .secrets
+            .get(reference.as_str())
+            .and_then(|p| p.service.clone());
+        let id = connection_id(reference.as_str()).unwrap_or_default();
+        if let (Some(declared), Some(stored)) = (declared, local.tokens.load(id)?) {
+            if stored.service != declared {
+                return Err(MusterError::Usage(format!(
+                    "{reference} holds tokens for `{}` but is declared for `{declared}`; \
+                     run `muster connection rm {id}` and connect it again",
+                    stored.service
+                ))
+                .with_diagnostic(
+                    "connection_service_conflict",
+                    Some(format!("muster connection rm {id}")),
+                ));
+            }
+        }
         credential_for(&local.connections(), reference.as_str())
     }
 }

@@ -808,6 +808,100 @@ fn secret_fetch_uses_the_current_connection_token_without_showing_it() {
         "{envelope}"
     );
     assert_eq!(s.fake.state().api_bearers.len(), 1);
+
+    // With `approval = "each"`, an approval granted for one project does not
+    // cover a fetch outside it.
+    set_policy_line(&s, "oauth://fake", "approval", "\"each\"");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let leases = serde_json::json!({
+        "requests": [],
+        "leases": [{
+            "id": "lease-1", "reference": "oauth://fake", "agent": "claude",
+            "project": "other-project", "granted_at": now, "expires_at": now + 600,
+            "granted_by": "human",
+        }],
+    });
+    std::fs::write(
+        state_dir(&s.env).join("secret-leases.json"),
+        leases.to_string(),
+    )
+    .unwrap();
+    let (_, envelope) = s.json(&[
+        "secret",
+        "fetch",
+        "oauth://fake",
+        "--agent",
+        "claude",
+        "--url",
+        &url,
+    ]);
+    assert_eq!(
+        diag_code(&envelope),
+        "secret_approval_required",
+        "{envelope}"
+    );
+    assert_eq!(s.fake.state().api_bearers.len(), 1);
+}
+
+/// Set `key = value` in the `[secrets."<reference>"]` table of muster.toml and
+/// sign the change, as an admin editing the declaration would.
+fn set_policy_line(s: &Setup, reference: &str, key: &str, value: &str) {
+    let path = s.env.config_dir().join("muster.toml");
+    let manifest = std::fs::read_to_string(&path).unwrap();
+    let header = format!("[secrets.\"{reference}\"]\n");
+    let start = manifest.find(&header).unwrap() + header.len();
+    let end = manifest[start..]
+        .find("\n[")
+        .map_or(manifest.len(), |i| start + i + 1);
+    let mut table: Vec<String> = manifest[start..end]
+        .lines()
+        .filter(|l| !l.starts_with(&format!("{key} =")))
+        .map(str::to_owned)
+        .collect();
+    table.insert(0, format!("{key} = {value}"));
+    let updated = format!(
+        "{}{}\n{}",
+        &manifest[..start],
+        table.join("\n"),
+        &manifest[end..]
+    );
+    std::fs::write(&path, updated).unwrap();
+    s.ok(&["trust", "resign", "--yes"]);
+}
+
+// 9b. A declaration whose `service` was changed after connecting never sends
+//     the stored provider's token to the other provider's hosts.
+#[test]
+fn secret_fetch_refuses_a_token_from_another_provider() {
+    let s = Setup::new(true);
+    assert!(s.connect(&["--allow", "claude"]).ok());
+    let path = s.env.config_dir().join("muster.toml");
+    let port = s.fake.port;
+    let mut manifest = std::fs::read_to_string(&path).unwrap();
+    manifest.push_str(&format!(
+        "\n[secrets.\"oauth://fake\".fetch]\nhosts = [\"127.0.0.1:{port}\"]\nprivate_network = true\n"
+    ));
+    std::fs::write(&path, manifest).unwrap();
+    set_policy_line(&s, "oauth://fake", "service", "\"other\"");
+    let url = format!("{}/api/user", s.fake.base());
+    let (_, envelope) = s.json(&[
+        "secret",
+        "fetch",
+        "oauth://fake",
+        "--agent",
+        "claude",
+        "--url",
+        &url,
+    ]);
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    assert!(
+        envelope.to_string().contains("declared for `other`"),
+        "{envelope}"
+    );
+    assert!(s.fake.state().api_bearers.is_empty(), "nothing was sent");
 }
 
 // 12. A provider that echoes what it received in its error text (the refresh

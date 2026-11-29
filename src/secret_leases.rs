@@ -196,19 +196,18 @@ pub fn check_or_request(
     source: &str,
 ) -> Result<Option<String>, MusterError> {
     let mut store = Store::open(state)?;
-    if store
-        .data
-        .leases
-        .iter()
-        .any(|l| l.reference == reference && l.agent == agent && l.expires_at > now())
-    {
+    if store.data.leases.iter().any(|l| {
+        // A lease for `agent@project` covers that project only, never a
+        // fetch outside it.
+        l.reference == reference && l.agent == agent && l.project.is_none() && l.expires_at > now()
+    }) {
         return Ok(None);
     }
     if let Some(request) = store
         .data
         .requests
         .iter()
-        .find(|r| r.reference == reference && r.agent == agent)
+        .find(|r| r.reference == reference && r.agent == agent && r.project.is_none())
     {
         return Ok(Some(request.id.clone()));
     }
