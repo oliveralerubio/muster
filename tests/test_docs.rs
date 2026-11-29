@@ -246,13 +246,15 @@ fn rewrite_relative_links_to_root(content: &str, source_rel: &str) -> String {
             continue;
         }
 
-        out.push_str(&rewrite_line_links_outside_code(line, &base_dir, &root));
+        out.push_str(&rewrite_line_links_outside_code(
+            line, &base_dir, &root, source_rel,
+        ));
     }
 
     out
 }
 
-fn rewrite_link_target(raw_target: &str, base_dir: &Path, root: &Path) -> String {
+fn rewrite_link_target(raw_target: &str, base_dir: &Path, root: &Path, source_rel: &str) -> String {
     let trimmed = raw_target.trim();
     let (url_part, rest_suffix) = if trimmed.starts_with('<') && trimmed.ends_with('>') {
         (&trimmed[1..trimmed.len() - 1], "")
@@ -265,9 +267,11 @@ fn rewrite_link_target(raw_target: &str, base_dir: &Path, root: &Path) -> String
         || url_part.starts_with("http://")
         || url_part.starts_with("https://")
         || url_part.starts_with("mailto:")
-        || url_part.starts_with('#')
     {
         return raw_target.to_owned();
+    }
+    if url_part.starts_with('#') {
+        return format!("{source_rel}{url_part}{rest_suffix}");
     }
     let (path_part, frag_part) = match url_part.find('#') {
         Some(idx) => (&url_part[..idx], &url_part[idx..]),
@@ -307,7 +311,12 @@ fn skip_inline_code_at(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn rewrite_line_links_outside_code(line: &str, base_dir: &Path, root: &Path) -> String {
+fn rewrite_line_links_outside_code(
+    line: &str,
+    base_dir: &Path,
+    root: &Path,
+    source_rel: &str,
+) -> String {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0;
@@ -340,7 +349,8 @@ fn rewrite_line_links_outside_code(line: &str, base_dir: &Path, root: &Path) -> 
                 }
                 if k < bytes.len() && bytes[k] == b')' {
                     out.push_str(&line[i..target_start]);
-                    let rewritten = rewrite_link_target(&line[target_start..k], base_dir, root);
+                    let rewritten =
+                        rewrite_link_target(&line[target_start..k], base_dir, root, source_rel);
                     out.push_str(&rewritten);
                     out.push(')');
                     i = k + 1;
@@ -956,7 +966,32 @@ fn readme_supported_agents_table_lists_all_stable_adapters() {
             .unwrap_or(trimmed)
             .strip_suffix('|')
             .unwrap_or(trimmed);
-        inner.split('|').map(|c| c.trim().to_owned()).collect()
+        let bytes = inner.as_bytes();
+        let mut cells = Vec::new();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'`' {
+                if let Some(end) = skip_inline_code_at(bytes, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            if bytes[i] == b'|' {
+                cells.push(inner[start..i].trim().to_owned());
+                i += 1;
+                start = i;
+                continue;
+            }
+            let ch = inner[i..].chars().next().expect("valid utf8");
+            i += ch.len_utf8();
+        }
+        cells.push(inner[start..].trim().to_owned());
+        cells
     };
 
     let headers = split_cells(table_rows[0]);
