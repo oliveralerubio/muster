@@ -87,7 +87,7 @@ function scheduleNextProbe(delayMs) {
     reconnectTimer = null;
     let status = 0;
     try {
-      status = (await fetch("/api/status")).status;
+      status = (await fetch("/api/onboarding")).status;
     } catch {
       reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX);
       scheduleNextProbe(reconnectDelay);
@@ -230,7 +230,7 @@ function table(headers, rows, empty, cls, widths) {
     && (cell.tagName === "BUTTON" || (cell.getAttribute("class") || "").includes("actions"));
   const label = headers.filter(Boolean).join(", ");
   // Column widths travel as wN classes on the header cells (the panel's CSP
-  // blocks inline styles, so style="" and <col style> are silently dropped),
+  // blocks inline styles, so inline style attributes and <col> width styles are silently dropped),
   // switching the table to fixed layout like .fleet-table: auto layout gave
   // every column its one-line content width, overflowed the container and
   // crushed the Actions column to a sliver on wide fleets.
@@ -324,6 +324,102 @@ async function openConfirm({ title, message, onConfirm }) {
   const confirmed = await askConfirm(message, title);
   if (confirmed && onConfirm) return onConfirm();
   return confirmed;
+}
+
+// In-app prompt: an accessible modal <dialog> (focus trapped, Escape cancels).
+function askPrompt(message, defaultValue, title, actionLabel, opts) {
+  if (typeof document === "undefined" || !document.body || typeof document.body.appendChild !== "function") {
+    return Promise.resolve(typeof prompt === "function" ? prompt(message, defaultValue || "") : null);
+  }
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const multiline = Boolean(opts && opts.multiline);
+    const input = multiline
+      ? el("textarea", { id: "prompt-input", rows: "5", spellcheck: "false", placeholder: (opts && opts.placeholder) || "" })
+      : el("input", { id: "prompt-input", type: "text", autocomplete: "off", placeholder: (opts && opts.placeholder) || "" });
+    input.value = defaultValue || "";
+    const ok = el("button", { type: "submit", class: "btn primary", id: "prompt-ok" }, actionLabel || "OK");
+    const cancel = el("button", { type: "button", class: "btn", id: "prompt-cancel" }, "Cancel");
+    const form = el("form", { class: "prompt-form" },
+      el("h2", { id: "prompt-title" }, title || "Enter a value"),
+      el("label", { class: "prompt-message", for: "prompt-input", id: "prompt-desc" }, message),
+      input,
+      el("div", { class: "actions confirm-actions" }, cancel, ok));
+    const dlg = el("dialog", { class: "confirm-dialog prompt-dialog", "aria-labelledby": "prompt-title", "aria-describedby": "prompt-desc" }, form);
+    let result = null;
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      result = input.value;
+      dlg.close();
+    });
+    cancel.addEventListener("click", () => dlg.close());
+    const focusables = [input, cancel, ok];
+    dlg.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); dlg.close(); return; }
+      if (e.key !== "Tab") return;
+      const idx = focusables.indexOf(document.activeElement);
+      if (e.shiftKey) {
+        if (idx <= 0) { e.preventDefault(); focusables[focusables.length - 1].focus(); }
+      } else if (idx === focusables.length - 1) {
+        e.preventDefault();
+        focusables[0].focus();
+      }
+    });
+    dlg.addEventListener("close", () => {
+      dlg.remove();
+      if (opener && opener.isConnected && typeof opener.focus === "function") opener.focus();
+      resolve(result);
+    });
+    document.body.appendChild(dlg);
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    input.focus();
+  });
+}
+
+function shellQuote(word) {
+  const s = String(word || "");
+  if (s && /^[A-Za-z0-9_.\-/:@=+,%]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+async function copyCommand(command, note) {
+  let copied = false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(command);
+      copied = true;
+    }
+  } catch (err) { /* clipboard unavailable: the command is still shown in the toast */ }
+  const prefix = note
+    ? (copied ? `Copied (${note}): ` : `${note}: `)
+    : (copied ? "Copied: " : "Run in your terminal: ");
+  toast(prefix + command, "info", true);
+}
+
+function commandBlock(command, copyLabel, note) {
+  return el("div", { class: "cmd-block" },
+    el("pre", { class: "cmd-code" }, el("code", {}, command)),
+    button(copyLabel || "Copy", () => copyCommand(command, note)));
+}
+
+function buildJoinCommands(remoteUrl, signerFingerprint) {
+  const pull = `muster sync --remote ${shellQuote(remoteUrl)} --pull`
+    + (signerFingerprint ? ` --expect-signer ${shellQuote(signerFingerprint)}` : "");
+  return `${pull}\nmuster enroll`;
+}
+
+const ONBOARDING_DISMISSED_KEY = "muster-onboarding-dismissed";
+let skillsDotLoaded = false;
+
+async function fetchOnboarding() {
+  const data = await api("onboarding", undefined, true);
+  if (data && data.ok && data.result && typeof data.result === "object") return data.result;
+  return null;
+}
+
+function refreshSkillsDot() {
+  skillsDotLoaded = true;
+  api("skills", undefined, true).then((data) => updateSkillsDot(data.result)).catch(() => {});
 }
 
 // Stable identity of the focused control, so focus can return to its replacement.
@@ -454,9 +550,146 @@ function driftReasonLabel(reason) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-// Friendly empty state: a title and a helper line (strings or nodes).
-function emptyCard(title, ...help) {
-  return el("div", { class: "empty-card" }, el("strong", {}, title), el("p", {}, ...help));
+// Friendly empty state: a title, a helper line, and optional block actions/commands.
+function emptyCard(title, ...items) {
+  const inline = [];
+  const blocks = [];
+  for (const item of items.flat(Infinity)) {
+    if (item === null || item === undefined) continue;
+    if (item instanceof Node && (item.tagName === "DIV" || item.tagName === "PRE")) blocks.push(item);
+    else inline.push(item);
+  }
+  return el("div", { class: "empty-card" },
+    el("strong", {}, title),
+    inline.length ? el("p", {}, ...inline) : null,
+    ...blocks);
+}
+
+function renderWelcome(ob) {
+  showCli("muster init");
+  const configPath = ob && ob.config_path ? ob.config_path : "~/.config/muster";
+  const checkBtn = button("Check again", () => show("dashboard"), "primary");
+  const welcomeCard = el("section", { class: "welcome-card", "aria-labelledby": "welcome-title" },
+    el("h2", { id: "welcome-title" }, "Welcome to Muster"),
+    el("p", { class: "welcome-lead" },
+      "No Muster configuration was found at ",
+      el("code", {}, configPath),
+      ". Choose one of the two ways below to set up this machine in your terminal."),
+    el("div", { class: "welcome-options" },
+      el("div", { class: "welcome-option" },
+        el("h3", {}, el("span", { class: "welcome-step-num", "aria-hidden": "true" }, "1"), "Start a new fleet on this machine"),
+        el("p", {}, "Create your config repository, local machine identity, and offline recovery key."),
+        commandBlock("muster init", "Copy command", "run in your terminal")),
+      el("div", { class: "welcome-option" },
+        el("h3", {}, el("span", { class: "welcome-step-num", "aria-hidden": "true" }, "2"), "Join an existing fleet"),
+        el("p", {}, "Pull your fleet repository from Git, then submit an enrollment request for this machine."),
+        commandBlock("muster sync --remote <git-url> --pull\nmuster enroll", "Copy commands", "run on this machine"))),
+    el("div", { class: "welcome-foot" },
+      el("p", {}, "After running ", el("code", {}, "muster init"), " or enrolling, click Check again to open the live Dashboard."),
+      button("Check again", () => show("dashboard"), "primary")));
+  render("Dashboard", [checkBtn], welcomeCard);
+}
+
+function renderUninitializedTab(tabTitle, ob) {
+  showCli("muster init");
+  const configPath = ob && ob.config_path ? ob.config_path : "~/.config/muster";
+  render(tabTitle || "Setup required", [button("Check again", () => show(current), "primary")],
+    el("section", { class: "empty-card setup-notice", "aria-labelledby": "setup-notice-title" },
+      el("strong", { id: "setup-notice-title" }, `Initialize Muster before opening ${tabTitle || "this view"}`),
+      el("p", {},
+        "No Muster configuration exists at ",
+        el("code", {}, configPath),
+        " yet. Run ",
+        el("code", {}, "muster init"),
+        " to start a new fleet, or pull an existing fleet repository and enroll."),
+      commandBlock("muster init", "Copy command", "run in your terminal"),
+      el("div", { class: "empty-actions" },
+        button("Go to Welcome setup", () => show("dashboard"), "primary"),
+        button("Check again", () => show(current)))));
+}
+
+function buildOnboardingChecklist(ob, scheduleEnabled) {
+  if (!ob || ob.initialized !== true) return null;
+  if (localStorage.getItem(ONBOARDING_DISMISSED_KEY) === "1") return null;
+  const unmanagedCount = Number(ob.unmanaged_skills_count || 0);
+  const step1Done = Boolean(ob.has_agent_config) && unmanagedCount === 0;
+  const step2Done = Boolean(ob.has_remote);
+  const step3Done = Number(ob.machine_count || 0) > 1;
+  const step4Done = Boolean(ob.schedule_enabled || scheduleEnabled);
+
+  const steps = [
+    {
+      title: "Configure or import your agents",
+      done: step1Done,
+      detail: unmanagedCount > 0
+        ? `${unmanagedCount} unmanaged ${unmanagedCount === 1 ? "skill" : "skills"} found on disk ready to import into Muster.`
+        : step1Done
+          ? "Shared agent configuration is set up."
+          : "Add shared instructions (AGENTS.md), skills, or MCP servers for your agents.",
+      actions: step1Done ? [] : [
+        button(unmanagedCount > 0 ? `Open Skills (${unmanagedCount})` : "Open Skills", () => show("skills")),
+        button("Profiles & diff", () => show("profiles")),
+      ],
+    },
+    {
+      title: "Sync to a Git remote",
+      done: step2Done,
+      detail: step2Done
+        ? (ob.remote_url ? `Connected to ${ob.remote_url}.` : "Git remote configured.") + (ob.has_synced ? "" : " Click Sync now to run your first sync.")
+        : "Back up your config repository and share it across machines.",
+      command: step2Done ? null : "muster sync --remote <your-git-repo-url>",
+      actions: [],
+    },
+    {
+      title: "Add a second machine",
+      done: step3Done,
+      detail: step3Done
+        ? `${ob.machine_count} machines enrolled in this fleet.`
+        : (ob.has_remote && ob.remote_url)
+          ? "Run these commands on your second machine, then approve it in Machines."
+          : "Configure a Git remote first, then enroll another machine.",
+      command: (!step3Done && ob.has_remote && ob.remote_url)
+        ? buildJoinCommands(ob.remote_url, ob.signer_fingerprint)
+        : null,
+      actions: step3Done ? [] : [button("Open Machines", () => show("machines"))],
+    },
+    {
+      title: "Turn on automatic sync",
+      done: step4Done,
+      detail: step4Done
+        ? "Automatic sync is turned on for this machine."
+        : "Keep this machine's AI agent setup synced automatically on a schedule.",
+      actions: step4Done ? [] : [button("Configure automatic sync", () => {
+        const target = $("#ops-enable") || $("#ops-title");
+        if (target) {
+          if (typeof target.scrollIntoView === "function") target.scrollIntoView({ behavior: "smooth", block: "center" });
+          if (typeof target.focus === "function") target.focus();
+        }
+      })],
+    },
+  ];
+
+  const completed = steps.filter((step) => step.done).length;
+  if (completed === steps.length) return null;
+
+  const card = el("section", { class: "checklist-card", "aria-labelledby": "checklist-title" },
+    el("div", { class: "checklist-head" },
+      el("div", { class: "checklist-head-text" },
+        el("h2", { id: "checklist-title" }, "Get started"),
+        el("span", { class: "badge info" }, `${completed} of ${steps.length} complete`)),
+      button("Dismiss", () => {
+        localStorage.setItem(ONBOARDING_DISMISSED_KEY, "1");
+        if (typeof card.remove === "function") card.remove();
+        else card.hidden = true;
+      })),
+    el("ol", { class: "checklist-list" }, steps.map((step) => el("li", { class: "checklist-item" + (step.done ? " is-done" : "") },
+      el("span", { class: "checklist-mark", "aria-hidden": "true" }, step.done ? "✓" : ""),
+      el("div", { class: "checklist-body" },
+        el("span", { class: "checklist-title" }, step.title),
+        el("p", { class: "checklist-detail" }, step.detail),
+        step.command ? commandBlock(step.command, "Copy") : null,
+        step.actions && step.actions.length ? el("div", { class: "checklist-actions" }, step.actions) : null)))));
+  return card;
 }
 
 // Machine identity shared by Dashboard and Machines: name over platform, plus an optional status pill.
@@ -487,7 +720,7 @@ function machineIdentity(m, current) {
 }
 
 const views = {
-  async dashboard(token) {
+  async dashboard(token, ob) {
     const [data, schedule, agentsData] = await Promise.all([api("status"), api("schedule"), api("agents")]);
     if (token !== undefined && token !== navToken) return;
     // Both fetches race to set the footer hint; the dashboard's own command wins.
@@ -672,11 +905,13 @@ const views = {
     const manualPrompt = hasRemote
       ? "Sync this machine and reachable fleet machines now? Muster will apply the latest shared setup here and over SSH."
       : "Sync this machine now? Muster will get the latest shared setup and apply it.";
+    const checklist = buildOnboardingChecklist(ob, Boolean(s.enabled));
     render("Dashboard", [],
       el("dl", { class: "plates", "aria-label": "Fleet status" },
         plate("Machines", String(machines.length), fleetSub),
         plate("Needs attention", String(attentionCount), attentionSub, attentionCount > 0),
         plate("Last sync", syncFigure, syncSub, false, !r.sync)),
+      checklist,
       attentionCount > 0 ? attentionSection : null,
       sectionHead("Fleet"),
       fleet,
@@ -759,7 +994,15 @@ const views = {
       table(["ID", "Kind", "Base URL", "Default model", "Key reference", "Receiving agents", ""],
         providers.map((p) => [p.id, p.kind, p.base_url || "", p.default_model || "", p.key || "", (p.agents || []).join(", "),
           button("Remove", () => act(`Remove provider ${p.id}?`, "provider/rm", { id: p.id }), "danger")]),
-        "No providers configured."),
+        emptyCard("No custom providers configured",
+          "Add a custom endpoint below if you use API keys, a proxy gateway like LiteLLM or OpenRouter, or local Ollama models.",
+          el("div", { class: "empty-actions" }, button("Add a provider", () => {
+            const input = $("#provider-id");
+            if (input) {
+              if (typeof input.scrollIntoView === "function") input.scrollIntoView({ behavior: "smooth", block: "center" });
+              input.focus();
+            }
+          })))),
       el("h2", {}, "Default provider for agent"),
       useForm,
       el("h2", {}, "Add provider"), form);
@@ -767,12 +1010,14 @@ const views = {
     render("AI providers", [],
       el("h2", {}, "Subscriptions on this machine"),
       el("p", { class: "muted" }, "Claude Pro/Max and ChatGPT plan logins stay on this machine and need no setup here. To sign in, run the command in a terminal."),
-      table(["Agent", "Status", "Sign in"], subscriptionRows, "No subscription agents found."),
+      table(["Agent", "Status", "Sign in"], subscriptionRows,
+        emptyCard("No subscription agents detected",
+          "Install Claude Code or Codex on this machine to check subscription sign-in status here.")),
       custom,
       diagnostics(data));
   },
 
-  async machines(token) {
+  async machines(token, ob) {
     const data = await api("machines");
     if (token !== undefined && token !== navToken) return;
     const r = data.result || {};
@@ -792,16 +1037,7 @@ const views = {
     const hasActions = machines.some((m) => !m.is_current);
     const nameCell = (m, current) => machineIdentity(m, current);
     const statusCell = (m) => (m.status ? machineState(m.status) : el("span", { class: "muted" }, "—"));
-    const enrollCommand = "muster machine add <host>";
-    const enroll = button("Copy enroll command", async () => {
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(enrollCommand);
-        copied = true;
-      } catch (err) { /* clipboard unavailable: the command is still shown in the toast */ }
-      toast((copied ? "Copied (run on an enrolled admin machine over SSH): " : "Run on an enrolled admin machine over SSH: ") + enrollCommand, "info", true);
-    }, "primary");
-    enroll.title = "Copies " + enrollCommand + " (run from an enrolled admin machine over SSH)";
+    const addMachineBtn = button("Add a machine", () => openAddMachineDialog(ob), "primary");
     const assignMachine = selectInput("Machine", machines.map((m) => m.name));
     const assignRole = textInput("Role", { placeholder: "role (optional)" });
     const assignProfile = textInput("Profile", { placeholder: "profile (optional)" });
@@ -822,7 +1058,7 @@ const views = {
     // Percentages for the fixed column layout; Actions fits Sync + Remove side by side.
     const colPct = { Machine: 20, Version: 8, Role: 10, Profile: 12, Agents: 30, Status: 12, "Last sync": 14, Actions: 16 };
     const widths = headers.map((h) => colPct[h]);
-    render("Machines", [enroll],
+    render("Machines", [addMachineBtn],
       sectionHead("Enrolled"),
       table(headers,
         machines.map((m) => [nameCell(m, m.is_current),
@@ -853,12 +1089,13 @@ const views = {
       + (pending.length ? `, ${pending.length} pending` : ""));
   },
 
-  async team(token) {
+  async team(token, ob) {
     const [members, groups] = await Promise.all([api("members"), api("groups")]);
     if (token !== undefined && token !== navToken) return;
     showCli("muster member list");
     const mList = (members.result && members.result.members) || [];
     const gList = (groups.result && groups.result.groups) || [];
+    const teamMode = ob && typeof ob.team_mode === "boolean" ? ob.team_mode : mList.length > 0;
 
     const memberRows = mList.map((m) => {
       const actions = [];
@@ -867,8 +1104,8 @@ const views = {
         actions.push(button("Reject", () => act(`Reject member ${m.name}? Their invitation and recorded approvals are discarded.`, "member/reject", { name: m.name }), "danger"));
       } else {
         const nextRole = m.role === "admin" ? "member" : "admin";
-        actions.push(button("Set profile", () => {
-          const next = prompt(`Profile for ${m.name} (empty to clear):`, m.profile || "");
+        actions.push(button("Set profile", async () => {
+          const next = await askPrompt(`Profile for ${m.name} (leave empty to clear):`, m.profile || "", "Set member profile", "Continue");
           if (next === null) return undefined;
           return act(`${next.trim() ? "Assign profile " + next.trim() : "Clear profile"} for ${m.name}?`, "member/profile", { name: m.name, profile: next.trim() });
         }));
@@ -919,7 +1156,7 @@ const views = {
         const role = newMemberRole.value;
         const profile = newMemberProfile.value.trim();
         return (async () => {
-          if (!confirm(`Invite ${name} as ${role}${profile ? " with profile " + profile : ""}?`)) return;
+          if (!(await askConfirm(`Invite ${name} as ${role}${profile ? " with profile " + profile : ""}?`, "Invite member", "Invite"))) return;
           const added = await api("member/add", { confirm: true, name, role });
           if (!added.ok) toast(failMessage(added));
           else if (profile) {
@@ -963,10 +1200,29 @@ const views = {
         }, "danger"))
       : null;
 
+    const soloCallout = !teamMode
+      ? el("div", { class: "callout callout-info", role: "note" },
+        el("strong", {}, "Solo mode"),
+        el("p", {}, "You are currently in solo mode (implicit owner). Inviting your first member activates team mode."))
+      : null;
+
     render("Members & groups", [],
-      el("h2", {}, "Members"), table(["Name", "Role", "Status", "Groups", "Profile", ""], memberRows, "No members configured."),
+      soloCallout,
+      el("h2", {}, "Members"), table(["Name", "Role", "Status", "Groups", "Profile", ""], memberRows,
+        emptyCard("No members configured",
+          "Invite teammates when you want to share secrets and manage role-based access across multiple people.",
+          el("div", { class: "empty-actions" }, button("Invite first member", () => {
+            if (typeof newMemberName.scrollIntoView === "function") newMemberName.scrollIntoView({ behavior: "smooth", block: "center" });
+            newMemberName.focus();
+          })))),
       el("h3", {}, "Invite member"), addMemberForm,
-      el("h2", {}, "Groups"), table(["Group", "Readers", "Profile"], groupRows, "No groups configured."),
+      el("h2", {}, "Groups"), table(["Group", "Readers", "Profile"], groupRows,
+        emptyCard("No groups configured",
+          "Groups scope which people and machines can decrypt a set of vault secrets.",
+          el("div", { class: "empty-actions" }, button("Create first group", () => {
+            if (typeof newGroupName.scrollIntoView === "function") newGroupName.scrollIntoView({ behavior: "smooth", block: "center" });
+            newGroupName.focus();
+          })))),
       el("h3", {}, "Create group"), createGroupForm,
       grantForm ? [el("h3", {}, "Grant or revoke group access"), grantForm] : null,
       diagnostics(members), diagnostics(groups));
@@ -1027,7 +1283,9 @@ const views = {
             button("Reveal…", () => openReveal(s.reference)),
             button("Change value", () => openSecretEdit(s.reference)),
             button("Delete", () => act(`Delete secret ${s.reference}?`, "secret/rm", { path: s.reference }), "danger"))]),
-        "No secrets yet. Use New secret to add one."),
+        emptyCard("No secrets yet",
+          "Store API keys and tokens encrypted with age; agents only receive secrets you explicitly allow.",
+          el("div", { class: "empty-actions" }, button("New secret", () => openSecretEdit(), "primary")))),
       el("h2", {}, "Secret approvals"),
       el("p", {}, "Approve access for the configured duration. Revoking prevents new reveals; agents may retain keys already received."),
       table(["Pending reference", "Agent", "Requested", ""],
@@ -1083,7 +1341,12 @@ const views = {
       el("h2", {}, "Layers"),
       table(["Kind", "Name"], layers.map((layer) => [layer.kind || "", layer.name || ""]), "No layers."),
       el("h2", {}, "Configuration by adapter"),
-      table(["Type", "Name", "Origin", ...ids], rows, "No configuration to show."),
+      table(["Type", "Name", "Origin", ...ids], rows,
+        emptyCard("No agent configuration yet",
+          "Shared instructions (AGENTS.md), skills, MCP servers, and providers appear here once configured.",
+          el("div", { class: "empty-actions" },
+            button("Open Skills", () => show("skills")),
+            button("Open Profiles & diff", () => show("profiles"))))),
       el("h2", {}, "Approximate tokens"),
       table(["Adapter", "Tokens"], Object.entries(totals).map(([id, count]) => [id, count]), "No token totals."),
       el("h2", {}, "Unmanaged extras on disk"),
@@ -1271,7 +1534,9 @@ const views = {
         el("span", { class: "actions" },
           button("Edit", () => openProfileEdit(p.name)),
           button("Remove", () => act(`Remove profile ${p.name}?`, "profile/rm", { name: p.name }), "danger")),
-      ]), "No profiles yet."),
+      ]), emptyCard("No profiles yet",
+        "Profiles override agent models, instructions, or MCP servers for specific machines, members, or groups.",
+        el("div", { class: "empty-actions" }, button("New profile", () => openProfileEdit(null), "primary")))),
       diagnostics(listData),
       el("h2", {}, "MCP servers"),
       table(["Name", "Transport", "Target", "Env / headers", "State", ""], servers.map((s) => {
@@ -1290,7 +1555,15 @@ const views = {
           el("span", { class: "state state-" + (enabled ? "live" : "idle") },
             el("span", { class: "state-dot", "aria-hidden": "true" }), enabled ? "Enabled" : "Disabled"),
           el("span", { class: "actions" }, actions)];
-      }), "No MCP servers declared."),
+      }), emptyCard("No MCP servers declared",
+        "Declare shared stdio or remote MCP servers below so Muster syncs them across your enabled agents.",
+        el("div", { class: "empty-actions" }, button("Add MCP server", () => {
+          const input = $("#mcp-name");
+          if (input) {
+            if (typeof input.scrollIntoView === "function") input.scrollIntoView({ behavior: "smooth", block: "center" });
+            input.focus();
+          }
+        })))),
       mcpForm(),
       el("pre", { id: "mcp-diff", hidden: true }, ""),
       el("p", { id: "mcp-error", class: "form-error", role: "alert" }),
@@ -1348,7 +1621,12 @@ const views = {
       table(["ID", "Path", "Message", "Created", ""], list.map((p) => [
         el("code", {}, p.id || ""), p.path || "", p.message || "", timeCell(p.created_at),
         button("Accept", () => act(`Apply proposal ${p.id} to the config repository?`, "proposal/accept", { id: p.id }), "primary"),
-      ]), "No pending proposals."),
+      ]), emptyCard("No pending proposals",
+        "Proposals stage file changes for review before applying them to your config repository.",
+        el("div", { class: "empty-actions" }, button("Create a proposal", () => {
+          if (typeof path.scrollIntoView === "function") path.scrollIntoView({ behavior: "smooth", block: "center" });
+          path.focus();
+        })))),
       el("h2", {}, "New proposal"), form,
       diagnostics(data));
     setCount(list.length ? `${list.length} pending` : "");
@@ -1502,8 +1780,6 @@ function updateAll() {
   return confirmUpdate({ all: true });
 }
 
-api("skills", undefined, true).then((data) => updateSkillsDot(data.result)).catch(() => {});
-
 let current = "dashboard";
 // Navigation token: guards against tab-switch races where slow inflight
 // fetches from an earlier view resolve after the user navigated elsewhere.
@@ -1580,11 +1856,22 @@ async function show(name, opts) {
       el("p", {}, message),
       button("Retry", () => show(name), "primary")));
   try {
-    await views[name](token);
-    if (token === navToken && attempt.failure) failed(attempt.failure);
-    // The footer names the command behind the view on screen, whatever
-    // background requests finished last.
-    else if (token === navToken && VIEW_CLI[name]) showCli(VIEW_CLI[name]);
+    const ob = await fetchOnboarding();
+    if (token !== navToken) return;
+    if (attempt.failure) {
+      failed(attempt.failure);
+    } else if (ob && ob.initialized === false) {
+      if (name === "dashboard") renderWelcome(ob);
+      else renderUninitializedTab(destName || name, ob);
+      showCli("muster init");
+    } else {
+      if (!skillsDotLoaded && ob && ob.initialized === true) refreshSkillsDot();
+      await views[name](token, ob);
+      if (token === navToken && attempt.failure) failed(attempt.failure);
+      // The footer names the command behind the view on screen, whatever
+      // background requests finished last.
+      else if (token === navToken && VIEW_CLI[name]) showCli(VIEW_CLI[name]);
+    }
   } catch (err) {
     if (token !== navToken) return;
     failed("Failed to load: " + err.message);
@@ -2094,6 +2381,60 @@ function openMcpEdit(server) {
   $("#mcp-name").focus();
 }
 
+// Add-a-machine dialog: shows remote setup guidance when no Git remote is
+// configured, or prefilled Git join commands (with signer fingerprint) plus
+// the SSH one-liner once a remote exists.
+const machineAddDialog = $("#machine-add");
+let machineAddOpener = null;
+function openAddMachineDialog(ob) {
+  if (!machineAddDialog) return;
+  machineAddOpener = document.activeElement;
+  const body = $("#machine-add-body");
+  const hasRemote = Boolean(ob && ob.has_remote && ob.remote_url);
+  if (!hasRemote) {
+    body.replaceChildren(
+      el("div", { class: "machine-add-section" },
+        el("h3", {}, "Connect a Git remote first"),
+        el("p", {}, "Adding another machine requires a Git remote so the new machine can pull this fleet's shared config and submit its enrollment request."),
+        commandBlock("muster sync --remote <your-git-repo-url>", "Copy command", "run on this machine"),
+        el("p", { class: "muted" }, "Once your config repo has a remote, reopen this dialog to get the exact join commands with this fleet's signer fingerprint.")));
+  } else {
+    const joinCmds = buildJoinCommands(ob.remote_url, ob.signer_fingerprint);
+    body.replaceChildren(
+      el("div", { class: "machine-add-section" },
+        el("h3", {}, "Option 1: Join via Git"),
+        el("p", {}, "Run these commands on the new machine to pull this fleet (verified against its signer) and submit an enrollment request:"),
+        commandBlock(joinCmds, "Copy join commands", "run on the new machine"),
+        el("p", { class: "muted" }, "After enrolling, approve the machine under Pending enrollment requests on this page.")),
+      el("div", { class: "machine-add-section" },
+        el("h3", {}, "Option 2: Add over SSH"),
+        el("p", {}, "For a server reachable via SSH, run this one-liner from an enrolled admin machine:"),
+        commandBlock("muster machine add <ssh-host>", "Copy SSH command", "run on an enrolled admin machine over SSH")));
+  }
+  if (typeof machineAddDialog.showModal === "function") machineAddDialog.showModal();
+  const closeBtn = $("#machine-add-close");
+  if (closeBtn) closeBtn.focus();
+}
+if (machineAddDialog) {
+  const machineAddClose = $("#machine-add-close");
+  if (machineAddClose) machineAddClose.addEventListener("click", () => machineAddDialog.close());
+  machineAddDialog.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); machineAddDialog.close(); return; }
+    if (e.key !== "Tab" || typeof machineAddDialog.querySelectorAll !== "function") return;
+    const focusables = Array.from(machineAddDialog.querySelectorAll("button, a[href], input, select, textarea, [tabindex]:not([tabindex=\"-1\"])"))
+      .filter((n) => !n.disabled);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+  machineAddDialog.addEventListener("close", () => {
+    if (machineAddOpener && machineAddOpener.isConnected && typeof machineAddOpener.focus === "function") machineAddOpener.focus();
+    else { const main = $("#main"); if (main) main.focus(); }
+  });
+}
+
 // Skill editor: pick a file inside the skill, edit it, save. The server
 // confines every path to the skills directory and caps the size; the panel only
 // ever sends the relative path it was given by `skills/files`.
@@ -2123,10 +2464,12 @@ async function loadSkillFile(path) {
 }
 
 // Unsaved edits are lost on file switch or close; ask first.
-function skillEditsDiscardable() {
-  return skillFileLoaded === null
-    || $("#skill-text").value === skillFileSaved
-    || confirm(`Discard unsaved changes to ${skillFileLoaded}?`);
+function skillHasUnsavedEdits() {
+  return skillFileLoaded !== null && $("#skill-text").value !== skillFileSaved;
+}
+async function skillEditsDiscardable() {
+  if (!skillHasUnsavedEdits()) return true;
+  return askConfirm(`Discard unsaved changes to ${skillFileLoaded}?`, "Discard changes", "Discard");
 }
 
 async function customizeSkill(s) {
@@ -2135,7 +2478,13 @@ async function customizeSkill(s) {
     if (res && res.ok) toast(`Customization removed from ${s.name}. Run Sync now (muster sync) to update agent skill files.`, "info", true);
     return;
   }
-  const text = prompt(`Markdown to append to ${s.name}'s SKILL.md:`);
+  const text = await askPrompt(
+    `Markdown to append to ${s.name}'s SKILL.md:`,
+    "",
+    `Customize ${s.name}`,
+    "Continue",
+    { multiline: true, placeholder: "Additional instructions in Markdown..." }
+  );
   if (!text) return;
   const res = await act(`Append this to ${s.name}?\n\n${text}`, "skills/customize", { name: s.name, append: text });
   if (res && res.ok) toast(`Saved customization for ${s.name}. Run Sync now (muster sync) to render it into agent skill files.`, "info", true);
@@ -2166,21 +2515,37 @@ async function openSkillEdit(name) {
 }
 
 const skillFileEl = $("#skill-file");
-if (skillFileEl) skillFileEl.addEventListener("change", () => {
-  if (!skillEditsDiscardable()) { skillFileEl.value = skillFileLoaded; return; }
-  loadSkillFile(skillFileEl.value);
+if (skillFileEl) skillFileEl.addEventListener("change", async () => {
+  const next = skillFileEl.value;
+  if (!(await skillEditsDiscardable())) { skillFileEl.value = skillFileLoaded; return; }
+  loadSkillFile(next);
 });
 const skillCloseEl = $("#skill-close");
-if (skillCloseEl) skillCloseEl.addEventListener("click", () => {
-  if (skillDialog && skillEditsDiscardable()) {
+if (skillCloseEl) skillCloseEl.addEventListener("click", async () => {
+  if (!skillDialog) return;
+  if (!skillHasUnsavedEdits()) {
+    ++skillEditSession;
+    skillDialog.close();
+    return;
+  }
+  if (await skillEditsDiscardable()) {
     ++skillEditSession;
     skillDialog.close();
   }
 });
 // Escape closes a <dialog> via "cancel"; guard it the same way.
 if (skillDialog) skillDialog.addEventListener("cancel", (event) => {
-  if (skillEditsDiscardable()) ++skillEditSession;
-  else event.preventDefault();
+  if (!skillHasUnsavedEdits()) {
+    ++skillEditSession;
+    return;
+  }
+  event.preventDefault();
+  skillEditsDiscardable().then((discard) => {
+    if (discard) {
+      ++skillEditSession;
+      skillDialog.close();
+    }
+  });
 });
 if (skillDialog) skillDialog.addEventListener("close", () => { if (current === "skills") show("skills"); });
 const skillFormEl = $("#skill-form");
@@ -2192,7 +2557,8 @@ if (skillFormEl) skillFormEl.addEventListener("submit", async (event) => {
   const name = skillEditing;
   const path = skillFileLoaded;
   const content = $("#skill-text").value;
-  if (!confirm(`Save ${path} in skill ${name}?`)) return;
+  if (!(await askConfirm(`Save ${path} in skill ${name}?`, "Save skill file", "Save"))) return;
+  if (session !== skillEditSession) return;
   await busy(saveBtn, async () => {
     const data = await api("skills/file", { name, path, content, confirm: true }, true);
     if (session !== skillEditSession) return;

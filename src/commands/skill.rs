@@ -983,6 +983,44 @@ fn import_problem(name: &str, files: &BTreeMap<String, String>) -> Option<String
     }
 }
 
+/// Best-effort skill counts for `GET /api/onboarding`: whether any managed
+/// skill exists in the config repo and how many unmanaged skills exist on disk.
+pub(crate) fn onboarding_skill_stats(
+    config_dir: &Path,
+    state_dir: &Path,
+    manifest: &Manifest,
+) -> (bool, usize) {
+    let source = manifest
+        .agents
+        .as_ref()
+        .and_then(|a| a.skills.as_ref())
+        .map(|s| s.source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SOURCE);
+    let dir = relative(source, "agents.skills.source")
+        .map(|rel| config_dir.join(rel))
+        .unwrap_or_else(|_| config_dir.join(DEFAULT_SOURCE));
+    let disk = disk_skills(&dir).unwrap_or_default();
+    let lock = SkillsLock::load(config_dir).unwrap_or_default();
+    let names: BTreeSet<String> = disk
+        .keys()
+        .cloned()
+        .chain(lock.skills.into_iter().map(|e| e.name))
+        .collect();
+    let has_managed = !names.is_empty();
+    let managed: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let layers = crate::engine::layer::global_layers(
+        config_dir,
+        manifest,
+        crate::machine::load_name(state_dir).as_deref(),
+    );
+    let merged = crate::engine::layer::merge(&layers);
+    let unmanaged_count = find_on_disk(config_dir, &merged.agents, &managed)
+        .map(|found| found.len())
+        .unwrap_or(0);
+    (has_managed, unmanaged_count)
+}
+
 /// Unmanaged skills for the dashboard: one entry per name, listing every
 /// agent that has it. Best effort: an unreadable HOME just yields none.
 fn unmanaged_skills(
