@@ -143,7 +143,11 @@ pub fn serve(globals: Globals, params: &Params) -> i32 {
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || {
                 for request in server.incoming_requests() {
-                    handle(&shared, request);
+                    // A bug in one request must not take a worker down with
+                    // it; the dropped request is answered 500 by tiny_http.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle(&shared, request);
+                    }));
                 }
             })
         })
@@ -195,8 +199,29 @@ fn header<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
+/// Request headers a browser client may send (CORS preflight).
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, Accept, MCP-Protocol-Version, \
+     Mcp-Method, Mcp-Name, Mcp-Session-Id, Last-Event-ID";
+/// Response headers a browser client may read.
+const CORS_EXPOSE_HEADERS: &str = "Mcp-Session-Id, MCP-Protocol-Version, WWW-Authenticate";
+
+/// The request's `Origin` when it is one of `--allow-origin`.
+fn allowed_origin(shared: &Shared, request: &Request) -> Option<String> {
+    let origin = header(request, "Origin")?;
+    shared
+        .origins
+        .contains(&origin.trim_end_matches('/').to_ascii_lowercase())
+        .then(|| origin.to_owned())
+}
+
 fn handle(shared: &Shared, mut request: Request) {
-    let reply = route(shared, &mut request);
+    let mut reply = route(shared, &mut request);
+    if let Some(origin) = allowed_origin(shared, &request) {
+        reply = reply
+            .header("Access-Control-Allow-Origin", origin)
+            .header("Vary", "Origin")
+            .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
+    }
     let body = reply
         .body
         .as_ref()
@@ -236,6 +261,15 @@ fn route(shared: &Shared, request: &mut Request) -> Reply {
                     "message": format!("origin {origin} is not allowed; start the server with --allow-origin {origin} if it should be")}}),
             );
         }
+    }
+    if method == Method::Options {
+        // A browser preflight carries no credentials; it only learns what
+        // the real request may send. Unknown origins were refused above.
+        return Reply::empty(204)
+            .header("Allow", "POST, DELETE, OPTIONS")
+            .header("Access-Control-Allow-Methods", "POST, DELETE")
+            .header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+            .header("Access-Control-Max-Age", "600");
     }
     let agent = match authenticate(shared, request) {
         Ok(agent) => agent,
