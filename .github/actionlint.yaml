@@ -1,0 +1,5 @@
+# actionlint configuration. ci-docker is the self-hosted runner pool that
+# ci.yml uses.
+self-hosted-runner:
+  labels:
+    - ci-docker

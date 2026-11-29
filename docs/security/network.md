@@ -72,13 +72,17 @@ telemetry SDK in the audited source/dependency set; name resolution for
 outbound requests belongs to Git, curl or the vendor CLI.
 
 Outside the installed binary, `install.sh` uses curl or wget to resolve the
-latest release and download the platform tarball and `SHA256SUMS` from
-GitHub (`MUSTER_REPO`/`MUSTER_VERSION` select the repository/version). It runs
-only when invoked and installs after checking the checksum. It does not
-add a background updater. `.github/workflows/` downloads build tools/dependencies/actions, exchanges
-GitHub caches/artifacts, runs the secret scanner and publishes releases and
-provenance. These are build/release operations, not runtime reporting from
-users' installations.
+latest release and download `SHA256SUMS` and then the platform tarball from
+GitHub (`MUSTER_REPO`/`MUSTER_VERSION` select the repository/version). On
+Linux it reads `SHA256SUMS` to choose the static `-musl` tarball when the
+release lists one, else the `-gnu` tarball. It runs only when invoked and
+installs after checking the checksum. It does not add a background updater.
+`.github/workflows/` downloads build tools/dependencies/actions and container
+images for smoke tests, exchanges GitHub caches/artifacts, runs the secret
+scanner, publishes releases and provenance, installs each new release from
+GitHub with `install.sh` to verify it, and opens or comments on a GitHub issue
+when a release fails (`scripts/release/report-failure.sh`). These are
+build/release operations, not runtime reporting from users' installations.
 
 ## Regression checks
 

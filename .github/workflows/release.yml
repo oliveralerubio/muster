@@ -1,64 +1,227 @@
 name: Release
 
+# How a release happens (docs/guides/releasing.md):
+#   1. CI passes on a push to main -> this workflow starts (workflow_run).
+#   2. plan: scripts/release/next-version.sh picks the next version, or skips
+#      when nothing that ships changed since the last tag.
+#   3. build + smoke: every target is built with that version and run.
+#   4. publish: a prerelease is created; the release step creates the tag at
+#      the tested commit.
+#   5. verify: install.sh installs that exact tag on Linux and macOS.
+#   6. promote: only then the release becomes "latest".
+# Any failure outside a pull request opens or updates the issue
+# "Release pipeline failed". Pull requests that touch release files get a dry
+# run (plan, build, smoke) that never publishes.
+
 on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
   push:
     tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - scripts/release/**
+      - tests/test_install_script.sh
+      - tests/test_release_scripts.sh
+      - Cargo.toml
+      - Cargo.lock
 
 permissions:
   contents: read
 
+# One publishing release at a time, never cancelled midway. Pull request dry
+# runs get their own group and a newer push cancels the older dry run.
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_MAX_RETRIES: "10"
 
 jobs:
+  plan:
+    name: plan
+    # Same fork guard as ci.yml: this repository is public. A workflow_run
+    # whose CI failed still runs plan: plan checks CI on the tip of main
+    # itself, so a failed run that replaced a queued one cannot drop a release.
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository) ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # gh run list: has CI passed on the tip of main?
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release: ${{ steps.plan.outputs.release }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the commit and the version
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Compare against the release installers receive (releases/latest),
+          # not the newest tag: a release that failed verify must not block
+          # the next one. Empty means none exists yet. Other API errors fail.
+          if NEXT_VERSION_SINCE="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>"$RUNNER_TEMP/latest.err")"; then
+            :
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/latest.err"; then
+            NEXT_VERSION_SINCE=""
+          else
+            cat "$RUNNER_TEMP/latest.err" >&2
+            exit 1
+          fi
+          export NEXT_VERSION_SINCE
+          echo "Latest release: ${NEXT_VERSION_SINCE:-none}"
+          cargo_version() {
+            awk '/^\[/ { p = ($0 == "[package]") } p && /^version =/ { gsub(/"/, "", $3); print $3; exit }' Cargo.toml
+          }
+          sha="$(git rev-parse HEAD)"
+          version=""
+          release=true
+          publish=false
+          if [ "$EVENT" = push ]; then
+            # Manual override: the version and commit come from the pushed tag.
+            [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+              { echo "::error::tag $REF_NAME is not vMAJOR.MINOR.PATCH"; exit 1; }
+            version="${REF_NAME#v}"
+            publish=true
+          elif [ "$EVENT" = pull_request ] || [ "$REF" != refs/heads/main ]; then
+            # Dry run (a pull request, or a dispatch from another branch):
+            # build what the next release would be, even when the change
+            # alone would not trigger one.
+            version="$(scripts/release/next-version.sh)"
+            [ -n "$version" ] || version="$(cargo_version)"
+            echo "::notice::Dry run: nothing is published."
+          else
+            # CI finished on main, or a dispatch on main. Whichever run gets
+            # here releases the current tip of main, and only once CI passed
+            # on it. A rerun of CI on an older commit, or a run that replaced
+            # another in the queue, therefore never publishes old code and
+            # never drops the tip: the tip's own CI run triggers a release.
+            git fetch -q origin refs/heads/main
+            sha="$(git rev-parse FETCH_HEAD)"
+            ci="$(gh run list --workflow ci.yml --commit "$sha" --event push --limit 1 \
+              --json conclusion --jq '.[0].conclusion // ""')"
+            if [ "$ci" != success ]; then
+              echo "::notice::No release: CI on the tip of main ($sha) is '${ci:-not finished}'. The run started when it passes releases it."
+              release=false
+            else
+              git checkout -q --detach "$sha"
+              version="$(scripts/release/next-version.sh)"
+              if [ -z "$version" ]; then
+                echo "::notice::No release: nothing that ships changed since ${NEXT_VERSION_SINCE:-the last release}."
+                release=false
+              else
+                publish=true
+              fi
+            fi
+          fi
+          {
+            echo "sha=$sha"
+            echo "version=$version"
+            echo "tag=v$version"
+            echo "release=$release"
+            echo "publish=$publish"
+          } >>"$GITHUB_OUTPUT"
+          echo "### Release plan" >>"$GITHUB_STEP_SUMMARY"
+          echo "version \`$version\` at \`$sha\`, build: $release, publish: $publish" >>"$GITHUB_STEP_SUMMARY"
+
   build:
     name: build (${{ matrix.target }})
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Static Linux builds, compiled natively with musl-tools.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          # glibc builds, kept under their old names for old installers.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
           - target: aarch64-apple-darwin
             os: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install musl-tools
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
-      - name: Install cross toolchain (aarch64 Linux)
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Set version ${{ needs.plan.outputs.version }}
+        run: scripts/release/set-version.sh "${{ needs.plan.outputs.version }}"
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *-musl ]]; then
+            # ring compiles C and assembly; use the musl compiler for it.
+            export "CC_${TARGET//-/_}=musl-gcc"
+          fi
+          cargo build --release --locked --target "$TARGET"
 
       - name: Package
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
           staging="$(mktemp -d)"
-          cp "target/${{ matrix.target }}/release/muster" "$staging/muster"
+          cp "target/$TARGET/release/muster" "$staging/muster"
           cp LICENSE README.md "$staging/"
           mkdir -p dist
-          tar -czf "dist/muster-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" \
-            -C "$staging" muster LICENSE README.md
-          echo "Packaged dist/muster-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/muster-$TAG-$TARGET.tar.gz" -C "$staging" muster LICENSE README.md
+          ls -l "dist/muster-$TAG-$TARGET.tar.gz"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -67,9 +230,59 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  release:
-    name: Publish release
-    needs: build
+  smoke:
+    name: smoke (${{ matrix.target }})
+    needs: [plan, build]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            images: debian:11-slim alpine:3.20
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            images: debian:11-slim alpine:3.20
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            images: ""
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            images: ""
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            images: ""
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            images: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          sparse-checkout: scripts/release
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: muster-${{ matrix.target }}
+          path: dist
+
+      - name: Run the packaged binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          IMAGES: ${{ matrix.images }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # IMAGES is a space-separated list.
+          scripts/release/smoke-test.sh "dist/muster-$TAG-$TARGET.tar.gz" "$VERSION" $IMAGES
+
+  publish:
+    name: publish prerelease
+    needs: [plan, build, smoke]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -77,9 +290,14 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set version ${{ needs.plan.outputs.version }}
+        run: scripts/release/set-version.sh "${{ needs.plan.outputs.version }}"
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -107,11 +325,121 @@ jobs:
             dist/SHA256SUMS
             dist/DEPENDENCY-INVENTORY.txt
 
-      - name: Publish
+      # Prerelease first: releases/latest keeps serving the previous good
+      # version until the verify job has installed this one.
+      - name: Publish prerelease
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          target_commitish: ${{ needs.plan.outputs.sha }}
+          name: ${{ needs.plan.outputs.tag }}
+          prerelease: true
+          make_latest: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
             dist/SHA256SUMS
             dist/DEPENDENCY-INVENTORY.txt
-          generate_release_notes: true
+
+  verify:
+    name: verify install (${{ matrix.os }})
+    needs: [plan, publish]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Install the published tag with install.sh
+        shell: bash
+        env:
+          MUSTER_VERSION: ${{ needs.plan.outputs.tag }}
+          MUSTER_INSTALL_DIR: ${{ runner.temp }}/muster-bin
+        run: |
+          set -euo pipefail
+          # Release assets can take a few seconds to become downloadable.
+          for attempt in 1 2 3 4 5; do
+            if sh install.sh; then
+              break
+            fi
+            [ "$attempt" = 5 ] && exit 1
+            sleep $((attempt * 10))
+          done
+          scripts/release/smoke-test.sh "$MUSTER_INSTALL_DIR/muster" "$MUSTER_VERSION"
+
+      - name: Install the published tag in Alpine (busybox wget, musl)
+        if: runner.os == 'Linux'
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/install.sh:/install.sh:ro" -e MUSTER_VERSION="$TAG" -e VERSION="$VERSION" \
+            alpine:3.20 sh -euc '
+              sh /install.sh
+              out="$("$HOME/.local/bin/muster" --version 2>/tmp/err)"
+              [ "$out" = "muster $VERSION" ] || { echo "printed: $out"; exit 1; }
+              [ ! -s /tmp/err ] || { cat /tmp/err; exit 1; }
+              echo "ok   - alpine: $out"
+            '
+
+  promote:
+    name: promote to latest
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/release
+
+      - name: Mark the release as latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: gh release edit "$TAG" --prerelease=false --latest
+
+      - name: Close the failure issue, if one is open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: scripts/release/report-failure.sh --resolve "$RUN_URL"
+
+  report-failure:
+    name: report failure
+    needs: [plan, build, smoke, publish, verify, promote]
+    if: failure() && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/release
+
+      - name: Open or update the "Release pipeline failed" issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          failed=()
+          while IFS= read -r job; do
+            [ -n "$job" ] && failed+=("$job")
+          done < <(gh run view "$RUN_ID" --json jobs --jq '.jobs[] | select(.conclusion == "failure") | .name' || true)
+          scripts/release/report-failure.sh "$RUN_URL" "${failed[@]}"

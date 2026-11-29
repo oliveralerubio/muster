@@ -88,6 +88,17 @@ jobs:
       - name: Test install.sh
         run: bash tests/test_install_script.sh
 
+      # The release script tests build throwaway git repositories.
+      - name: Install git
+        run: |
+          command -v git >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends git
+          }
+
+      - name: Test release scripts
+        run: bash tests/test_release_scripts.sh
+
   gitleaks:
     name: gitleaks
     if: >-

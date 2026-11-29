@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "muster"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Sync your machines, AI coding agents and secrets — local-first, team-ready"
 license = "Apache-2.0"
@@ -48,6 +48,10 @@ insta = "1.49.0"
 predicates = "3.1"
 proptest = "1.5"
 tempfile = "3.10"
+
+# Release binaries carry no debug symbols: smaller downloads.
+[profile.release]
+strip = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
