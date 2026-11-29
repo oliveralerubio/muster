@@ -228,3 +228,86 @@ fn interrupted_private_file_stays_private() {
     assert_private_tree(&env.path().join("sample/created"));
     assert_private_tree(&env.path().join(".local/state/muster/generations"));
 }
+
+#[test]
+fn interrupted_withdrawal_forgets_removed_file_and_rollback_restores_it() {
+    let env = fixture();
+    let target = env.path().join("sample/created");
+    let recreated = env.path().join("sample/recreated");
+    manifest(&env, &["created", "recreated"]);
+    sync(&env);
+    assert_eq!(fs::read_to_string(&target).unwrap(), FIXTURE);
+
+    manifest(&env, &[]);
+    interrupt(&env, "before-commit");
+    assert!(!target.exists());
+    assert!(!recreated.exists());
+    assert!(!generations(&env).contains(&"2".to_string()));
+
+    fs::write(&recreated, FIXTURE).unwrap();
+    sync(&env);
+    assert_eq!(generations(&env), ["1", "2"]);
+    assert!(ownership(&env, "2").is_empty());
+    assert!(!target.exists());
+    assert_eq!(fs::read_to_string(recreated).unwrap(), FIXTURE);
+
+    env.run_isolated(&["--yes", "rollback", "1"])
+        .assert()
+        .success();
+    assert_eq!(fs::read_to_string(&target).unwrap(), FIXTURE);
+}
+
+#[test]
+fn other_local_apply_commands_recover_ownership_before_sync() {
+    for (args, status) in [
+        (&["--yes", "agents", "apply"][..], 0),
+        // Doctor reports the missing identity on this public fixture.
+        (&["--yes", "doctor", "--fix", "--offline"][..], 1),
+    ] {
+        let env = fixture();
+        manifest(&env, &["created"]);
+        interrupt(&env, "before-commit");
+
+        env.run_isolated(args).assert().code(status);
+        assert_eq!(generations(&env), ["1"]);
+        assert_eq!(ownership(&env, "1").get("created"), Some(&true));
+
+        manifest(&env, &[]);
+        sync(&env);
+        assert!(!env.path().join("sample/created").exists());
+        assert_eq!(generations(&env), ["1", "2"]);
+    }
+}
+
+#[test]
+fn project_sync_discards_its_interrupted_write_and_retries() {
+    let env = fixture();
+    manifest(&env, &[]);
+    let project = env.path().join("project");
+    let layer = project.join(".muster");
+    fs::create_dir_all(&layer).unwrap();
+    fs::write(
+        layer.join("muster.toml"),
+        "version = 1\n[agents]\nenabled = ['claude']\n[mcp.example]\ncommand = 'example'\n",
+    )
+    .unwrap();
+    let args = ["--yes", "sync", "--project", project.to_str().unwrap()];
+    env.run_isolated(&args)
+        .env("MUSTER_TEST_SYNC_CRASH", "before-file-rename")
+        .assert()
+        .code(86);
+    let destination = project.join(".mcp.json");
+    assert!(!destination.exists());
+    let staged: Vec<_> = fs::read_dir(project.join(".claude"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(staged.len(), 1);
+
+    env.run_isolated(&args).assert().success();
+    assert!(!staged[0].exists());
+    assert_eq!(generations(&env), ["1"]);
+    let config: Value = serde_json::from_slice(&fs::read(destination).unwrap()).unwrap();
+    assert_eq!(config["mcpServers"]["example"]["command"], "example");
+}
