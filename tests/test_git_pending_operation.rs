@@ -450,7 +450,7 @@ fn sync_names_a_merge_that_conflicts_in_a_signed_manifest() {
     }
 }
 
-fn write_pull_journal(fixture: &Fixture, previous: &str) -> PathBuf {
+fn write_pull_journal(fixture: &Fixture, previous: &str, rebasing: bool) -> PathBuf {
     let cloud = fixture.env.path().join(".local/state/muster/cloud");
     std::fs::create_dir_all(&cloud).unwrap();
     let journal = cloud.join("pull-journal.json");
@@ -459,31 +459,68 @@ fn write_pull_journal(fixture: &Fixture, previous: &str) -> PathBuf {
         "previous": previous,
         "pin": null,
         "untracked": [],
+        "rebasing": rebasing,
     });
     std::fs::write(&journal, body.to_string()).unwrap();
     journal
 }
 
-/// The rollback of an interrupted Cloud pull runs `git reset --hard`: it
-/// must wait while the user's merge is unfinished, and keep its journal.
+/// Journals set aside in the Cloud state directory.
+fn journals_set_aside(fixture: &Fixture) -> usize {
+    std::fs::read_dir(fixture.env.path().join(".local/state/muster/cloud"))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("pull-journal.unusable-")
+        })
+        .count()
+}
+
+/// The rollback of an interrupted Cloud pull runs `git reset --hard`. Once
+/// the user has started a merge of their own, rolling back would discard it
+/// (or, later, the commit that concludes it): the journal is set aside, the
+/// merge stays, and after the user commits it the next sync publishes it
+/// without losing their untracked files.
 #[test]
-fn interrupted_cloud_pull_rollback_leaves_the_users_merge_alone() {
+fn interrupted_cloud_pull_is_dropped_once_the_user_merges() {
     let fixture = fresh_merge_conflict(true, None);
     let config = fixture.config();
     let base = fixture.git(&config, &["rev-parse", "HEAD~1"]);
-    let journal = write_pull_journal(&fixture, base.trim());
-    fixture.assert_refused(&[], "a merge");
+    let journal = write_pull_journal(&fixture, base.trim(), false);
     fixture.assert_refused(&["--push"], "a merge");
-    assert!(journal.exists(), "the rollback waits for the user");
-    // Other commands do not roll the merge back either.
-    let before = fixture.snapshot();
-    let _ = fixture.env.run(&["--format", "json", "status"]).output();
-    assert_eq!(before, fixture.snapshot());
-    assert!(journal.exists());
+    assert!(!journal.exists(), "the rollback no longer applies");
+    assert_eq!(journals_set_aside(&fixture), 1, "kept, never deleted");
+    fixture.assert_refused(&[], "a merge");
+
+    fixture.write(&config, "resolved by the user\n");
+    fixture.git(&config, &["add", "AGENTS.md"]);
+    fixture.git(&config, &["commit", "--quiet", "--no-edit"]);
+    let merged = fixture.git(&config, &["rev-parse", "HEAD"]);
+    std::fs::write(config.join("notes.txt"), "keep me\n").unwrap();
+    // Ignored, so the automatic commit leaves it out; the old rollback
+    // deleted every file the journal did not list.
+    std::fs::write(config.join(".git/info/exclude"), "notes.txt\n").unwrap();
+    let (out, envelope) = fixture
+        .env
+        .run_json(&["--format", "json", "sync", "--yes", "--push"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(fixture.git(&config, &["rev-parse", "HEAD"]), merged);
+    let remote = fixture.remote.as_ref().unwrap();
+    assert_eq!(
+        fixture.git(remote, &["show", "main:AGENTS.md"]),
+        "resolved by the user\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(config.join("notes.txt")).unwrap(),
+        "keep me\n"
+    );
 }
 
-/// The rebase an interrupted Cloud pull left behind (onto its pull ref) is
-/// muster's own: the rollback still cancels it and sync goes on.
+/// The rebase an interrupted Cloud pull left behind (journaled as
+/// `rebasing`, onto its pull ref) is muster's own: the rollback still
+/// cancels it and sync goes on.
 #[test]
 fn interrupted_cloud_pull_still_cancels_its_own_rebase() {
     let fixture = Fixture::new(true, None);
@@ -495,7 +532,7 @@ fn interrupted_cloud_pull_still_cancels_its_own_rebase() {
         &["update-ref", "refs/muster/cloud-pull", side.trim()],
     );
     fixture.git_conflict(&config, &["rebase", "refs/muster/cloud-pull"]);
-    let journal = write_pull_journal(&fixture, previous.trim());
+    let journal = write_pull_journal(&fixture, previous.trim(), true);
     let (out, envelope) = fixture
         .env
         .run_json(&["--format", "json", "sync", "--yes", "--push"]);
@@ -511,4 +548,24 @@ fn interrupted_cloud_pull_still_cancels_its_own_rebase() {
     assert!(!journal.exists());
     assert_eq!(fixture.git(&config, &["rev-parse", "HEAD"]), previous);
     assert!(fixture.git(&config, &["ls-files", "--unmerged"]).is_empty());
+}
+
+/// A rebase the user started onto a branch at the same commit as the pull
+/// ref is still the user's when the pull never reached its own rebase.
+#[test]
+fn interrupted_cloud_pull_keeps_a_user_rebase_onto_the_same_commit() {
+    let fixture = Fixture::new(true, None);
+    let config = fixture.config();
+    let previous = fixture.git(&config, &["rev-parse", "HEAD"]);
+    let side = fixture.git(&config, &["rev-parse", "lateral"]);
+    fixture.git(
+        &config,
+        &["update-ref", "refs/muster/cloud-pull", side.trim()],
+    );
+    let journal = write_pull_journal(&fixture, previous.trim(), false);
+    fixture.git_conflict(&config, &["rebase", "lateral"]);
+    fixture.assert_refused(&["--push"], "a rebase");
+    assert!(!journal.exists());
+    assert_eq!(journals_set_aside(&fixture), 1);
+    assert!(!fixture.git(&config, &["ls-files", "--unmerged"]).is_empty());
 }
