@@ -1210,7 +1210,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             .iter()
             .map(|a| format!("{} `{}` ({})", a.kind.replace('_', " "), a.name, a.detail))
             .collect();
-        ctx.confirm(&format!(
+        ctx.confirm_code_approval(&format!(
             "Install new or changed code that runs on this machine: {}",
             list.join(", ")
         ))?;
@@ -1504,7 +1504,7 @@ pub fn enabled_adapters(
 
 fn single_adapter(id: &str) -> Result<&'static Adapter, MusterError> {
     let adapter = adapters::find(id).ok_or_else(|| {
-        MusterError::Usage(format!(
+        adapters::unknown_agent_error(format!(
             "unknown agent `{id}`; run `muster agents` to list adapters"
         ))
     })?;

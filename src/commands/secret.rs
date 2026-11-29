@@ -771,9 +771,7 @@ fn rotate(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     let vault = Vault::open(&ctx.config_dir)?;
     if !vault.groups()?.contains(&group) || !vault.list(&group)?.iter().any(|s| s.name == name) {
-        return Err(MusterError::Operational(format!(
-            "secret '{group}/{name}' does not exist"
-        )));
+        return Err(missing_native_secret(&group, &name));
     }
     if params.get_bool("prompt") {
         if ctx.dry_run {
@@ -801,9 +799,7 @@ pub(crate) fn rotate_with_value(
 
     let vault = Vault::open(&ctx.config_dir)?;
     if !vault.groups()?.contains(&group) || !vault.list(&group)?.iter().any(|s| s.name == name) {
-        return Err(MusterError::Operational(format!(
-            "secret '{group}/{name}' does not exist"
-        )));
+        return Err(missing_native_secret(&group, &name));
     }
 
     if ctx.dry_run {
@@ -835,9 +831,7 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
     let mut vault = Vault::open(&ctx.config_dir)?;
     if !vault.groups()?.contains(&group) || !vault.list(&group)?.iter().any(|s| s.name == name) {
-        return Err(MusterError::Operational(format!(
-            "secret '{group}/{name}' does not exist"
-        )));
+        return Err(missing_native_secret(&group, &name));
     }
 
     ctx.confirm(&format!(
@@ -867,8 +861,13 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     Ok(json!({ "removed": format!("{group}/{name}") }))
 }
 
+fn missing_native_secret(group: &str, name: &str) -> MusterError {
+    MusterError::Operational(format!("secret '{group}/{name}' does not exist"))
+        .with_diagnostic("secret_not_found", Some("muster secret list".into()))
+}
+
 /// Quote `value` for a POSIX shell only when it has characters outside the safe set.
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     let safe = !value.is_empty()
         && value
             .chars()
@@ -905,7 +904,7 @@ fn authorize_secret_use(
         // Fail closed: an unreadable manifest must never turn into "no policy".
         let manifest = match Manifest::load(&ctx.config_dir) {
             Ok(m) => Some(m),
-            Err(MusterError::Operational(_)) if !ctx.config_dir.join("muster.toml").exists() => {
+            Err(e) if e.code() == "not_initialized" => {
                 let pin_exists = crate::fleet_state::TrustAnchor::load(&ctx.state_dir)?.is_some();
                 let state_exists = ctx.config_dir.join(crate::fleet_state::STATE_FILE).exists();
                 if pin_exists || state_exists {
@@ -921,13 +920,10 @@ fn authorize_secret_use(
             .as_ref()
             .and_then(|m| m.secrets.get(reference.as_str()));
         if policy.is_some_and(|p| p.allow.as_ref().is_some_and(Vec::is_empty)) {
-            ctx.diag(Diagnostic::error(
-                "secret_allow_list_empty",
-                format!("{reference} has `allow = []`: no one may reveal it"),
-            ));
-            return Err(MusterError::Security(
-                "secret has an empty allow list; access denied".into(),
-            ));
+            return Err(MusterError::Security(format!(
+                "{reference} has `allow = []`: no one may reveal it"
+            ))
+            .with_diagnostic("secret_allow_list_empty", None));
         }
         let restricted = policy
             .is_some_and(|p| !p.allow_list().is_empty() || p.approval == SecretApproval::Each);
@@ -968,15 +964,13 @@ fn authorize_secret_use(
                 )
             };
             let rerun = rerun_hint(id, example);
-            ctx.diag(Diagnostic::error(
+            return Err(MusterError::Security(format!(
+                "{reference} has an access policy; pass --agent <id> so the policy (and any \
+                 approval lease) can be enforced ({which}); {rerun}"
+            ))
+            .with_diagnostic(
                 "secret_policy_requires_agent",
-                format!(
-                    "{reference} has an access policy; pass --agent <id> so the policy (and any \
-                     approval lease) can be enforced ({which}); {rerun}"
-                ),
-            ));
-            return Err(MusterError::Security(
-                "secret policy requires an agent identity".into(),
+                Some(example.map_or(rerun, |build| build(id))),
             ));
         }
     }
@@ -996,11 +990,9 @@ fn declared_actor(
     references: &[&SecretRef],
 ) -> Result<Option<String>, MusterError> {
     if let Some(raw) = params.get_string("agent") {
-        let id = crate::adapters::resolve_agent_id(raw)
-            .ok_or_else(|| MusterError::Usage(crate::adapters::unknown_agent_message(raw)))
-            .inspect_err(|e| {
-                ctx.diag(Diagnostic::error("unknown_agent_id", e.to_string()));
-            })?;
+        let id = crate::adapters::resolve_agent_id(raw).ok_or_else(|| {
+            crate::adapters::unknown_agent_error(crate::adapters::unknown_agent_message(raw))
+        })?;
         return Ok(Some(id.to_owned()));
     }
     if let Some(actor) = ctx.audit_actor.clone() {

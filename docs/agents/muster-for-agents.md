@@ -7,7 +7,7 @@ Guide for autonomous and human-supervised AI agents interacting with Muster via 
 Agents interact with Muster through two surfaces:
 
 1. **MCP stdio server (`muster mcp`):** Native JSON-RPC 2.0 tool interface with safety boundaries. Mutating actions are gated behind a proposal workflow.
-2. **CLI (`muster --format json <command>`):** Scriptable CLI emitting a single JSON envelope on stdout and logs on stderr. Non-interactive invocations require `--yes` for commands that prompt.
+2. **CLI (`muster --format json <command>`):** The CLI writes a JSON envelope to stdout and logs to stderr. Use the diagnostic code to decide how to handle a confirmation.
 
 ## Output Contract & JSON Envelope
 
@@ -33,6 +33,28 @@ Every CLI command with `--format json`, and every MCP tool call result, produces
   - `severity`: `"error"`, `"warning"`, or `"info"`.
   - `path`: (Optional) Associated filesystem path.
   - `suggestion`: (Optional) Command or hint to resolve the diagnostic.
+
+## Recover from a command failure
+
+Each failure in the table produces one error diagnostic. Read `diagnostics[].code` and `diagnostics[].suggestion` to choose the next step.
+
+| Code | Exit | What to do |
+|---|---|---|
+| `not_initialized` | 1 | Run `muster init` for a new fleet. Follow the join command in the message for an existing fleet. |
+| `confirmation_required` | 2 | Repeat the command with `--yes` when you have permission to confirm. |
+| `approval_required` | 2 | Ask the user to run `muster sync` in a terminal or approve the listed items in `muster ui`. Never add `--yes` to pass this check. |
+| `secret_not_found` | 1 | Run `muster secret list` to check the reference. |
+| `secret_policy_requires_agent` | 5 | Use the command in `suggestion` with your agent ID. |
+| `secret_not_allowed_for_agent` | 5 | Ask the user to run the suggested `muster secret allow <ref> --entry <agent>` command. |
+| `secret_approval_required` | 5 | Ask the user to run the suggested `muster secret approve <id>` command. |
+| `unknown_agent_id` | 2 | Choose an ID from `suggestion`. |
+| `governance_mismatch` | 5 | If the changes were intentional, ask an admin to run `muster trust resign`. |
+| `proposal_governance_field` | 5 | Ask an admin to make the change. |
+| `proposal_not_found` | 1 | Run `muster proposal list` to check the ID. |
+| `locked` | 1 | Wait for the other command to finish, then retry. |
+
+For CLI syntax errors, `command` names the deepest resolved subcommand or `muster`. The suggestion includes the usage line, any parser tip, and a help command.
+Use `muster schema --command secret.get --format json` to look up flags for one command. Pass the command's dotted name.
 
 ## Exit Codes
 
@@ -80,7 +102,7 @@ The new read-only tools use global scope: `project` is hidden, as is `usage`'s `
   [secrets."native://ci/deploy_token"]
   allow = ["claude"]          # or "codex@my-repo" for one project only
   ```
-  The calling agent is identified from the `initialize` request's `clientInfo.name` (contains `claude` -> claude, `codex` -> codex, `opencode` -> opencode, `antigravity`/`agy` -> antigravity). Unknown clients are never granted. A denied reveal returns a `security` diagnostic and `isError: true`.
+  The server identifies the agent from the `initialize` request's `clientInfo.name`. It recognizes `claude`, `claude-code`, `codex`, `opencode`, `antigravity`, and `agy`. A denied reveal sets `isError: true`. If the MCP server lists the reference and the secret's policy excludes the identified agent, the diagnostic code is `secret_not_allowed_for_agent`.
 - **Secret isolation in generated configs:** deny by default. When Muster renders an agent's MCP `env`/`headers`, a secret reference resolves only if its `[secrets."<ref>"] allow` grants that agent (`agent` everywhere, `agent@project` only in that project's scope). Otherwise the key is omitted and a `secret_not_allowed_for_agent` warning is emitted.
 
 ## Effective configuration
@@ -234,10 +256,10 @@ has a policy, Muster infers the agent from the environment (`CLAUDECODE`,
 `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_AGENT`,
 `PI_CODING_AGENT`, `AI_AGENT`) only if exactly one is detected, and reports
 `secret_agent_inferred`. With none or several (nested agents),
-`secret_policy_requires_agent` lists the candidates (or the known ids) and the
-command to rerun. An unknown id is a usage error (exit 2, `unknown_agent_id`,
-listing the known ids). A valid id the policy excludes is exit 5,
-`secret_not_allowed_for_agent`, with `allowed: <entries>` in the message.
+`secret_policy_requires_agent` lists the candidates or the known ids in the
+message and puts the command to rerun in `suggestion`. An unknown id returns
+exit 2 and `unknown_agent_id`. A valid id the policy excludes returns exit 5
+and `secret_not_allowed_for_agent`. The message lists the current allow entries.
 
 CLI agent names and MCP client names are self-declared, not authenticated.
 These controls provide traceability and prevent accidental delivery, not

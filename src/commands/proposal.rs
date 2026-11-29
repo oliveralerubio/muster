@@ -213,7 +213,8 @@ fn ensure_no_governance_change(ctx: &Context, proposed: &Manifest) -> Result<(),
              groups, secret policies, providers, MCP reveal, recovery); edit them with an admin \
              command or `muster trust resign`"
                 .into(),
-        ));
+        )
+        .with_diagnostic("proposal_governance_field", None));
     }
     Ok(())
 }
@@ -291,9 +292,10 @@ fn accept(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     let proposal_dir = ctx.config_dir.join("proposals").join(id);
     if !proposal_dir.is_dir() {
-        return Err(MusterError::Operational(format!(
-            "proposal '{id}' does not exist"
-        )));
+        return Err(
+            MusterError::Operational(format!("proposal '{id}' does not exist"))
+                .with_diagnostic("proposal_not_found", Some("muster proposal list".into())),
+        );
     }
 
     ctx.confirm(&format!(

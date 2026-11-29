@@ -10,8 +10,17 @@ Muster is a local-first configuration, secret and agent synchronizer. A config r
 ## Flags for agents
 
 - `--format json`: machine-readable output. Always use it when parsing results.
-- `--yes`: non-interactive; never wait for a prompt.
+- `--yes`: answer a confirmation in non-interactive mode.
 - `--stdin` / `--value-stdin`: pass sensitive input through stdin, never as an argument.
+
+## When a command fails
+
+Read `diagnostics[].code` and `diagnostics[].suggestion` in the JSON envelope.
+
+Exit codes are `0` success, `1` operational failure, `2` usage or confirmation, `3` invalid config, `4` unavailable, `5` security, and `130` interrupted.
+
+For `approval_required`, ask the user to approve the pending items. Never add `--yes` to pass this check.
+Before a change, use `--dry-run` or `muster plan`. Look up flags with `muster schema --command <name>` using a dotted name such as `secret.get`.
 
 ## Secrets
 

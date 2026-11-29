@@ -2295,6 +2295,12 @@ pub fn verify_against(
              recipients or secret policies) do not match the signed fleet state; if you edited \
              them on purpose run `muster trust resign`, otherwise do not trust this repo"
                 .into(),
+        )
+        .with_diagnostic(
+            "governance_mismatch",
+            Some(
+                "If the edits were intentional, ask an admin to run `muster trust resign`.".into(),
+            ),
         ));
     }
     let actual = vault_hashes(config_dir)?;
@@ -2445,7 +2451,7 @@ mod tests {
     }
 
     fn message(err: MusterError) -> String {
-        assert!(matches!(err, MusterError::Security(_)), "{err:?}");
+        assert_eq!(err.exit_code(), 5, "{err:?}");
         err.to_string()
     }
 

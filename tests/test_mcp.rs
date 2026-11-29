@@ -512,7 +512,7 @@ fn propose_change_rejects_paths_outside_the_reviewable_config() {
     id += 1;
     assert_eq!(
         envelope_of(&result)["diagnostics"][0]["code"],
-        json!("security")
+        json!("proposal_governance_field")
     );
     // An invalid manifest is reported as invalid config, not stored.
     let result = server.call_tool(
@@ -769,7 +769,11 @@ fn secret_reveal_is_denied_to_a_client_outside_the_secret_allow_list() {
 
     // Listed in [mcp_server] reveal, but codex is not in the secret's allow
     // list; an unidentified client is never granted either.
-    for client in ["codex-mcp-client", "muster-test"] {
+    for (client, code) in [
+        ("codex", "secret_not_allowed_for_agent"),
+        ("codex-mcp-client", "security"),
+        ("muster-test", "security"),
+    ] {
         let mut server = McpServer::spawn(&env);
         server.initialize_as(client);
         let result = server.call_tool(
@@ -785,9 +789,10 @@ fn secret_reveal_is_denied_to_a_client_outside_the_secret_allow_list() {
         );
         assert_eq!(result["isError"], json!(true), "{client}: {text}");
         let envelope = envelope_of(&result);
+        assert_eq!(envelope["diagnostics"].as_array().unwrap().len(), 1);
         assert_eq!(
             envelope["diagnostics"][0]["code"],
-            json!("security"),
+            json!(code),
             "{client}: {envelope}"
         );
     }
@@ -1048,4 +1053,14 @@ fn unknown_agent_is_a_usage_error() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown agent"));
+
+    let (out, envelope) = env.run_json(&["mcp", "--agent", "not-a-real-agent", "--format", "json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!envelope.ok());
+    let [diagnostic] = envelope.diagnostics().as_array().unwrap().as_slice() else {
+        panic!("{}", envelope.raw);
+    };
+    assert_eq!(diagnostic["code"], "unknown_agent_id");
+    assert_eq!(diagnostic["severity"], "error");
+    assert!(diagnostic["suggestion"].as_str().unwrap().contains("codex"));
 }
