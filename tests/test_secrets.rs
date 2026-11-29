@@ -1506,7 +1506,7 @@ fn secret_get_rejects_unknown_agent_ids_with_the_known_list() {
         assert_eq!(
             message_of(&raw, "unknown_agent_id"),
             format!(
-                "unknown agent id \"{bad}\"; known ids: claude, codex, opencode, antigravity, pi, hermes"
+                "unknown agent id \"{bad}\"; known ids: claude, codex, opencode, antigravity, pi, cursor, copilot, hermes"
             )
         );
     }
@@ -1573,7 +1573,9 @@ fn secret_get_without_agent_or_signals_lists_known_ids() {
     assert_eq!(out.status.code(), Some(5));
     let msg = message_of(&raw, "secret_policy_requires_agent");
     assert!(
-        msg.contains("known ids: claude, codex, opencode, antigravity, pi, hermes"),
+        msg.contains(
+            "known ids: claude, codex, opencode, antigravity, pi, cursor, copilot, hermes"
+        ),
         "{msg}"
     );
     assert!(

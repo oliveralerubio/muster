@@ -21,6 +21,21 @@ fn pin(version: &str, url: &str, sha: &str) -> Pin {
     }
 }
 
+const MCP_CLIENT_NAMES: &[&str] = &[
+    "claude",
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity",
+    "agy",
+    "cursor",
+    "cursor-ide",
+    "cursor-agent",
+    "copilot",
+    "github-copilot",
+    "gh-copilot",
+];
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -89,7 +104,7 @@ proptest! {
 
     #[test]
     fn client_agent_rejects_mutated_names(
-        base in prop::sample::select(vec!["claude", "claude-code", "codex", "opencode", "antigravity", "agy"]),
+        base in prop::sample::select(MCP_CLIENT_NAMES.to_vec()),
         junk in "[a-z0-9-]{1,8}",
     ) {
         let cand = format!("{junk}{base}"); prop_assert!(client_agent(&cand).is_none());
@@ -102,8 +117,7 @@ proptest! {
 
     #[test]
     fn client_agent_only_known_names_match(s in any::<String>()) {
-        const KNOWN: [&str; 6] = ["claude", "claude-code", "codex", "opencode", "antigravity", "agy"];
-        let known = KNOWN.contains(&s.to_ascii_lowercase().as_str());
+        let known = MCP_CLIENT_NAMES.contains(&s.to_ascii_lowercase().as_str());
         prop_assert_eq!(client_agent(&s).is_some(), known);
     }
 

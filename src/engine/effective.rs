@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::adapters::config::{AgentsConfig, AiProvider, AiProviderOverride, McpServer};
-use crate::adapters::{self, Adapter, Current, Desired};
+use crate::adapters::{self, Adapter, Capability, Current, Desired};
 use crate::errors::MusterError;
 use crate::manifest::Manifest;
 use crate::secrets::{SecretAccess, SecretValue};
@@ -146,7 +146,7 @@ pub struct InstructionFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpItem {
     pub name: String,
-    /// Highest-precedence layer declaring the server.
+    /// Highest-precedence layer declaring the server, or `builtin`.
     pub layer: Option<&'static str>,
     /// Lower layers the winning entry replaced, lowest first.
     pub overridden_layers: Vec<&'static str>,
@@ -388,11 +388,23 @@ pub fn compute(inputs: &Inputs<'_>) -> Result<EffectiveConfig, MusterError> {
     let manifest = Manifest::load(inputs.config_dir)?;
     let machine = crate::machine::load_name(inputs.state_dir);
     let mut layers = layer::global_layers(inputs.config_dir, &manifest, machine.as_deref());
-    let mut config = scope(inputs, &layers, None, None)?;
+    let mut config = scope(
+        inputs,
+        &layers,
+        None,
+        None,
+        manifest.registers_builtin_mcp(),
+    )?;
     if let Some(project) = inputs.project {
         let project_layers = layer::project_layers(project)?;
         let global_enabled = layer::merge(&layers).agents.enabled;
-        let project_view = scope(inputs, &project_layers, Some(project), global_enabled)?;
+        let project_view = scope(
+            inputs,
+            &project_layers,
+            Some(project),
+            global_enabled,
+            false,
+        )?;
         config.absorb_project(project_view);
         layers.extend(project_layers);
     }
@@ -406,6 +418,7 @@ fn scope(
     layers: &[layer::Layer],
     project: Option<&Path>,
     fallback_enabled: Option<Vec<String>>,
+    register_builtin_mcp: bool,
 ) -> Result<EffectiveConfig, MusterError> {
     let empty = Empty::new();
     let mut merged = layer::merge(layers);
@@ -415,7 +428,15 @@ fn scope(
     let selected = select_adapters(inputs.agent, &merged)?;
     let instructions = instructions(inputs, &merged, layers, &selected, project, &empty)?;
     let roots = Roots::from_env()?;
-    let mcp = mcp(inputs, &merged, layers, &selected, project, &roots, &empty)?;
+    let mcp = mcp(
+        inputs,
+        &merged,
+        layers,
+        &selected,
+        project,
+        &roots,
+        register_builtin_mcp,
+    )?;
     let subagents = subagents(inputs, &merged, layers, &selected, project, &empty)?;
     let skills = skills(inputs, &merged, layers, &selected, project, &roots, &empty)?;
     let totals: BTreeMap<String, u64> = selected
@@ -468,7 +489,7 @@ fn select_adapters(
 ) -> Result<Vec<&'static Adapter>, MusterError> {
     if let Some(id) = agent {
         let adapter = adapters::find(id)
-            .ok_or_else(|| MusterError::Usage(format!("unknown agent `{id}`")))?;
+            .ok_or_else(|| adapters::unknown_agent_error(format!("unknown agent `{id}`")))?;
         if !adapter.available() {
             return Err(MusterError::Unavailable(format!(
                 "agent `{id}` is unavailable"
@@ -500,15 +521,16 @@ fn instructions(
         Err(_) => return Ok(Vec::new()),
     };
     let text = String::from_utf8(bytes).map_err(|e| MusterError::Operational(e.to_string()))?;
-    let desired = empty.desired(inputs.config_dir, Some(&text));
     let roots = Roots::from_env()?;
+    let enabled_agents = enabled_adapters(Some(&merged.agents))?.len();
     let mut views: BTreeMap<String, InstructionsView> = BTreeMap::new();
     for &adapter in selected {
-        if merged
-            .agents
-            .skip_instructions
-            .as_ref()
-            .is_some_and(|ids| ids.iter().any(|id| id == adapter.id))
+        if project.is_none()
+            && merged
+                .agents
+                .skip_instructions
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|id| id == adapter.id))
         {
             views.insert(adapter.id.to_owned(), InstructionsView::skipped());
             continue;
@@ -519,7 +541,22 @@ fn instructions(
                 current.insert(file.path, content);
             }
         }
-        let rendered = adapter.render(&desired, &current)?;
+        let overlay =
+            super::read_optional(&path.with_file_name(format!("AGENTS.{}.md", adapter.id)))?;
+        let instructions = adapter.instruction_text(
+            Some(&text),
+            overlay.as_deref(),
+            project.is_some(),
+            enabled_agents,
+        );
+        let desired = empty.desired(inputs.config_dir, instructions.as_deref());
+        let project_overlay = if adapter.shared_project_instructions {
+            None
+        } else {
+            overlay.as_deref()
+        };
+        let rendered =
+            adapter.render_scoped(&desired, &current, project.is_some(), project_overlay)?;
         let files: Vec<_> = rendered
             .files
             .iter()
@@ -562,10 +599,38 @@ fn mcp(
     selected: &[&'static Adapter],
     project: Option<&Path>,
     roots: &Roots,
-    empty: &Empty,
+    register_builtin_mcp: bool,
 ) -> Result<Vec<McpItem>, MusterError> {
+    let empty = Empty::new();
+    let shared_readers = if project.is_some() {
+        super::shared_project_mcp_readers(&enabled_adapters(Some(&merged.agents))?, selected)
+    } else {
+        Vec::new()
+    };
     let mut items = Vec::new();
-    for (name, server) in &merged.mcp {
+    let builtin_name = super::BUILTIN_MCP_NAME;
+    let builtin = (register_builtin_mcp
+        && !merged.mcp.contains_key(builtin_name)
+        && selected
+            .iter()
+            .any(|adapter| adapter.supports(Capability::McpStdio)))
+    .then(super::builtin_mcp_command)
+    .transpose()?
+    .map(|command| {
+        (
+            builtin_name.to_owned(),
+            McpServer {
+                command: Some(command),
+                ..McpServer::default()
+            },
+        )
+    });
+    for (name, server) in merged
+        .mcp
+        .iter()
+        .chain(builtin.iter().map(|(name, server)| (name, server)))
+    {
+        let is_builtin = builtin.is_some() && name == builtin_name;
         let transport = match server.transport().map_err(MusterError::Operational)? {
             crate::adapters::config::Transport::Stdio { .. } => "stdio",
             crate::adapters::config::Transport::Remote { .. } => "remote",
@@ -573,15 +638,28 @@ fn mcp(
         let sources: Vec<_> = layers.iter().filter(|l| l.mcp.contains_key(name)).collect();
         let env_secrets = secret_keys(&server.env);
         let header_secrets = secret_keys(&server.headers);
-        let mcp = BTreeMap::from([(name.clone(), server.clone())]);
-        let desired = empty.desired_with_mcp(inputs.config_dir, &mcp);
         let baseline_desired = empty.desired(inputs.config_dir, None);
         let mut views: BTreeMap<String, State> = BTreeMap::new();
         for &adapter in selected {
-            if merged.disabled("mcp", name, adapter.id).is_some() {
+            if is_builtin && !adapter.supports(Capability::McpStdio) {
+                continue;
+            }
+            if merged
+                .mcp_disabled(name, adapter, &shared_readers)
+                .is_some()
+            {
                 views.insert(adapter.id.to_owned(), State::Disabled);
                 continue;
             }
+            let mut server = server.clone();
+            if is_builtin {
+                server = super::builtin_mcp_server(
+                    server.command.as_deref().expect("built-in MCP command"),
+                    adapter.id,
+                );
+            }
+            let mcp = BTreeMap::from([(name.clone(), server)]);
+            let desired = empty.desired_with_mcp(inputs.config_dir, &mcp);
             let mut current = Current::new();
             for file in adapter.files {
                 if let Ok(content) = std::fs::read_to_string(locate_file(roots, file, project)) {
@@ -643,7 +721,11 @@ fn mcp(
             .collect();
         items.push(McpItem {
             name: name.clone(),
-            layer: sources.last().map(|l| l.kind),
+            layer: if is_builtin {
+                Some("builtin")
+            } else {
+                sources.last().map(|l| l.kind)
+            },
             overridden_layers: sources
                 .iter()
                 .take(sources.len().saturating_sub(1))

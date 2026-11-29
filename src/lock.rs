@@ -69,6 +69,10 @@ pub fn acquire_for(state_dir: &Path, wait: Duration) -> Result<MutationLock, Mus
         if Instant::now() >= deadline {
             return Err(MusterError::Operational(
                 "another muster command is running; wait for it to finish and retry".into(),
+            )
+            .with_diagnostic(
+                "locked",
+                Some("Wait for the other command to finish, then retry.".into()),
             ));
         }
         std::thread::sleep(Duration::from_millis(50));

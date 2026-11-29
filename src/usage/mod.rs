@@ -199,7 +199,7 @@ pub fn report(
     // Considered adapters: the requested agent, or the effective enabled set.
     let considered: Vec<&'static crate::adapters::Adapter> = match agent {
         Some(id) => vec![crate::adapters::find(id).ok_or_else(|| {
-            MusterError::Usage(format!(
+            crate::adapters::unknown_agent_error(format!(
                 "unknown agent `{id}`; run `muster agents` to list adapters"
             ))
         })?],

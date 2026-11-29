@@ -624,7 +624,7 @@ fn credentials_in_headers_commands_and_free_text_never_reach_git() {
     );
     write(
         &home.join(".claude/settings.json"),
-        r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "curl --user demo:pw123 https://x"}]}]}}"#,
+        r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "curl --user demo:pw123 https://x"}]}]}}"#, // gitleaks:allow (test fixture)
     );
     write(
         &home.join(".claude/agents/leaky.md"),
@@ -828,7 +828,7 @@ fn more_credential_shapes_never_reach_git() {
     let home = env.path();
     write(
         &home.join(".claude/settings.json"),
-        r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "curl -u'user:pw4567' https://x"}]}]}}"#,
+        r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "curl -u'user:pw4567' https://x"}]}]}}"#, // gitleaks:allow (test fixture)
     );
     write(
         &home.join(".codex/AGENTS.md"),

@@ -1095,7 +1095,7 @@ mod tests {
         assert!(url_has_secret("https://example.com/mcp?api_key=abc"));
         assert!(!url_has_secret("https://example.com/mcp?region=eu"));
         assert!(!url_has_secret("npm:pi-tools@1.0.0"));
-        assert!(text_has_secret("curl --user demo:pw https://x"));
+        assert!(text_has_secret("curl --user demo:pw https://x")); // gitleaks:allow (test fixture)
         assert!(text_has_secret("Use key sk-live-test-123456 here."));
         assert!(text_has_secret("Call with sk-live-test-123456."));
         assert!(text_has_secret("{\"key\": \"sk-live-test-123456\"}"));

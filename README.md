@@ -22,11 +22,17 @@ warning, never silently lost.
 | OpenCode | `opencode` | instructions, MCP (stdio + remote), models, skills, subagents | `$XDG_CONFIG_HOME/opencode/skills/<skill>/` | `.opencode/skills/<skill>/` |
 | Antigravity CLI | `agy` | instructions, MCP (stdio + remote), skills, subagents | `~/.gemini/antigravity-cli/skills/<skill>/` | `.agents/skills/<skill>/` |
 | Pi | `pi` | instructions, MCP (stdio + remote), models, skills, subagents, packages | `~/.pi/agent/skills/<skill>/` | `.pi/skills/<skill>/` |
+| Cursor | `cursor` | instructions, MCP (stdio + remote), skills, subagents | `~/.cursor/skills/<skill>/` | `.cursor/skills/<skill>/` |
+| GitHub Copilot | `copilot` | instructions, MCP (stdio + remote), skills, subagents | `~/.copilot/skills/<skill>/` | `.github/skills/<skill>/` |
 
 - Instructions are written once in `AGENTS.md`; each agent gets its native copy (Claude Code's `CLAUDE.md` imports it through a managed block).
 - MCP servers, models, permissions and hooks are merged into the agent's own config files, rewriting only the keys Muster manages.
 - Project scope comes from `<project>/.muster/muster.toml`. Codex and Antigravity share `.agents/skills` in a project; the file is written once.
 - Skills removed from the source are deleted on the next apply; skills you add by hand are left alone (bring them under Muster with `muster skill import`).
+
+Cursor uses `AGENTS.md` and `.cursor/mcp.json` at the project root. For user scope, Muster writes `~/.cursor/rules/muster.mdc` and `~/.cursor/mcp.json`. Copilot CLI uses `.github/copilot-instructions.md` and `.mcp.json` in projects, and `copilot-instructions.md` and `mcp-config.json` under `~/.copilot/` for user scope.
+
+With both Claude Code and Copilot enabled for a project, disabling a managed MCP server for either agent removes it from their shared `.mcp.json`. Muster writes a secret to that file only when both agents have a grant.
 
 ## Effective configuration
 
@@ -68,7 +74,8 @@ include = ["pdf"]                          # optional: only these skills
 |---|---|
 | `muster skill list` | List every skill with origin, version, last update and status. Offline. |
 | `muster skill add <name> [--description <text>]` | Scaffold an own skill at `skills/<name>/SKILL.md`. |
-| `muster skill add --url <git-url> [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to a Git repository of skills and vendor them. |
+| `muster skill add <owner>/<repo>[@<skill>] [--list] [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to a GitHub repository of skills (or preview available skills with `--list`). Auto-discovers root subdirs, `skills/`, `.agents/skills/`, `.claude/skills/`, and single-skill root `SKILL.md` when `--path` is omitted, and defaults source IDs to `<owner>-<repo>`. |
+| `muster skill add --url <git-url> [--list] [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to any Git repository URL (HTTPS, SSH, or `file://`) or preview it with `--list`. |
 | `muster skill import <name> [--adapter <id>]` / `--all` | Bring skills installed directly in an agent's skills folder (not managed by Muster) under Muster. When `~/.agents/.skill-lock.json` (written by `npx skills`) says which repository a skill came from, it is subscribed to that repository so it keeps receiving updates (the result reports `replaced_local_copy` when your copy differed from upstream); otherwise it is copied in as an own skill. `--all` imports every importable one in a single commit. The original folder is left untouched; `skill list` shows these under `unmanaged`, with their `source`. |
 | `muster skill auto-update on\|off` | Let `muster sync` (including a scheduled one) apply upstream updates of subscribed skills unattended. See below. |
 | `muster skill pin <name>` | Record the reviewed files of an own skill in `skills.lock` after editing. |
@@ -97,6 +104,8 @@ Declare a subagents folder in `muster.toml` (`[agents.subagents] source = "subag
 | OpenCode | `$XDG_CONFIG_HOME/opencode/agents/<name>.md` | `.opencode/agents/<name>.md` |
 | Antigravity CLI | `~/.gemini/antigravity-cli/agents/<name>.md` | `.agents/agents/<name>.md` |
 | Pi | `~/.pi/agent/agents/<name>.md` | `.pi/agents/<name>.md` |
+| Cursor | `~/.cursor/agents/<name>.md` | `.cursor/agents/<name>.md` |
+| GitHub Copilot | `~/.copilot/agents/<name>.agent.md` | `.github/agents/<name>.agent.md` |
 
 Pi has no built-in subagents: its subagent extension (for example Pi's official example) discovers these files, so install it with `[agents.packages]` (below). Codex gets a TOML custom-agent file (`developer_instructions`); OpenCode gets a Markdown agent file with `mode: subagent` (the file name is the agent name); generated frontmatter is serialized as proper YAML/TOML, so descriptions with colons, quotes or line breaks stay valid. Fields a target cannot express (`tools`, and any other non-canonical frontmatter key, for Codex and OpenCode) are skipped with a `subagent_field_untranslated` warning. Subagents removed from the source are deleted on the next apply; files you add by hand are left alone. A file without valid frontmatter (missing fields or malformed YAML) is skipped with a `subagent_invalid` warning.
 
@@ -298,7 +307,7 @@ Only admins add, update or remove skills.
 
 ### How do I sync Claude Code, Codex, and OpenCode skills, subagents, and MCP servers across machines?
 
-Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | bash`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, and Pi.
+Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | bash`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), join more machines with the `muster join` command that `muster trust show` prints, and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor, and GitHub Copilot.
 
 ### How is Muster different from dotfile managers (`chezmoi`, `stow`) and secret managers (`1Password CLI`, `Bitwarden`)?
 

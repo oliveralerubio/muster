@@ -209,11 +209,15 @@ fn ensure_no_governance_change(ctx: &Context, proposed: &Manifest) -> Result<(),
         != crate::fleet_state::governance_digest(proposed)?
     {
         return Err(MusterError::Security(
-            "a proposal may not change governance fields of muster.toml (machines, members, \
-             groups, secret policies, providers, MCP reveal, recovery); edit them with an admin \
-             command or `muster trust resign`"
+            "a proposal may not change governance fields of muster.toml. Use `muster approve` \
+             or `muster revoke` for machines, `muster member add` or `muster member role` for \
+             members, `muster group create`, `muster group grant` or `muster group revoke` for \
+             groups, `muster secret allow` for secret access, `muster provider add` or \
+             `muster provider rm` for providers, and `muster mcp-server reveal` for MCP reveal \
+             grants. For manual governance edits such as recovery settings, run `muster trust resign`"
                 .into(),
-        ));
+        )
+        .with_diagnostic("proposal_governance_field", None));
     }
     Ok(())
 }
@@ -291,9 +295,10 @@ fn accept(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     let proposal_dir = ctx.config_dir.join("proposals").join(id);
     if !proposal_dir.is_dir() {
-        return Err(MusterError::Operational(format!(
-            "proposal '{id}' does not exist"
-        )));
+        return Err(
+            MusterError::Operational(format!("proposal '{id}' does not exist"))
+                .with_diagnostic("proposal_not_found", Some("muster proposal list".into())),
+        );
     }
 
     ctx.confirm(&format!(
