@@ -309,6 +309,15 @@ impl SecretPolicy {
         self.allow.as_deref().unwrap_or(&[])
     }
 
+    /// The allow entries joined for messages, `none` when there are none.
+    pub fn allowed_text(&self) -> String {
+        if self.allow_list().is_empty() {
+            "none".to_owned()
+        } else {
+            self.allow_list().join(", ")
+        }
+    }
+
     /// Whether `agent` may receive the secret when rendering for `project`
     /// (`None` = user scope).
     pub fn allows(&self, agent: &str, project: Option<&str>) -> bool {
@@ -346,6 +355,9 @@ pub fn validate_allow_entry(entry: &str) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
+    /// Register the built-in MCP server in enabled agents' global configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register: Option<bool>,
     /// Secret references explicitly allowed to be revealed through MCP.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reveal: Vec<String>,
@@ -390,9 +402,10 @@ impl Manifest {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(MusterError::Operational(format!(
-                    "not initialized: {} does not exist; run `muster init` first",
+                    "not initialized: {} does not exist; run `muster init` (new fleet) or `muster join <url>` (join an existing fleet; same as `muster sync --remote <url> --pull` then `muster enroll`)",
                     path.display()
-                )))
+                ))
+                .with_diagnostic("not_initialized", Some("muster init".into())))
             }
             Err(e) => return Err(MusterError::Operational(format!("{}: {e}", path.display()))),
         };
@@ -453,6 +466,10 @@ impl Manifest {
             ));
         }
         Ok(Some(policy))
+    }
+
+    pub(crate) fn registers_builtin_mcp(&self) -> bool {
+        self.mcp_server.as_ref().and_then(|config| config.register) == Some(true)
     }
 
     /// Write `<config_dir>/muster.toml`.

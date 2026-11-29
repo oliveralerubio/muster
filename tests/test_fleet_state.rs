@@ -11,7 +11,14 @@ fn bare_remote() -> (TempDir, PathBuf) {
     let dir = TempDir::new().expect("remote tempdir");
     let path = dir.path().join("central.git");
     let status = Command::new("git")
-        .args(["init", "--bare", path.to_str().unwrap()])
+        // Muster repositories publish `refs/heads/main`; the bare central's
+        // HEAD must name that branch so plain `git clone` checks it out.
+        .args([
+            "init",
+            "--bare",
+            "--initial-branch=main",
+            path.to_str().unwrap(),
+        ])
         .status()
         .expect("git init --bare");
     assert!(status.success());
@@ -1217,6 +1224,34 @@ fn fresh_machine_does_not_pin_a_pending_governance_change() {
             .contains("governance_pending"),
         "{again}"
     );
+}
+
+#[test]
+fn join_publishes_no_enrollment_request_against_pending_governance() {
+    let (_guard, remote) = bare_remote();
+    let remote = remote.to_str().unwrap();
+    let (alice, bob, carol) = (MusterEnv::new(), MusterEnv::new(), MusterEnv::new());
+    let signer_a = quorum_fleet(remote, &alice, &bob, &carol);
+    ok(&alice, &["member", "rm", "bob", "--yes"]);
+    ok(&alice, &["sync", "--push"]);
+
+    let dave = MusterEnv::new();
+    let (code, raw) = fail(
+        &dave,
+        &[
+            "join",
+            remote,
+            "--name",
+            "dave-box",
+            "--expect-signer",
+            &signer_a,
+        ],
+    );
+    assert_eq!(code, 5, "{raw}");
+    assert!(raw.to_string().contains("governance change"), "{raw}");
+    assert!(!dave.config_dir().join("enroll/dave-box.toml").exists());
+    ok(&alice, &["sync", "--pull"]);
+    assert!(!alice.config_dir().join("enroll/dave-box.toml").exists());
 }
 
 /// Clones `remote`, lets `edit` rewrite the working tree and commit by hand,

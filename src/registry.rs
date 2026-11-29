@@ -47,6 +47,30 @@ pub struct CommandSpec {
     pub handler: fn(&mut Context, &Params) -> Result<Value, MusterError>,
 }
 
+/// Fleet access is the default; only explicitly listed local account operations
+/// may run without consulting or recovering fleet state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CommandScope {
+    Fleet,
+    LocalAccount,
+}
+
+impl CommandSpec {
+    pub fn scope(&self) -> CommandScope {
+        match self.name {
+            "cloud.status"
+            | "cloud.unlink"
+            | "cloud.login"
+            | "cloud.logout"
+            | "cloud.workspaces"
+            | "cloud.export"
+            | "cloud.proposals"
+            | "cloud.proposals.resolve" => CommandScope::LocalAccount,
+            _ => CommandScope::Fleet,
+        }
+    }
+}
+
 /// Typed accessor over parsed command parameters.
 #[derive(Debug, Default, Clone)]
 pub struct Params {
@@ -114,6 +138,15 @@ impl Params {
 
 /// Every command Muster knows. Register new commands here.
 pub static COMMANDS: &[CommandSpec] = &[
+    crate::commands::cloud::LINK,
+    crate::commands::cloud::WORKSPACES,
+    crate::commands::cloud::LOGIN,
+    crate::commands::cloud::LOGOUT,
+    crate::commands::cloud::EXPORT,
+    crate::commands::cloud::STATUS,
+    crate::commands::cloud::UNLINK,
+    crate::commands::cloud::PROPOSALS,
+    crate::commands::cloud::PROPOSALS_RESOLVE,
     crate::commands::provider::LIST,
     crate::commands::provider::ADD,
     crate::commands::provider::RM,
@@ -131,6 +164,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::effective::SPEC,
     crate::commands::plan::ROLLBACK_SPEC,
     crate::commands::enroll::SPEC,
+    crate::commands::join::SPEC,
     crate::commands::approve::SPEC,
     crate::commands::reject::SPEC,
     crate::commands::revoke::SPEC,
@@ -140,10 +174,13 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::machine::SYNC,
     crate::commands::machine::RM,
     crate::commands::secret::ADD,
+    crate::commands::secret::PROMPT,
     crate::commands::secret::LIST,
+    crate::commands::secret::ALLOW,
     crate::commands::secret::ROTATE,
     crate::commands::secret::RM,
     crate::commands::secret::GET,
+    crate::commands::secret::RUN,
     crate::commands::secret::CHECK,
     crate::commands::secret::REQUESTS,
     crate::commands::secret::APPROVE,
@@ -181,6 +218,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::mcp_server::LIST,
     crate::commands::mcp_server::ADD,
     crate::commands::mcp_server::RM,
+    crate::commands::mcp_server::BUILTIN,
+    crate::commands::mcp_server::REVEAL,
     crate::commands::schedule::ENABLE,
     crate::commands::schedule::DISABLE,
     crate::commands::schedule::STATUS,

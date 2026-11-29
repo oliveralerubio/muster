@@ -42,8 +42,15 @@ fn web_panel_javascript_passes_its_node_suite() {
             && stdout.contains("ok testUsageWithoutSessionsExplainsNoCoverage")
             && stdout.contains("ok testEffectiveViewShowsStatesAndEscapesNames")
             && stdout.contains("ok testDashboardSyncOperationsRedesign")
-      && stdout.contains("ok testFleetTableColumnWidthsDeclaredOnce")
-            && stdout.contains("ok testSkillsViewRendersUnmanagedSectionAndEscapesNames"),
+            && stdout.contains("ok testFleetTableColumnWidthsDeclaredOnce")
+            && stdout.contains("ok testSkillsViewRendersUnmanagedSectionAndEscapesNames")
+            && stdout.contains("ok testUninitializedDashboardShowsWelcomeAndCheckAgain")
+            && stdout.contains("ok testSoloDashboardChecklistUpdatesDismissesAndHidesWhenComplete")
+            && stdout
+                .contains("ok testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands")
+            && stdout.contains("ok testTeamSoloModeCalloutAndActionableEmptyStates")
+            && stdout
+                .contains("ok testAllFiveFormerlyNativeConfirmAndPromptFlowsUseAccessibleDialogs"),
         "the suite must actually run its tests:\n{stdout}{stderr}"
     );
 }

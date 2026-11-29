@@ -41,7 +41,39 @@ Muster se usa por tres vías equivalentes, todas apoyadas en el mismo núcleo:
 
 El mismo producto sirve a dos públicos:
 - **Modo individual:** gratis y open source. Una persona y sus máquinas, sobre su propio repo Git.
-- **Modo equipo:** un repo Git del equipo con miembros, grupos y permisos, administrado desde la interfaz web o la CLI. Un hub alojado de pago queda fuera de esta spec.
+- **Modo equipo:** un repo Git del equipo con miembros, grupos y permisos, administrado desde la interfaz web o la CLI. El servicio opcional Muster Cloud se define en la ampliación de alcance siguiente.
+
+### Ampliación de alcance: Muster Cloud
+
+Estado: diseño autorizado, implementación en curso. Esta sección amplía el
+alcance original del núcleo gratuito. No acredita un servicio desplegado.
+
+Muster Cloud es una suscripción autoservicio con cuenta web, workspace alojado,
+enlace de máquinas, sincronización administrada, equipo, historial, restauración,
+exportación y cancelación. El cliente no necesita operar un remoto Git ni
+contratar un servicio de instalación. El núcleo individual y de equipo conserva
+su licencia Apache-2.0 y funciona con Git propio sin cuenta Cloud.
+
+El servicio es independiente del panel local `muster ui`. La cuenta y la
+facturación autorizan acceso al servicio. Las firmas locales y el quórum siguen
+autorizando los cambios de flota. Cloud no recibe las claves privadas ni
+descifra los valores de la bóveda. La configuración y los metadatos pueden ser
+visibles al servicio. Revocar una máquina no borra credenciales ya entregadas.
+
+El transporte conserva la historia Git autenticada completa. Un cambio basado
+en una revisión antigua se conserva como propuesta para resolverlo sin perder
+datos. Restaurar crea una revisión nueva bajo el gobierno vigente. La salida
+al núcleo gratuito incluye una exportación verificable sin suscripción.
+El código del servicio vive en un repositorio privado, fuera de este repositorio.
+
+La aceptación usa tres interfaces confirmadas: API HTTP pública, CLI instalada
+en dos máquinas y navegador. Los recorridos incluyen aislamiento, permisos,
+desconexión, conflictos, recuperación, pago, cancelación y salida al modo OSS.
+Los proveedores externos se prueban en sus entornos de prueba o mediante
+fixtures de sus protocolos. Configurar producción y verificar un cobro real
+son actividades distintas a pasar estas pruebas.
+
+SSO/SAML, SCIM y contratos enterprise quedan para una ampliación posterior.
 
 ## User Stories
 
@@ -137,9 +169,9 @@ El mismo producto sirve a dos públicos:
 ## Implementation Decisions
 
 ### Producto y alcance
-- Producto open source con licencia **Apache-2.0**. El mismo núcleo sirve al modo individual y al modo equipo. Un hub alojado de pago se especificará más adelante sobre el mismo modelo de datos.
+- Producto open source con licencia **Apache-2.0**. El mismo núcleo sirve al modo individual y al modo equipo. Muster Cloud añade un servicio opcional sobre el mismo modelo de datos, según la ampliación de alcance.
 - **Dependencia externa obligatoria: solo Git.** chezmoi, Bitwarden (`bws`/`bw`), Tailscale y el model hub dejan de ser obligatorios.
-- **Agentes soportados de forma completa en v1: Claude Code, Codex, OpenCode, Antigravity CLI y Pi.** Hermes, como adaptador experimental.
+- **Adaptadores estables en v1: Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor y GitHub Copilot.** Hermes, como adaptador experimental.
 - **Plataformas:** Linux, WSL2 y macOS. Windows nativo no entra.
 - Lenguaje: **Rust** en todo lo que Rust permita (CLI, núcleo, bóveda, adaptadores, servidor MCP y servidor de la interfaz web). La interfaz web es HTML, CSS y JavaScript estáticos incrustados en el binario. Se distribuye como un único binario sin runtime. Muster es un repositorio nuevo escrito desde cero; Cuartel (privado) solo sirve como referencia de diseño y no se copia su historial.
 
@@ -194,7 +226,7 @@ El mismo producto sirve a dos públicos:
   sustitución atómica y bloqueo entre procesos. Guarda referencias, agentes y
   fechas Unix en segundos, nunca valores; elimina aprobaciones caducadas al leer.
   Solicitar, aprobar, revelar, denegar y revocar dejan auditoría local con actor.
-  Sin `--agent`, la CLI humana conserva su confirmación habitual.
+  Sin `--agent`, la CLI humana conserva su confirmación habitual. `--agent` acepta ids de adaptador (o alias como `claude-code`); un id desconocido da `unknown_agent_id` (uso, exit 2) y uno no permitido da `secret_not_allowed_for_agent` con la lista `allowed:`; sin `--agent` y con política, se infiere del entorno solo si hay un único agente detectado.
   El agente declarado por CLI o MCP es autodeclarado: evita entregas por error
   y permite trazabilidad, pero no protege frente a procesos maliciosos del
   mismo usuario, que pueden leer la bóveda, modificar estado o disponer de TTY.
@@ -207,7 +239,7 @@ El mismo producto sirve a dos públicos:
   - Un fallo queda aislado a ese agente.
   - AGENTS.md es el formato canónico de instrucciones. CLAUDE.md se genera o enlaza a partir de él. Los archivos `AGENTS.<agente>.md` junto a la fuente añaden instrucciones para ese agente. En proyecto, Claude recibe su contenido en `CLAUDE.md`; si varios agentes comparten `AGENTS.md`, Muster omite sus instrucciones particulares y avisa.
   - `muster why <texto> [--project DIR] [--agent ID] [--regex]` busca sin distinguir mayúsculas en las instrucciones, archivos nativos, skills instaladas y subagentes. Devuelve la ruta, línea, texto, tipo, capa, agentes y estado gestionado.
-  - **Skills** (`[agents.skills] source = "skills"`, una carpeta por skill con `SKILL.md` y archivos extra): los cuatro agentes las soportan. Muster verifica cada skill contra `skills.lock` y copia cada archivo aprobado tal cual; las skills que se quitan de la fuente se borran en el siguiente apply y las que el usuario añade a mano no se tocan. Una skill sin `SKILL.md` o sin `name`/`description` en el frontmatter se omite con el aviso `skill_invalid`. Rutas:
+  - **Skills** (`[agents.skills] source = "skills"`, una carpeta por skill con `SKILL.md` y archivos extra): Muster verifica cada skill contra `skills.lock` y copia cada archivo aprobado tal cual; las skills que se quitan de la fuente se borran en el siguiente apply y las que el usuario añade a mano no se tocan. Una skill sin `SKILL.md` o sin `name`/`description` en el frontmatter se omite con el aviso `skill_invalid`. Rutas:
 
     | Agente | Usuario | Proyecto |
     |---|---|---|
@@ -215,9 +247,11 @@ El mismo producto sirve a dos públicos:
     | Codex | `~/.agents/skills/<skill>/` | `.agents/skills/<skill>/` |
     | OpenCode | `$XDG_CONFIG_HOME/opencode/skills/<skill>/` | `.opencode/skills/<skill>/` |
     | Antigravity CLI | `~/.gemini/antigravity-cli/skills/<skill>/` | `.agents/skills/<skill>/` |
+    | Cursor | `~/.cursor/skills/<skill>/` | `.cursor/skills/<skill>/` |
+    | GitHub Copilot | `~/.copilot/skills/<skill>/` | `.github/skills/<skill>/` |
 
     Codex y Antigravity comparten `.agents/skills` en proyecto; el archivo se escribe una sola vez.
-  - **Subagentes** (`[agents.subagents] source = "subagents"`, una carpeta del repo de configuración con un archivo Markdown por subagente, `<source>/<nombre>.md`, frontmatter YAML con `name` y `description` obligatorios y `tools`/`model` opcionales; el cuerpo es el system prompt): Claude Code, Codex, OpenCode, Antigravity CLI y Pi los soportan. El frontmatter se parsea como YAML (block scalars, cadenas entrecomilladas y `tools` en lista funcionan); `name` debe cumplir `[a-z0-9][a-z0-9._-]*` (sin `/`, `\\`, `..` ni punto inicial) e igual al nombre del archivo. Muster instala el archivo tal cual donde el formato nativo es el canónico (Claude Code, Antigravity CLI, Pi) y lo traduce donde difiere (Codex lo pide como TOML con `developer_instructions`; OpenCode exige `mode: subagent` y toma el nombre del archivo); el frontmatter generado se serializa como YAML/TOML válido. Los campos sin equivalente (`tools` y cualquier clave no canónica, en Codex y OpenCode) se omiten con el aviso `subagent_field_untranslated`; un subagente sin frontmatter válido (campos ausentes o YAML malformado) se omite con `subagent_invalid`. Quitar un subagente de la fuente lo borra en el siguiente apply y los archivos que el usuario añade a mano no se tocan. Rutas:
+  - **Subagentes** (`[agents.subagents] source = "subagents"`, una carpeta del repo de configuración con un archivo Markdown por subagente, `<source>/<nombre>.md`, frontmatter YAML con `name` y `description` obligatorios y `tools`/`model` opcionales; el cuerpo es el system prompt): Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor y GitHub Copilot los soportan. El frontmatter se parsea como YAML (block scalars, cadenas entrecomilladas y `tools` en lista funcionan); `name` debe cumplir `[a-z0-9][a-z0-9._-]*` (sin `/`, `\\`, `..` ni punto inicial) e igual al nombre del archivo. Muster instala el archivo tal cual donde el formato nativo es el canónico (Claude Code, Antigravity CLI, Pi, Cursor y GitHub Copilot) y lo traduce donde difiere (Codex lo pide como TOML con `developer_instructions`; OpenCode exige `mode: subagent` y toma el nombre del archivo); el frontmatter generado se serializa como YAML/TOML válido. Los campos sin equivalente (`tools` y cualquier clave no canónica, en Codex y OpenCode) se omiten con el aviso `subagent_field_untranslated`; un subagente sin frontmatter válido (campos ausentes o YAML malformado) se omite con `subagent_invalid`. Quitar un subagente de la fuente lo borra en el siguiente apply y los archivos que el usuario añade a mano no se tocan. Rutas:
 
     | Agente | Usuario | Proyecto |
     |---|---|---|
@@ -226,13 +260,15 @@ El mismo producto sirve a dos públicos:
     | OpenCode | `$XDG_CONFIG_HOME/opencode/agents/<name>.md` | `.opencode/agents/<name>.md` |
     | Antigravity CLI | `~/.gemini/antigravity-cli/agents/<name>.md` | `.agents/agents/<name>.md` |
     | Pi | `~/.pi/agent/agents/<name>.md` | `.pi/agents/<name>.md` |
+    | Cursor | `~/.cursor/agents/<name>.md` | `.cursor/agents/<name>.md` |
+    | GitHub Copilot | `~/.copilot/agents/<name>.agent.md` | `.github/agents/<name>.agent.md` |
 
     Pi no trae subagentes de serie: los descubre una extensión (por ejemplo el ejemplo oficial de subagentes de Pi) que lee esos directorios. Muster instala los archivos, pero la extensión debe estar instalada; puede declararse con `[agents.packages]`.
   - **Paquetes** (`[agents.packages]`, mapa id de adaptador -> lista de cadenas; solo Pi lo soporta): `pi = ["npm:nombre@1.0.0", "git:host/repo@ref", "./pi/mi-ext"]`. Muster escribe la lista en la clave `packages` de `~/.pi/agent/settings.json` (`.pi/settings.json` en proyecto). Las fuentes se escriben tal cual, salvo las rutas locales que empiezan por `./` o `../`: se resuelven contra el repo de configuración y se escriben absolutas, para que el mismo repo funcione en varias máquinas. Una entrada vacía es un error de validación del manifiesto. Muster es dueño de la lista completa mientras `[agents.packages].pi` esté declarado: los paquetes añadidos con `pi install` se reemplazan en el siguiente apply; al quitar la declaración se elimina la clave `packages`. Las capas (equipo, perfil, máquina) se fusionan por id de adaptador, y la de mayor precedencia reemplaza la lista. Declarar paquetes para un adaptador sin soporte da `unsupported_feature` solo para ese adaptador.
   - **Ciclo de vida de skills** (`muster skill`): skills propias (en el repo de configuración, bajo `[agents.skills] source`) y suscritas desde repositorios git externos (`[[agents.skills.remote]]` con `name`, `url`, `ref`, `path`, `include` opcionales). Las externas se copian (vendoring) en la carpeta de skills, así que los adaptadores reciben los mismos archivos y todas las máquinas las reciben por la sincronización git normal, tras verificarlas localmente contra `skills.lock` sin contactar upstreams.
     - `skills.lock` (TOML, junto a `muster.toml`, versionado): por skill `name`, `origin` (`local` o id de la fuente), `commit` (externas), `content_hash` (`sha256:` sobre rutas relativas ordenadas y contenido normalizado a LF), `version` (frontmatter de `SKILL.md`) y `updated_at` (RFC 3339). En apply, una skill sin pin o con hash distinto se omite con aviso, conserva la copia anterior y no bloquea el resto; los directorios vacíos se ignoran.
     - Estados: `local`, `up_to_date`, `update_available`, `deprecated` (frontmatter upstream `deprecated: true` o `deprecated: "<motivo>"`; gana a `update_available`), `upstream_removed`, `unknown` (sin comprobar o fuente inalcanzable; se conserva el último estado conocido). La última comprobación se guarda por máquina en `<state>/skills-status.json` (no versionado).
-    - Comandos: `skill list` (sin red), `skill add <nombre>` / `skill add --url`, `skill pin <nombre>` (revisar y fijar los archivos actuales de una skill propia), `skill check [nombre]`, `skill update <nombre>|--all [--force] [--dry-run]` (resumen de archivos añadidos/cambiados/eliminados), `skill rm <nombre> [--detach]`. `update` y `rm` piden confirmación (`--yes`). Nunca se aplica una actualización ni se borra una skill sin orden explícita; una skill editada a mano aparece como `modified` y `update` se niega sin `--force`.
+    - Comandos: `skill list` (sin red), `skill add <nombre>` / `skill add <owner>/<repo>[@<skill>]` / `skill add --url <url>` (con `--list` para previsualizar en solo lectura sin tocar `muster.toml` ni `skills.lock`, autodescubrimiento de raíz, `skills/`, `.agents/skills/`, `.claude/skills/` y `SKILL.md` en raíz cuando se omite `--path`, e id por defecto `<owner>-<repo>`), `skill pin <nombre>` (revisar y fijar los archivos actuales de una skill propia), `skill check [nombre]`, `skill update <nombre>|--all [--force] [--dry-run]` (resumen de archivos añadidos/cambiados/eliminados), `skill rm <nombre> [--detach]`. `update` y `rm` piden confirmación (`--yes`). Nunca se aplica una actualización ni se borra una skill sin orden explícita; una skill editada a mano aparece como `modified` y `update` se niega sin `--force`.
     - En modo equipo solo los administradores añaden, actualizan o quitan skills (commits con `Muster-Actor`); los miembros pueden listar y comprobar.
     - Panel web: pestaña Skills con estado, botón para comprobar repositorios, actualizar (con resumen de archivos), quitar y, para `upstream_removed`, conservar como propia o eliminar; un punto en la pestaña avisa cuando algo requiere atención.
   - **Pi (estable, >= 1.2.0):** habilitado por defecto cuando está detectado.
@@ -240,6 +276,15 @@ El mismo producto sirve a dos públicos:
     | Agente | Instrucciones usuario / proyecto | MCP | Skills usuario / proyecto | Ajustes | Subagentes | Hooks, permisos |
     |---|---|---|---|---|---|---|
     | Pi | `~/.pi/agent/AGENTS.md` / `AGENTS.md` | stdio y HTTP en `~/.pi/agent/mcp.json` / `.pi/mcp.json`, clave `mcpServers` | `~/.pi/agent/skills/` / `.pi/skills/` | `settings.json`: `defaultModel` (`provider/model` también fija `defaultProvider`) y `packages` | `~/.pi/agent/agents/` / `.pi/agents/` (requieren una extensión de subagentes) | `unsupported_feature`: no tienen traducción nativa (requerirían extensiones) |
+
+  - **Cursor y GitHub Copilot:** admiten instrucciones, MCP stdio y remoto, skills y subagentes.
+
+    | Agente | Instrucciones de usuario | Instrucciones de proyecto | MCP de usuario | MCP de proyecto |
+    |---|---|---|---|---|
+    | Cursor | `~/.cursor/rules/muster.mdc` | `AGENTS.md` | `~/.cursor/mcp.json` | `.cursor/mcp.json` |
+    | GitHub Copilot | `~/.copilot/copilot-instructions.md` | `.github/copilot-instructions.md` | `~/.copilot/mcp-config.json` | `.mcp.json` |
+
+    Muster añade `alwaysApply: true` al crear el archivo de reglas de usuario de Cursor y conserva el frontmatter existente. El archivo de instrucciones de proyecto de Copilot incluye `AGENTS.copilot.md` si existe junto a la fuente canónica. Ambos adaptadores gestionan entradas bajo `mcpServers`. Cuando Claude Code y Copilot están habilitados para el proyecto, desactivar un servidor para cualquiera de ellos lo elimina de su archivo común `.mcp.json`. Muster exige permiso para ambos antes de escribir un secreto en ese archivo.
 
   - **Adaptadores experimentales (opt-in con `[agents] enabled`):** se detectan y aparecen como experimentales en `muster agents` y `status`, pero no se habilitan por defecto.
 
@@ -386,7 +431,7 @@ Opciones globales: `--config`, `--format text|json`, `--yes`, `--dry-run` (en to
 
 ## Out of Scope
 
-- **Hub alojado de pago:** sync en la nube, panel multiusuario hospedado, SSO/SAML, SCIM, facturación y RBAC en servidor. Irá en una spec posterior sobre este mismo modelo.
+- SSO/SAML, SCIM y contratación enterprise. La ampliación Muster Cloud sí incluye sync alojado, panel multiusuario, facturación y permisos del servicio.
 - Windows nativo (WSL2 sí entra).
 - Sincronizar la memoria de los agentes entre máquinas.
 - Catálogo o marketplace público de plugins de terceros.
@@ -461,7 +506,7 @@ Rendering:
   OpenCode's environment. Other key schemes still write resolved values;
   doctor suggests `env://` for those providers. Environment substitution does
   not call Muster or enforce approval leases.
-- Antigravity, Pi and Hermes: no AI provider capability; `unsupported_feature`
+- Antigravity, Pi, Cursor, Copilot, and Hermes: no AI provider capability; `unsupported_feature`
   only if the adapter is actually selected for a provider.
 
 Only Muster-owned provider keys are updated or pruned. Rollback restores the

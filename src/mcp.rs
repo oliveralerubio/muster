@@ -19,9 +19,9 @@ use crate::cli;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
 use crate::manifest::Manifest;
-use crate::output::{self, Envelope};
+use crate::output::{self, Envelope, Format};
 use crate::registry::{self, CommandSpec, ParamKind, ParamSpec, Params};
-use crate::secrets::{SecretAccess, SecretRef};
+use crate::secrets::SecretRef;
 
 /// Newest protocol revision first; a client asking for another one gets this.
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -33,7 +33,7 @@ const INVALID_PARAMS: i64 = -32602;
 
 pub const SPEC: CommandSpec = CommandSpec {
     name: "mcp",
-    about: "Run the MCP server over stdio (tools: status, doctor, plan, effective, why, usage, provider_list, secret_list_meta, propose_change, secret_reveal)",
+    about: "Run the Muster MCP server over stdio",
     params: &[ParamSpec {
         name: "agent",
         about: "Pin client agent identity (e.g. claude, codex)",
@@ -112,6 +112,24 @@ const TOOLS: &[Tool] = &[
         forced: &[],
     },
     Tool {
+        name: "skill_list",
+        command: "skill.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
+        name: "mcp_server_list",
+        command: "mcp-server.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
+        name: "proposal_list",
+        command: "proposal.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
         name: "propose_change",
         command: "proposal.create",
         hidden: &[],
@@ -151,19 +169,24 @@ impl Tool {
             }
         }
         let about = self.spec().about;
+        let annotations = if self.name == "propose_change" {
+            json!({ "readOnlyHint": false, "destructiveHint": false })
+        } else {
+            json!({ "readOnlyHint": true })
+        };
         let description = if self.name == "secret_reveal" {
-            format!(
-                "{about}. Refused unless the reference is listed in muster.toml [mcp_server] reveal \
-                 and its [secrets.\"<reference>\"] allow grants the calling agent"
-            )
+            "Reveal a secret on the MCP reveal list if the secret's allow policy grants \
+             access to the calling agent. A secret that requires approval also needs a valid lease."
+                .to_owned()
         } else if self.name == "propose_change" {
-            format!("{about}. To enable or disable an item, propose muster.toml with the item moved to the corresponding [agents.toggles] enable or disable list; a human accepts the proposal")
+            format!("{about}. To enable or disable an item, propose muster.toml with the item moved to the corresponding [agents.toggles] enable or disable list. A human accepts the proposal")
         } else {
             about.to_string()
         };
         json!({
             "name": self.name,
             "description": description,
+            "annotations": annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": properties,
@@ -237,11 +260,19 @@ fn type_matches(kind: ParamKind, value: &Value) -> bool {
 /// Serve until stdin reaches EOF (exit 0). SIGINT is handled in `main` (130).
 pub fn serve(globals: Globals, pinned: Option<String>) -> i32 {
     let pinned_id = if let Some(ref a) = pinned {
-        match client_agent(a).or_else(|| crate::adapters::find(a).map(|ad| ad.id)) {
+        match client_agent(a).or_else(|| crate::adapters::resolve_agent_id(a)) {
             Some(id) => Some(id),
             None => {
-                let err = MusterError::Usage(format!("unknown agent `{a}` for --agent"));
-                eprintln!("muster mcp: error[{}]: {err}", err.code());
+                let err = crate::adapters::unknown_agent_error(format!(
+                    "unknown agent `{a}` for --agent"
+                ));
+                if globals.format == Some(Format::Json) {
+                    let envelope =
+                        Envelope::new(SPEC.name, false, Value::Null, vec![err.to_diagnostic()]);
+                    output::render(&envelope, Format::Json, globals.quiet);
+                } else {
+                    eprintln!("muster mcp: error[usage]: {err}");
+                }
                 return err.exit_code();
             }
         }
@@ -290,12 +321,12 @@ struct Server {
 
 /// Map an MCP client name to the adapter id its secrets are granted to.
 pub fn client_agent(name: &str) -> Option<&'static str> {
-    match name.to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => Some("claude"),
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "antigravity" | "agy" => Some("antigravity"),
-        _ => None,
+    if name.eq_ignore_ascii_case("codex-mcp-client") {
+        Some("codex")
+    } else if name.trim() == name {
+        crate::adapters::resolve_agent_id(name)
+    } else {
+        None
     }
 }
 
@@ -409,24 +440,30 @@ impl Server {
         });
         if !listed {
             return Err(MusterError::Security(format!(
-                "{reference} may not be revealed over MCP; list it in muster.toml [mcp_server] reveal to allow it"
+                "{reference} may not be revealed over MCP. An admin can add it with `muster mcp-server reveal {reference}`"
             )));
         }
-        let agent = *self.agent.borrow();
-        let granted = agent.is_some_and(|agent| {
-            SecretAccess::new(manifest.secrets.clone(), None).allows(agent, reference.as_str())
-        });
-        if granted {
-            Ok(())
-        } else {
-            Err(MusterError::Security(format!(
-                "{reference} may not be revealed to {} over MCP; add the agent to muster.toml \
-                 [secrets.\"{reference}\"] allow",
-                agent.map_or("an unidentified client".to_string(), |a| format!(
-                    "agent `{a}`"
-                ))
-            )))
+        let Some(agent) = *self.agent.borrow() else {
+            let client = self.first_client_name.borrow();
+            let client = client
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map_or_else(|| "(no name received)".into(), |name| format!("{name:?}"));
+            return Err(MusterError::Security(format!(
+                "{reference} may not be revealed over MCP: unrecognized client {client}. Start \
+                 the server with `muster mcp --agent <id>` or run `muster mcp-server builtin --on` \
+                 and then `muster sync`."
+            )));
+        };
+        let policy = manifest.secrets.get(reference.as_str());
+        if !policy.is_some_and(|p| p.allows(agent, None)) {
+            return Err(crate::secret_leases::not_allowed(
+                reference.as_str(),
+                agent,
+                policy,
+            ));
         }
+        Ok(())
     }
 }
 
@@ -439,9 +476,10 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "muster", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Read-only tools return the same JSON envelope as `muster --format json <command>`. \
-    Changes go through propose_change: it records a proposal and returns its plan; a human accepts it \
-    (`muster proposal accept <id>`) and applies it with `muster sync`.",
+        "instructions": "Tools return the same JSON envelope as `muster --format json <command>`. \
+    Use skill_list for skills, mcp_server_list for declared servers, and proposal_list for pending proposals. \
+    propose_change records a proposal and returns its plan. A human can accept it with \
+    `muster proposal accept <id>` and apply it with `muster sync`.",
     })
 }
 
@@ -458,5 +496,15 @@ mod client_identity_security_tests {
         assert_eq!(client_agent("claude-code"), Some("claude"));
         assert_eq!(client_agent("not-claude-code"), None);
         assert_eq!(client_agent("codex-impersonator"), None);
+    }
+
+    #[test]
+    fn cursor_and_copilot_client_names_resolve_to_their_adapter_ids() {
+        for name in ["Cursor", "cursor-ide", "cursor-agent"] {
+            assert_eq!(client_agent(name), Some("cursor"));
+        }
+        for name in ["Copilot", "github-copilot", "gh-copilot"] {
+            assert_eq!(client_agent(name), Some("copilot"));
+        }
     }
 }

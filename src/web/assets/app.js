@@ -87,13 +87,13 @@ function scheduleNextProbe(delayMs) {
     reconnectTimer = null;
     let status = 0;
     try {
-      status = (await fetch("/api/status")).status;
+      status = (await fetch("/api/onboarding")).status;
     } catch {
       reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX);
       scheduleNextProbe(reconnectDelay);
       return;
     }
-    if (status === 401 || status === 403) {
+    if (status === 401) {
       reconnecting = false;
       setConnBanner("Session expired. Reopen the panel with `muster ui`.");
       return;
@@ -129,7 +129,7 @@ async function api(path, body, quiet) {
   // Any answer means the server is back: stop reconnecting and drop the banner.
   stopReconnect();
   const data = await response.json().catch(() => ({ ok: false, diagnostics: [] }));
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     attempt.failure = "Session expired. Reopen the panel with `muster ui`.";
     setConnBanner(attempt.failure);
     return { ok: false, error: attempt.failure, diagnostics: [] };
@@ -196,11 +196,16 @@ async function busy(node, run, gate) {
     node.setAttribute("aria-busy", "false");
     if (plain && original && node.textContent !== original) node.textContent = original;
     node.disabled = gate ? gate() : false;
-    // A re-render may have replaced the button: keep keyboard focus in the page.
-    if (wasFocused && !node.isConnected) {
-      const replacement = document.activeElement === document.body || !document.activeElement;
-      const main = $("#main");
-      if (replacement && main) main.focus();
+    // Restore focus if the button stayed in place (e.g. a dialog closed while
+    // the button was temporarily disabled) or fell back to #main after re-render.
+    if (wasFocused) {
+      const lost = document.activeElement === document.body || !document.activeElement;
+      if (lost && node.isConnected && !node.disabled && typeof node.focus === "function") {
+        node.focus();
+      } else if (lost && !node.isConnected) {
+        const main = $("#main");
+        if (main) main.focus();
+      }
     }
   }
 }
@@ -230,7 +235,7 @@ function table(headers, rows, empty, cls, widths) {
     && (cell.tagName === "BUTTON" || (cell.getAttribute("class") || "").includes("actions"));
   const label = headers.filter(Boolean).join(", ");
   // Column widths travel as wN classes on the header cells (the panel's CSP
-  // blocks inline styles, so style="" and <col style> are silently dropped),
+  // blocks inline styles, so inline style attributes and <col> width styles are silently dropped),
   // switching the table to fixed layout like .fleet-table: auto layout gave
   // every column its one-line content width, overflowed the container and
   // crushed the Actions column to a sliver on wide fleets.
@@ -251,7 +256,9 @@ function diffPre(diff) {
 }
 
 function failMessage(data) {
-  return (data.diagnostics || []).map((d) => d.message).join("\n") || data.error || "failed";
+  return (data.diagnostics || [])
+    .map((d) => (d.suggestion ? `${d.message} (${d.suggestion})` : d.message))
+    .join("\n") || data.error || "failed";
 }
 
 // Every panel button is disabled while its handler is in flight, so a double
@@ -322,6 +329,102 @@ async function openConfirm({ title, message, onConfirm }) {
   const confirmed = await askConfirm(message, title);
   if (confirmed && onConfirm) return onConfirm();
   return confirmed;
+}
+
+// In-app prompt: an accessible modal <dialog> (focus trapped, Escape cancels).
+function askPrompt(message, defaultValue, title, actionLabel, opts) {
+  if (typeof document === "undefined" || !document.body || typeof document.body.appendChild !== "function") {
+    return Promise.resolve(typeof prompt === "function" ? prompt(message, defaultValue || "") : null);
+  }
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const multiline = Boolean(opts && opts.multiline);
+    const input = multiline
+      ? el("textarea", { id: "prompt-input", rows: "5", spellcheck: "false", placeholder: (opts && opts.placeholder) || "" })
+      : el("input", { id: "prompt-input", type: "text", autocomplete: "off", placeholder: (opts && opts.placeholder) || "" });
+    input.value = defaultValue || "";
+    const ok = el("button", { type: "submit", class: "btn primary", id: "prompt-ok" }, actionLabel || "OK");
+    const cancel = el("button", { type: "button", class: "btn", id: "prompt-cancel" }, "Cancel");
+    const form = el("form", { class: "prompt-form" },
+      el("h2", { id: "prompt-title" }, title || "Enter a value"),
+      el("label", { class: "prompt-message", for: "prompt-input", id: "prompt-desc" }, message),
+      input,
+      el("div", { class: "actions confirm-actions" }, cancel, ok));
+    const dlg = el("dialog", { class: "confirm-dialog prompt-dialog", "aria-labelledby": "prompt-title", "aria-describedby": "prompt-desc" }, form);
+    let result = null;
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      result = input.value;
+      dlg.close();
+    });
+    cancel.addEventListener("click", () => dlg.close());
+    const focusables = [input, cancel, ok];
+    dlg.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); dlg.close(); return; }
+      if (e.key !== "Tab") return;
+      const idx = focusables.indexOf(document.activeElement);
+      if (e.shiftKey) {
+        if (idx <= 0) { e.preventDefault(); focusables[focusables.length - 1].focus(); }
+      } else if (idx === focusables.length - 1) {
+        e.preventDefault();
+        focusables[0].focus();
+      }
+    });
+    dlg.addEventListener("close", () => {
+      dlg.remove();
+      if (opener && opener.isConnected && typeof opener.focus === "function") opener.focus();
+      resolve(result);
+    });
+    document.body.appendChild(dlg);
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    input.focus();
+  });
+}
+
+function shellQuote(word) {
+  const s = String(word || "");
+  if (s && /^[A-Za-z0-9_.\-/:@=+,%]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+async function copyCommand(command, note) {
+  let copied = false;
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(command);
+      copied = true;
+    }
+  } catch (err) { /* clipboard unavailable: the command is still shown in the toast */ }
+  const prefix = note
+    ? (copied ? `Copied (${note}): ` : `${note}: `)
+    : (copied ? "Copied: " : "Run in your terminal: ");
+  toast(prefix + command, "info", true);
+}
+
+function commandBlock(command, copyLabel, note) {
+  return el("div", { class: "cmd-block" },
+    el("pre", { class: "cmd-code" }, el("code", {}, command)),
+    button(copyLabel || "Copy", () => copyCommand(command, note)));
+}
+
+function buildJoinCommands(remoteUrl, signerFingerprint) {
+  const pull = `muster sync --remote ${shellQuote(remoteUrl)} --pull`
+    + (signerFingerprint ? ` --expect-signer ${shellQuote(signerFingerprint)}` : "");
+  return `${pull}\nmuster enroll`;
+}
+
+const ONBOARDING_DISMISSED_KEY = "muster-onboarding-dismissed";
+let skillsDotLoaded = false;
+
+async function fetchOnboarding() {
+  const data = await api("onboarding", undefined, true);
+  if (data && data.ok && data.result && typeof data.result === "object") return data.result;
+  return null;
+}
+
+function refreshSkillsDot() {
+  skillsDotLoaded = true;
+  api("skills", undefined, true).then((data) => updateSkillsDot(data.result)).catch(() => {});
 }
 
 // Stable identity of the focused control, so focus can return to its replacement.
@@ -452,9 +555,148 @@ function driftReasonLabel(reason) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-// Friendly empty state: a title and a helper line (strings or nodes).
-function emptyCard(title, ...help) {
-  return el("div", { class: "empty-card" }, el("strong", {}, title), el("p", {}, ...help));
+// Friendly empty state: a title, a helper line, and optional block actions/commands.
+function emptyCard(title, ...items) {
+  const inline = [];
+  const blocks = [];
+  for (const item of items.flat(Infinity)) {
+    if (item === null || item === undefined) continue;
+    if (item instanceof Node && (item.tagName === "DIV" || item.tagName === "PRE")) blocks.push(item);
+    else inline.push(item);
+  }
+  return el("div", { class: "empty-card" },
+    el("strong", {}, title),
+    inline.length ? el("p", {}, ...inline) : null,
+    ...blocks);
+}
+
+function renderWelcome(ob) {
+  showCli("muster init");
+  const configPath = ob && ob.config_path ? ob.config_path : "~/.config/muster";
+  const checkBtn = button("Check again", () => show("dashboard"), "primary");
+  const welcomeCard = el("section", { class: "welcome-card", "aria-labelledby": "welcome-title" },
+    el("h2", { id: "welcome-title" }, "Welcome to Muster"),
+    el("p", { class: "welcome-lead" },
+      "No Muster configuration was found at ",
+      el("code", {}, configPath),
+      ". Choose one of the two ways below to set up this machine in your terminal."),
+    el("div", { class: "welcome-options" },
+      el("div", { class: "welcome-option" },
+        el("h3", {}, el("span", { class: "welcome-step-num", "aria-hidden": "true" }, "1"), "Start a new fleet on this machine"),
+        el("p", {}, "Create your config repository, local machine identity, and offline recovery key."),
+        commandBlock("muster init", "Copy command", "run in your terminal")),
+      el("div", { class: "welcome-option" },
+        el("h3", {}, el("span", { class: "welcome-step-num", "aria-hidden": "true" }, "2"), "Join an existing fleet"),
+        el("p", {}, "Pull your fleet repository from Git, then submit an enrollment request for this machine."),
+        commandBlock("muster sync --remote <git-url> --pull\nmuster enroll", "Copy commands", "run on this machine"))),
+    el("div", { class: "welcome-foot" },
+      el("p", {}, "After running ", el("code", {}, "muster init"), " or enrolling, click Check again to open the live Dashboard."),
+      button("Check again", () => show("dashboard"), "primary")));
+  render("Dashboard", [checkBtn], welcomeCard);
+}
+
+function renderUninitializedTab(tabTitle, ob) {
+  showCli("muster init");
+  const configPath = ob && ob.config_path ? ob.config_path : "~/.config/muster";
+  render(tabTitle || "Setup required", [button("Check again", () => show(current), "primary")],
+    el("section", { class: "empty-card setup-notice", "aria-labelledby": "setup-notice-title" },
+      el("strong", { id: "setup-notice-title" }, `Initialize Muster before opening ${tabTitle || "this view"}`),
+      el("p", {},
+        "No Muster configuration exists at ",
+        el("code", {}, configPath),
+        " yet. Run ",
+        el("code", {}, "muster init"),
+        " to start a new fleet, or pull an existing fleet repository and enroll."),
+      commandBlock("muster init", "Copy command", "run in your terminal"),
+      el("div", { class: "empty-actions" },
+        button("Go to Welcome setup", () => show("dashboard"), "primary"),
+        button("Check again", () => show(current)))));
+}
+
+function buildOnboardingChecklist(ob, scheduleEnabled) {
+  if (!ob || ob.initialized !== true || ob.team_mode) return null;
+  if (localStorage.getItem(ONBOARDING_DISMISSED_KEY) === "1") return null;
+  const unmanagedCount = Number(ob.unmanaged_skills_count || 0);
+  const step1Done = Boolean(ob.has_agent_config) && unmanagedCount === 0;
+  const step2Done = Boolean(ob.has_remote) && Boolean(ob.has_synced);
+  const step3Done = Number(ob.machine_count || 0) > 1;
+  const step4Done = Boolean(ob.schedule_enabled || scheduleEnabled);
+
+  const steps = [
+    {
+      title: "Configure or import your agents",
+      done: step1Done,
+      detail: unmanagedCount > 0
+        ? `${unmanagedCount} unmanaged ${unmanagedCount === 1 ? "skill" : "skills"} found on disk ready to import into Muster.`
+        : step1Done
+          ? "Shared agent configuration is set up."
+          : "Add shared instructions (AGENTS.md), skills, or MCP servers for your agents.",
+      actions: step1Done ? [] : [
+        button(unmanagedCount > 0 ? `Open Skills (${unmanagedCount})` : "Open Skills", () => show("skills")),
+        button("Profiles & diff", () => show("profiles")),
+      ],
+    },
+    {
+      title: "Sync to a Git remote",
+      done: step2Done,
+      detail: step2Done
+        ? (ob.remote_url ? `Synced with ${ob.remote_url}.` : "Git remote configured and synced.")
+        : ob.has_remote
+          ? `${ob.remote_url ? `Remote ${ob.remote_url} is configured` : "Git remote is configured"}, but no successful sync has completed yet. Click Sync now or run muster sync.`
+          : "Back up your config repository and share it across machines.",
+      command: ob.has_remote ? null : "muster sync --remote <your-git-repo-url>",
+      actions: [],
+    },
+    {
+      title: "Add a second machine",
+      done: step3Done,
+      detail: step3Done
+        ? `${ob.machine_count} machines enrolled in this fleet.`
+        : (ob.has_remote && ob.remote_url)
+          ? "Run these commands on your second machine, then run muster sync --pull (or click Sync now) here and approve it in Machines."
+          : "Configure a Git remote first, then enroll another machine.",
+      command: (!step3Done && ob.has_remote && ob.remote_url)
+        ? buildJoinCommands(ob.remote_url, ob.signer_fingerprint)
+        : null,
+      actions: step3Done ? [] : [button("Open Machines", () => show("machines"))],
+    },
+    {
+      title: "Turn on automatic sync",
+      done: step4Done,
+      detail: step4Done
+        ? "Automatic sync is turned on for this machine."
+        : "Keep this machine's AI agent setup synced automatically on a schedule.",
+      actions: step4Done ? [] : [button("Configure automatic sync", () => {
+        const target = $("#ops-enable") || $("#ops-title");
+        if (target) {
+          if (typeof target.scrollIntoView === "function") target.scrollIntoView({ behavior: "smooth", block: "center" });
+          if (typeof target.focus === "function") target.focus();
+        }
+      })],
+    },
+  ];
+
+  const completed = steps.filter((step) => step.done).length;
+  if (completed === steps.length) return null;
+
+  const card = el("section", { class: "checklist-card", "aria-labelledby": "checklist-title" },
+    el("div", { class: "checklist-head" },
+      el("div", { class: "checklist-head-text" },
+        el("h2", { id: "checklist-title" }, "Get started"),
+        el("span", { class: "badge info" }, `${completed} of ${steps.length} complete`)),
+      button("Dismiss", () => {
+        localStorage.setItem(ONBOARDING_DISMISSED_KEY, "1");
+        if (typeof card.remove === "function") card.remove();
+        else card.hidden = true;
+      })),
+    el("ol", { class: "checklist-list" }, steps.map((step) => el("li", { class: "checklist-item" + (step.done ? " is-done" : "") },
+      el("span", { class: "checklist-mark", "aria-hidden": "true" }, step.done ? "✓" : ""),
+      el("div", { class: "checklist-body" },
+        el("span", { class: "checklist-title" }, step.title),
+        el("p", { class: "checklist-detail" }, step.detail),
+        step.command ? commandBlock(step.command, "Copy") : null,
+        step.actions && step.actions.length ? el("div", { class: "checklist-actions" }, step.actions) : null)))));
+  return card;
 }
 
 // Machine identity shared by Dashboard and Machines: name over platform, plus an optional status pill.
@@ -485,19 +727,38 @@ function machineIdentity(m, current) {
 }
 
 const views = {
-  async dashboard(token) {
-    const [data, schedule] = await Promise.all([api("status"), api("schedule")]);
+  async dashboard(token, ob) {
+    const [data, schedule, agentsData] = await Promise.all([api("status"), api("schedule"), api("agents")]);
     if (token !== undefined && token !== navToken) return;
     // Both fetches race to set the footer hint; the dashboard's own command wins.
     showCli("muster status");
     const r = data.result || {};
     const machines = r.machines || [];
-    const pending = (r.pending && r.pending.members) || [];
+    const pendingMembers = (r.pending && r.pending.members) || [];
+    const pendingMachines = (r.pending && r.pending.machines) || [];
+    const pendingSecrets = r.pending_secret_approvals || [];
+    const pendingRows = [
+      ...pendingMembers.map((p) => ["Member", el("code", {}, typeof p === "string" ? p : p.name)]),
+      ...pendingMachines.map((p) => [
+        "Machine",
+        typeof p === "string"
+          ? el("code", {}, p)
+          : el("span", {},
+            el("code", {}, p.name),
+            p.approvals_required ? ` (${(p.approvals || []).length}/${p.approvals_required} approvals)` : ""),
+      ]),
+      ...pendingSecrets.map((p) => [
+        "Secret",
+        el("span", {},
+          el("code", {}, p.reference),
+          ` for ${p.agent}`),
+      ]),
+    ];
     const drift = r.drift || {};
     const driftCount = (drift.members || []).length + (drift.machines || []).length;
     const diags = [...collectDiagnostics(data), ...collectDiagnostics(schedule)];
     const flagged = diags.filter((d) => d.severity === "warning" || d.severity === "error").length;
-    const attentionCount = pending.length + driftCount + flagged;
+    const attentionCount = pendingRows.length + driftCount + flagged;
     const s = schedule.result || {};
     const defaultInterval = s.interval_minutes || 60;
     const interval = el("input", { type: "number", min: "1", value: String(defaultInterval), "aria-label": "Minutes between syncs" });
@@ -559,7 +820,7 @@ const views = {
       ? Object.entries(byStatus).map(([status, count]) => `${count} ${status}`).join(", ")
       : "None enrolled";
     const attentionSub = attentionCount
-      ? [pending.length ? `${pending.length} pending` : null,
+      ? [pendingRows.length ? `${pendingRows.length} pending` : null,
         driftCount ? "Drift detected" : null,
         flagged ? `${flagged} ${flagged === 1 ? "diagnostic" : "diagnostics"}` : null].filter(Boolean).join(", ")
       : "Fleet converged";
@@ -575,9 +836,42 @@ const views = {
           hasRemote ? (m.is_current ? "" : button("Sync", () => act(`Sync machine ${m.name} over SSH now?`, "machine/sync", { name: m.name }))) : null,
         ].filter((c) => c !== null)))
       : el("div", { class: "empty-state" },
-        el("p", {}, "No machines in fleet. Run ", el("code", {}, "muster machine add"), " to enroll one, or open the Machines tab."),
+        el("p", {},
+          "No machines in fleet. To start a new fleet here, run ",
+          el("code", {}, "muster init"),
+          ". To join an existing fleet, pull its config repo with ",
+          el("code", {}, "muster sync --remote <url> --pull"),
+          " and run ",
+          el("code", {}, "muster enroll"),
+          ", or run ",
+          el("code", {}, "muster machine add <host>"),
+          " from an admin machine."),
         button("Open Machines", () => show("machines")));
     if (machines.length) fleet.setAttribute("class", "table-wrap board fleet-table" + (hasRemote ? " actions-end" : ""));
+
+    // Honest agent summary: enabled/detected/available are three different
+    // facts; none of them promises connectivity or authentication.
+    const agentsList = (agentsData.result && agentsData.result.agents) || [];
+    const agentRow = (a) => {
+      const cell = (on, label) => el("span", { class: "state state-" + (on === "yes" ? "live" : "idle"), title: label },
+        el("span", { class: "state-dot", "aria-hidden": "true" }), on === "yes" ? "Yes" : on === "no" ? "No" : "?");
+      // `available` is the adapter's own platform support computation.
+      const platformOk = a.available === true ? "yes" : a.available === false ? "no" : "unknown";
+      return [
+        el("span", {},
+          el("span", { class: "board-name" }, a.id),
+          a.experimental ? el("span", { class: "badge info" }, "experimental") : null),
+        cell(a.enabled === true ? "yes" : "no", "Enabled in the shared config"),
+        cell(a.detected === true ? "yes" : "no", "This agent's files were found on this machine"),
+        cell(platformOk, "Supported on this platform"),
+      ];
+    };
+    const agentsSection = el("section", { class: "board agents-board", "aria-labelledby": "agents-title" },
+      sectionHead("Agents on this machine", "agents-title"),
+      el("p", { class: "section-desc" },
+        "Enabled comes from the shared config, detection only means the agent's files exist here, and availability is about the platform. None of these say the agent is signed in or reachable."),
+      table(["Agent", "Enabled", "Detected", "This platform"],
+        agentsList.map(agentRow), "No agents known."));
 
     const statusPill = state(s.enabled ? "live" : "idle", s.enabled ? "On" : "Off");
     if (s.enabled && s.backend) statusPill.setAttribute("title", `Runs in the background using ${s.backend}`);
@@ -591,9 +885,11 @@ const views = {
       ...(drift.machines || []).map((d) => [sentenceCase("machine"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
     ];
     const attentionBlocks = [
-      pending.length
-        ? [el("h3", {}, `Pending approvals (${pending.length})`),
-          table(["Name"], pending.map((p) => [el("code", {}, typeof p === "string" ? p : p.name)]), null, "narrow")]
+      pendingRows.length
+        ? [el("h3", {}, `Pending approvals (${pendingRows.length})`),
+          table(["Kind", "Name"], pendingRows, null, "narrow"),
+          pendingMachines.length ? el("p", {}, button("Review machines", () => show("machines"))) : null,
+          pendingSecrets.length ? el("p", {}, button("Review secret approvals", () => show("secrets"))) : null]
         : null,
       driftCount
         ? table(["Kind", "Name", "Reason"], driftRows, null, "narrow drift-table")
@@ -616,14 +912,17 @@ const views = {
     const manualPrompt = hasRemote
       ? "Sync this machine and reachable fleet machines now? Muster will apply the latest shared setup here and over SSH."
       : "Sync this machine now? Muster will get the latest shared setup and apply it.";
+    const checklist = buildOnboardingChecklist(ob, Boolean(s.enabled));
     render("Dashboard", [],
       el("dl", { class: "plates", "aria-label": "Fleet status" },
         plate("Machines", String(machines.length), fleetSub),
         plate("Needs attention", String(attentionCount), attentionSub, attentionCount > 0),
         plate("Last sync", syncFigure, syncSub, false, !r.sync)),
-      driftCount > 0 ? attentionSection : null,
+      checklist,
+      attentionCount > 0 ? attentionSection : null,
       sectionHead("Fleet"),
       fleet,
+      agentsSection,
       sectionHead("Automatic sync", "ops-title"),
       el("p", { class: "ops-intro" }, "Keeps this machine's AI agent setup (instructions, skills, MCP servers and secrets) matching your shared Muster setup."),
       el("section", { class: "ops", "aria-labelledby": "ops-title" },
@@ -641,7 +940,7 @@ const views = {
             el("div", { class: "ops-controls" },
               enableBtn,
               s.enabled ? button("Turn off", () => act("Turn off automatic sync? This machine will only sync when you click Sync now.", "schedule/disable")) : "")))),
-      driftCount > 0 ? null : attentionSection);
+      attentionCount > 0 ? null : attentionSection);
     setCount(`${machines.length} ${machines.length === 1 ? "machine" : "machines"}`);
   },
 
@@ -674,7 +973,7 @@ const views = {
       await act("Add or replace this AI provider?", "provider/add", body, submit);
     });
 
-    const agentList = ["claude", "codex", "opencode", "pi", "hermes", "antigravity"];
+    const agentList = ["claude", "codex", "opencode", "pi", "hermes", "antigravity", "cursor", "copilot"];
     const useProv = selectInput("Provider", providers.map((p) => p.id));
     const useAgent = selectInput("Agent", agentList);
     const useForm = el("div", { class: "skill-form" },
@@ -702,7 +1001,15 @@ const views = {
       table(["ID", "Kind", "Base URL", "Default model", "Key reference", "Receiving agents", ""],
         providers.map((p) => [p.id, p.kind, p.base_url || "", p.default_model || "", p.key || "", (p.agents || []).join(", "),
           button("Remove", () => act(`Remove provider ${p.id}?`, "provider/rm", { id: p.id }), "danger")]),
-        "No providers configured."),
+        emptyCard("No custom providers configured",
+          "Add a custom endpoint below if you use API keys, a proxy gateway like LiteLLM or OpenRouter, or local Ollama models.",
+          el("div", { class: "empty-actions" }, button("Add a provider", () => {
+            const input = $("#provider-id");
+            if (input) {
+              if (typeof input.scrollIntoView === "function") input.scrollIntoView({ behavior: "smooth", block: "center" });
+              input.focus();
+            }
+          })))),
       el("h2", {}, "Default provider for agent"),
       useForm,
       el("h2", {}, "Add provider"), form);
@@ -710,12 +1017,14 @@ const views = {
     render("AI providers", [],
       el("h2", {}, "Subscriptions on this machine"),
       el("p", { class: "muted" }, "Claude Pro/Max and ChatGPT plan logins stay on this machine and need no setup here. To sign in, run the command in a terminal."),
-      table(["Agent", "Status", "Sign in"], subscriptionRows, "No subscription agents found."),
+      table(["Agent", "Status", "Sign in"], subscriptionRows,
+        emptyCard("No subscription agents detected",
+          "Install Claude Code or Codex on this machine to check subscription sign-in status here.")),
       custom,
       diagnostics(data));
   },
 
-  async machines(token) {
+  async machines(token, ob) {
     const data = await api("machines");
     if (token !== undefined && token !== navToken) return;
     const r = data.result || {};
@@ -735,16 +1044,7 @@ const views = {
     const hasActions = machines.some((m) => !m.is_current);
     const nameCell = (m, current) => machineIdentity(m, current);
     const statusCell = (m) => (m.status ? machineState(m.status) : el("span", { class: "muted" }, "—"));
-    const enrollCommand = "muster machine add <host>";
-    const enroll = button("Copy enroll command", async () => {
-      let copied = false;
-      try {
-        await navigator.clipboard.writeText(enrollCommand);
-        copied = true;
-      } catch (err) { /* clipboard unavailable: the command is still shown in the toast */ }
-      toast((copied ? "Copied: " : "Run on the new machine: ") + enrollCommand, "info", true);
-    }, "primary");
-    enroll.title = "Copies " + enrollCommand;
+    const addMachineBtn = button("Add a machine", () => openAddMachineDialog(ob), "primary");
     const assignMachine = selectInput("Machine", machines.map((m) => m.name));
     const assignRole = textInput("Role", { placeholder: "role (optional)" });
     const assignProfile = textInput("Profile", { placeholder: "profile (optional)" });
@@ -765,7 +1065,7 @@ const views = {
     // Percentages for the fixed column layout; Actions fits Sync + Remove side by side.
     const colPct = { Machine: 20, Version: 8, Role: 10, Profile: 12, Agents: 30, Status: 12, "Last sync": 14, Actions: 16 };
     const widths = headers.map((h) => colPct[h]);
-    render("Machines", [enroll],
+    render("Machines", [addMachineBtn],
       sectionHead("Enrolled"),
       table(headers,
         machines.map((m) => [nameCell(m, m.is_current),
@@ -778,7 +1078,7 @@ const views = {
           hasActions ? (m.is_current ? "" : el("span", { class: "actions" },
             button("Sync", () => act(`Sync machine ${m.name} over SSH now?`, "machine/sync", { name: m.name })),
             button("Remove", () => act(`Remove machine ${m.name}?`, "machine/rm", { name: m.name }), "danger"))) : null].filter((c) => c !== null)),
-        emptyCard("No machines enrolled yet", "Run ", el("code", {}, "muster init"), " on this machine, then ", el("code", {}, "muster machine add"), " to enroll more."),
+        emptyCard("No machines enrolled yet", "Run ", el("code", {}, "muster init"), " on this machine to start a fleet, or ", el("code", {}, "muster machine add <host>"), " to enroll another machine over SSH."),
         "machines-table" + (hasActions ? " actions-end" : ""),
         widths),
       assignForm ? [sectionHead("Assign role or profile"), assignForm] : null,
@@ -790,18 +1090,19 @@ const views = {
           el("span", { class: "actions" },
             button("Approve", () => act(`Approve enrollment of machine ${p.name}?`, "approve", { name: p.name })),
             button("Reject", () => act(`Reject the enrollment request of machine ${p.name}? Its recorded approvals are discarded.`, "reject", { name: p.name }), "danger"))]),
-        emptyCard("No pending requests", "New machines run ", el("code", {}, "muster init"), " to request enrollment.")),
+        emptyCard("No pending requests", "On the new machine, run ", el("code", {}, "muster sync --remote <url> --pull"), " then ", el("code", {}, "muster enroll"), ", or run ", el("code", {}, "muster machine add <host>"), " from an enrolled admin machine over SSH.")),
       diagnostics(data));
     setCount(`${machines.length} ${machines.length === 1 ? "machine" : "machines"}`
       + (pending.length ? `, ${pending.length} pending` : ""));
   },
 
-  async team(token) {
+  async team(token, ob) {
     const [members, groups] = await Promise.all([api("members"), api("groups")]);
     if (token !== undefined && token !== navToken) return;
     showCli("muster member list");
     const mList = (members.result && members.result.members) || [];
     const gList = (groups.result && groups.result.groups) || [];
+    const teamMode = ob && typeof ob.team_mode === "boolean" ? ob.team_mode : mList.length > 0;
 
     const memberRows = mList.map((m) => {
       const actions = [];
@@ -810,8 +1111,8 @@ const views = {
         actions.push(button("Reject", () => act(`Reject member ${m.name}? Their invitation and recorded approvals are discarded.`, "member/reject", { name: m.name }), "danger"));
       } else {
         const nextRole = m.role === "admin" ? "member" : "admin";
-        actions.push(button("Set profile", () => {
-          const next = prompt(`Profile for ${m.name} (empty to clear):`, m.profile || "");
+        actions.push(button("Set profile", async () => {
+          const next = await askPrompt(`Profile for ${m.name} (leave empty to clear):`, m.profile || "", "Set member profile", "Continue");
           if (next === null) return undefined;
           return act(`${next.trim() ? "Assign profile " + next.trim() : "Clear profile"} for ${m.name}?`, "member/profile", { name: m.name, profile: next.trim() });
         }));
@@ -861,15 +1162,21 @@ const views = {
         if (!name) return toast("Enter a member name.");
         const role = newMemberRole.value;
         const profile = newMemberProfile.value.trim();
+        const ctx = triggerCtx;
+        triggerCtx = null;
+        if (ctx) ctx.claimed = true;
         return (async () => {
-          if (!confirm(`Invite ${name} as ${role}${profile ? " with profile " + profile : ""}?`)) return;
-          const added = await api("member/add", { confirm: true, name, role });
-          if (!added.ok) toast(failMessage(added));
-          else if (profile) {
-            const set = await api("member/profile", { confirm: true, name, profile });
-            if (!set.ok) toast(failMessage(set));
-          }
-          await show(current);
+          if (!(await askConfirm(`Invite ${name} as ${role}${profile ? " with profile " + profile : ""}?`, "Invite member", "Invite"))) return;
+          const run = async () => {
+            const added = await api("member/add", { confirm: true, name, role });
+            if (!added.ok) toast(failMessage(added));
+            else if (profile) {
+              const set = await api("member/profile", { confirm: true, name, profile });
+              if (!set.ok) toast(failMessage(set));
+            }
+            await show(current);
+          };
+          return ctx ? busy(ctx.node, run, ctx.gate) : run();
         })();
       }, "primary"));
 
@@ -906,10 +1213,29 @@ const views = {
         }, "danger"))
       : null;
 
+    const soloCallout = !teamMode
+      ? el("div", { class: "callout callout-info", role: "note" },
+        el("strong", {}, "Solo mode"),
+        el("p", {}, "You are currently in solo mode (implicit owner). Inviting your first member activates team mode."))
+      : null;
+
     render("Members & groups", [],
-      el("h2", {}, "Members"), table(["Name", "Role", "Status", "Groups", "Profile", ""], memberRows, "No members configured."),
+      soloCallout,
+      el("h2", {}, "Members"), table(["Name", "Role", "Status", "Groups", "Profile", ""], memberRows,
+        emptyCard("No members configured",
+          "Invite teammates when you want to share secrets and manage role-based access across multiple people.",
+          el("div", { class: "empty-actions" }, button("Invite first member", () => {
+            if (typeof newMemberName.scrollIntoView === "function") newMemberName.scrollIntoView({ behavior: "smooth", block: "center" });
+            newMemberName.focus();
+          })))),
       el("h3", {}, "Invite member"), addMemberForm,
-      el("h2", {}, "Groups"), table(["Group", "Readers", "Profile"], groupRows, "No groups configured."),
+      el("h2", {}, "Groups"), table(["Group", "Readers", "Profile"], groupRows,
+        emptyCard("No groups configured",
+          "Groups scope which people and machines can decrypt a set of vault secrets.",
+          el("div", { class: "empty-actions" }, button("Create first group", () => {
+            if (typeof newGroupName.scrollIntoView === "function") newGroupName.scrollIntoView({ behavior: "smooth", block: "center" });
+            newGroupName.focus();
+          })))),
       el("h3", {}, "Create group"), createGroupForm,
       grantForm ? [el("h3", {}, "Grant or revoke group access"), grantForm] : null,
       diagnostics(members), diagnostics(groups));
@@ -922,6 +1248,28 @@ const views = {
     if (token !== undefined && token !== navToken) return;
     showCli("muster secret list");
     const secrets = Array.isArray(data.result) ? data.result : [];
+    const policyCell = (s) => {
+      // The four states are distinct on purpose: "no policy" (deny by
+      // default, human CLI can still reveal), "approval only" (no allow
+      // list, but a per-use approval requirement), "deny all" (explicit
+      // empty allow) and a list of allowed agents.
+      const entries = s.allow || [];
+      const approvalNote = s.approval === "each"
+        ? ` · per-use approval (${s.approval_ttl || "15m"})` : "";
+      const badge = (cls, label, title) => el("span", { class: "badge " + cls, title: title || "" }, label);
+      if (s.policy_state === "deny_all") {
+        return el("span", {}, badge("warning", "deny all", "Explicit allow = []: no agent may receive it"), approvalNote ? el("span", { class: "muted" }, approvalNote) : null);
+      }
+      if (s.policy_state === "approval_only") {
+        return el("span", {}, badge("", "no allow list", "No allow list is declared: agents never receive it; the per-use approval policy still applies"),
+          approvalNote ? el("span", { class: "muted" }, approvalNote) : null);
+      }
+      if (s.policy_state === "allows" && entries.length) {
+        return el("span", {}, badge("success", `allowed: ${entries.join(", ")}`, "These agents may receive the secret; agent@project only in that project"),
+          approvalNote ? el("span", { class: "muted" }, approvalNote) : null);
+      }
+      return el("span", {}, badge("", "no policy", "No policy declared: agents never receive it; the human CLI still can"));
+    };
     render("Secrets", [
       button("New secret", () => openSecretEdit(), "primary"),
       button("Check providers", async () => {
@@ -940,14 +1288,17 @@ const views = {
       }),
     ],
       el("p", {}, "Metadata only. Revealing a value needs explicit confirmation and is recorded."),
-      table(["Reference", "Updated", "By", "Readers", ""],
-        secrets.map((s) => [s.reference, timeCell(s.updated_at), s.updated_by || "",
+      table(["Reference", "Access policy", "Updated", "By", "Readers", ""],
+        secrets.map((s) => [s.reference, policyCell(s), timeCell(s.updated_at), s.updated_by || "",
           (s.readers || []).map((r) => r.machine || r.recipient).join(", "),
           el("div", { class: "actions" },
+            button("Edit policy", () => openPolicyEdit(s)),
             button("Reveal…", () => openReveal(s.reference)),
             button("Change value", () => openSecretEdit(s.reference)),
             button("Delete", () => act(`Delete secret ${s.reference}?`, "secret/rm", { path: s.reference }), "danger"))]),
-        "No secrets yet. Use New secret to add one."),
+        emptyCard("No secrets yet",
+          "Store API keys and tokens encrypted with age; agents only receive secrets you explicitly allow.",
+          el("div", { class: "empty-actions" }, button("New secret", () => openSecretEdit(), "primary")))),
       el("h2", {}, "Secret approvals"),
       el("p", {}, "Approve access for the configured duration. Revoking prevents new reveals; agents may retain keys already received."),
       table(["Pending reference", "Agent", "Requested", ""],
@@ -976,11 +1327,17 @@ const views = {
     const skills = Array.isArray(r.skills) ? r.skills : [];
     const mcp = Array.isArray(r.mcp) ? r.mcp : [];
     const subagents = Array.isArray(r.subagents) ? r.subagents : [];
+    const providers = Array.isArray(r.providers) ? r.providers : [];
     const entries = [
       ...instructions.map((i) => ["Instructions", i.source, i.layer, i]),
       ...skills.map((s) => ["Skill", s.name, s.origin, s]),
       ...mcp.map((s) => ["MCP", s.name, s.layer, s]),
       ...subagents.map((s) => ["Subagent", s.name, s.layer, s]),
+      ...providers.map((p) => {
+        // Metadata and origin, no secret values: `key` is a reference.
+        const meta = [p.kind, p.default_model, p.key].filter(Boolean).join(" · ");
+        return ["Provider", p.id, [p.layer, meta].filter(Boolean).join(" · "), p];
+      }),
     ];
     const extras = r.extra_on_disk || {};
     const totals = r.totals || {};
@@ -997,7 +1354,12 @@ const views = {
       el("h2", {}, "Layers"),
       table(["Kind", "Name"], layers.map((layer) => [layer.kind || "", layer.name || ""]), "No layers."),
       el("h2", {}, "Configuration by adapter"),
-      table(["Type", "Name", "Origin", ...ids], rows, "No configuration to show."),
+      table(["Type", "Name", "Origin", ...ids], rows,
+        emptyCard("No agent configuration yet",
+          "Shared instructions (AGENTS.md), skills, MCP servers, and providers appear here once configured.",
+          el("div", { class: "empty-actions" },
+            button("Open Skills", () => show("skills")),
+            button("Open Profiles & diff", () => show("profiles"))))),
       el("h2", {}, "Approximate tokens"),
       table(["Adapter", "Tokens"], Object.entries(totals).map(([id, count]) => [id, count]), "No token totals."),
       el("h2", {}, "Unmanaged extras on disk"),
@@ -1020,7 +1382,9 @@ const views = {
       local: "own", up_to_date: "up to date", update_available: "update available",
       deprecated: "deprecated", upstream_removed: "removed upstream", unknown: "unknown",
     };
+    const hasModifiedSubscribed = skills.some((s) => s.origin !== "local" && (s.modified || s.status === "modified"));
     const rows = skills.map((s) => {
+      const isModified = Boolean(s.modified || s.status === "modified");
       const status = el("span", { class: "badge " + (badgeClass[s.status] || "") }, statusLabel[s.status] || s.status);
       if (s.reason) status.setAttribute("title", s.reason);
       // `enabled` is absent from older payloads: treat that as enabled.
@@ -1032,13 +1396,16 @@ const views = {
         button("Edit", () => openSkillEdit(s.name)),
         button(s.customized ? "Clear customization" : "Customize", () => customizeSkill(s)),
       ];
-      if (s.origin === "local" && (!s.locked || s.modified)) {
+      if (s.origin === "local" && (!s.locked || isModified)) {
         actions.push(button("Pin", () => act(`Approve the current contents of ${s.name} (pin in skills.lock)?`, "skills/pin", { name: s.name })));
       }
       if (s.status === "upstream_removed") {
         actions.push(button("Keep as own", () => act(`Keep ${s.name} as an own skill and stop following ${s.origin}?`, "skills/rm", { name: s.name, detach: true })));
         actions.push(button("Delete", () => act(`Delete skill ${s.name} and its files?`, "skills/rm", { name: s.name }), "danger"));
       } else {
+        if (s.origin !== "local" && isModified) {
+          actions.push(button("Keep as own", () => act(`Keep ${s.name} as an own skill and stop following ${s.origin}? Your local changes will be preserved.`, "skills/rm", { name: s.name, detach: true })));
+        }
         if (s.origin !== "local") actions.push(button("Update", () => updateSkill(s)));
         actions.push(button("Remove", () => act(`Delete skill ${s.name} and its files?`, "skills/rm", { name: s.name }), "danger"));
       }
@@ -1052,8 +1419,9 @@ const views = {
         timeCell(s.updated_at),
         el("span", { class: "state state-" + (enabled ? "live" : "idle") },
           el("span", { class: "state-dot", "aria-hidden": "true" }), enabled ? "Enabled" : "Disabled"),
-        status,
-        s.modified ? el("span", { class: "badge warning", title: "Edited locally since it was vendored" }, "modified") : "",
+        el("span", { class: "skill-status" },
+          status,
+          isModified ? el("span", { class: "badge warning", title: "Edited locally since it was vendored. Use Keep as own (muster skill rm --detach) to keep your edits as an own skill, or Customize (muster skill customize) so upstream updates don't overwrite them." }, "modified") : ""),
         el("span", { class: "actions" }, actions),
       ];
     });
@@ -1092,7 +1460,20 @@ const views = {
         "skills/auto-update", { state: r.auto_update ? "off" : "on" })),
     ],
       el("p", {}, r.checked_at ? `Last upstream check: ${formatTime(r.checked_at)}.` : "Upstream sources not checked yet on this machine."),
-      table(["Name", "Origin", "Version", "Updated", "State", "Status", "", ""], rows, "No skills yet. Add one below."),
+      hasModifiedSubscribed
+        ? el("p", { class: "section-desc" },
+          "Locally modified subscribed skills are protected from overwrite. Click \"Keep as own\" (or run ",
+          el("code", {}, "muster skill rm <name> --detach"),
+          ") to keep your edits as an own skill, or move your additions into \"Customize\" (",
+          el("code", {}, "muster skill customize <name> --append <text>"),
+          ", followed by ",
+          el("code", {}, "muster sync"),
+          " to apply to agent files) and then update with --force.")
+        : null,
+      // Fixed column widths keep the Name column readable at ~1280px and let
+      // the action buttons wrap instead of crushing every other column.
+      table(["Name", "Origin", "Version", "Updated", "State", "Status", ""], rows,
+        "No skills yet. Add one below.", "skills-table", [20, 10, 10, 14, 10, 12]),
       el("h2", {}, "On disk, not managed by Muster"),
       el("p", {}, "Skills installed directly in an agent's skills folder. Skills installed from a known repository are subscribed, so they keep receiving updates; the rest are copied into your config repo as own skills. The original files stay untouched."),
       (r.unmanaged || []).some((u) => u.valid) ? el("p", {}, button("Import all", () => importAll())) : null,
@@ -1166,7 +1547,9 @@ const views = {
         el("span", { class: "actions" },
           button("Edit", () => openProfileEdit(p.name)),
           button("Remove", () => act(`Remove profile ${p.name}?`, "profile/rm", { name: p.name }), "danger")),
-      ]), "No profiles yet."),
+      ]), emptyCard("No profiles yet",
+        "Profiles override agent models, instructions, or MCP servers for specific machines, members, or groups.",
+        el("div", { class: "empty-actions" }, button("New profile", () => openProfileEdit(null), "primary")))),
       diagnostics(listData),
       el("h2", {}, "MCP servers"),
       table(["Name", "Transport", "Target", "Env / headers", "State", ""], servers.map((s) => {
@@ -1185,7 +1568,15 @@ const views = {
           el("span", { class: "state state-" + (enabled ? "live" : "idle") },
             el("span", { class: "state-dot", "aria-hidden": "true" }), enabled ? "Enabled" : "Disabled"),
           el("span", { class: "actions" }, actions)];
-      }), "No MCP servers declared."),
+      }), emptyCard("No MCP servers declared",
+        "Declare shared stdio or remote MCP servers below so Muster syncs them across your enabled agents.",
+        el("div", { class: "empty-actions" }, button("Add MCP server", () => {
+          const input = $("#mcp-name");
+          if (input) {
+            if (typeof input.scrollIntoView === "function") input.scrollIntoView({ behavior: "smooth", block: "center" });
+            input.focus();
+          }
+        })))),
       mcpForm(),
       el("pre", { id: "mcp-diff", hidden: true }, ""),
       el("p", { id: "mcp-error", class: "form-error", role: "alert" }),
@@ -1201,6 +1592,7 @@ const views = {
     if (token !== undefined && token !== navToken) return;
     const r = data.result || {};
     const generations = (r.generations || []).slice().reverse();
+    const commits = r.commits || [];
     render("History & generations", [],
       el("h2", {}, "Generations"),
       table(["#", "Created", "Kind", "Files", ""], generations.map((g) => [
@@ -1208,7 +1600,18 @@ const views = {
         button("Roll back", () => act(`Restore generation ${g.number}?`, "rollback", { generation: g.number })),
       ]), "No generations yet."),
       el("h2", {}, "Events"),
-      table(["When", "Action", "Subject"], (r.events || []).slice().reverse().map((e) => [timeCell(e.at), e.action, e.subject]), "No events recorded."),
+      el("p", { class: "section-desc" }, "Local audit trail of sensitive actions on this machine. The actor is what the local process recorded, not a cryptographically verified identity."),
+      table(["When", "Action", "Subject", "Actor"], (r.events || []).slice().reverse().map((e) => [timeCell(e.at), e.action, e.subject,
+        e.actor ? el("code", { class: "data" }, e.actor) : el("span", { class: "muted" }, "unknown")]), "No events recorded."),
+      el("h2", {}, "Config repository commits (unverified Git metadata)"),
+      el("p", { class: "section-desc" }, "Git commit authors and Muster-Actor trailers are unverified Git metadata for audit visibility only. Cryptographically verified fleet authority lives in fleet.state.json (`muster trust show`)."),
+      table(["Commit", "When", "Summary", "Claimed actor (trailer)", "Git author (unverified)"], commits.map((c) => [
+        el("code", { class: "data", title: c.commit || "" }, c.short_commit || c.commit || ""),
+        timeCell(c.committed_at),
+        c.subject || "",
+        c.muster_actor ? el("code", { class: "data" }, c.muster_actor) : el("span", { class: "muted" }, "—"),
+        c.git_author || `${c.git_author_name || ""}${c.git_author_email ? ` <${c.git_author_email}>` : ""}`,
+      ]), "No Git commits recorded."),
       diagnostics(data));
   },
 
@@ -1231,7 +1634,12 @@ const views = {
       table(["ID", "Path", "Message", "Created", ""], list.map((p) => [
         el("code", {}, p.id || ""), p.path || "", p.message || "", timeCell(p.created_at),
         button("Accept", () => act(`Apply proposal ${p.id} to the config repository?`, "proposal/accept", { id: p.id }), "primary"),
-      ]), "No pending proposals."),
+      ]), emptyCard("No pending proposals",
+        "Proposals stage file changes for review before applying them to your config repository.",
+        el("div", { class: "empty-actions" }, button("Create a proposal", () => {
+          if (typeof path.scrollIntoView === "function") path.scrollIntoView({ behavior: "smooth", block: "center" });
+          path.focus();
+        })))),
       el("h2", {}, "New proposal"), form,
       diagnostics(data));
     setCount(list.length ? `${list.length} pending` : "");
@@ -1271,9 +1679,64 @@ const views = {
     const data = await api("doctor");
     if (token !== undefined && token !== navToken) return;
     const r = data.result || {};
-    render("Doctor", [button("Apply safe fixes", () => act("Run doctor --fix?", "doctor", { fix: true }), "primary")],
-      el("p", {}, r.healthy ? "Healthy." : "Problems found."),
-      table(["Check", "Status"], (r.checks || []).map((c) => [c.name, c.status]), "No checks reported."),
+    const diags = collectDiagnostics(data);
+    const errors = diags.filter((d) => d.severity === "error").length;
+    const warnings = diags.filter((d) => d.severity === "warning").length;
+    const summaryText = errors > 0
+      ? `Problems found (${errors} ${errors === 1 ? "error" : "errors"}${warnings ? `, ${warnings} ${warnings === 1 ? "warning" : "warnings"}` : ""}).`
+      : warnings > 0
+        ? `Healthy with ${warnings} ${warnings === 1 ? "warning" : "warnings"}.`
+        : (r.healthy === false ? "Problems found." : "Healthy.");
+    const checkTone = { ok: "success", warning: "warning", error: "danger" };
+    const fixes = r.fixes || [];
+    const runFixes = async () => {
+      const res = await act(
+        "Run `muster doctor --fix`? Safe repairs (such as tightening key permissions and re-applying drifted agent configs) will be applied; manual edits to Muster-managed config keys will be overwritten.",
+        "doctor",
+        { fix: true }
+      );
+      if (res && res.ok) {
+        const applied = ((res.result && res.result.fixes) || []).filter((f) => f.applied);
+        if (applied.length) {
+          toast(
+            `Applied ${applied.length} ${applied.length === 1 ? "fix" : "fixes"}: `
+              + applied.map((f) => `${f.action}${f.consequence ? ` (${f.consequence})` : ""}`).join("; "),
+            "info",
+            true
+          );
+        } else {
+          const infoDiag = (res.diagnostics || []).find((d) => d.code === "no_automatic_fixes" || d.code === "fixes_applied");
+          toast(
+            infoDiag
+              ? (infoDiag.suggestion ? `${infoDiag.message} ${infoDiag.suggestion}` : infoDiag.message)
+              : "No automatic repairs applied. Review any remaining warnings or errors below.",
+            "info",
+            true
+          );
+        }
+      }
+    };
+    render("Doctor", [button("Apply safe fixes", runFixes, "primary")],
+      el("p", {}, summaryText),
+      table(["Check", "Status"], (r.checks || []).map((c) => [
+        c.name,
+        el("span", { class: "badge " + (checkTone[c.status] || "") }, c.status),
+      ]), "No checks reported."),
+      fixes.length
+        ? [
+          el("h2", {}, "Available repairs"),
+          table(["Code", "Repair", "Consequence", "Status"], fixes.map((f) => [
+            el("code", { class: "diag-code" }, f.code || ""),
+            f.action || "",
+            f.consequence || "",
+            f.applied
+              ? el("span", { class: "badge success" }, "applied")
+              : (f.destructive
+                ? el("span", { class: "badge warning" }, "overwrites manual edits to managed keys")
+                : el("span", { class: "badge info" }, "safe repair")),
+          ])),
+        ]
+        : null,
       diagnostics(data));
   },
 };
@@ -1306,7 +1769,7 @@ async function confirmUpdate(body) {
 }
 
 async function updateSkill(skill) {
-  if (skill.modified && !(await askConfirm(`${skill.name} was edited locally. Overwrite the local changes?`))) return;
+  if (skill.modified && !(await askConfirm(`${skill.name} was edited locally. Updating with --force will overwrite your local changes (to keep them instead, cancel and click "Keep as own" or move edits into "Customize"). Overwrite local changes?`))) return;
   return confirmUpdate(skill.modified ? { name: skill.name, force: true } : { name: skill.name });
 }
 
@@ -1329,8 +1792,6 @@ async function importAll() {
 function updateAll() {
   return confirmUpdate({ all: true });
 }
-
-api("skills", undefined, true).then((data) => updateSkillsDot(data.result)).catch(() => {});
 
 let current = "dashboard";
 // Navigation token: guards against tab-switch races where slow inflight
@@ -1408,11 +1869,22 @@ async function show(name, opts) {
       el("p", {}, message),
       button("Retry", () => show(name), "primary")));
   try {
-    await views[name](token);
-    if (token === navToken && attempt.failure) failed(attempt.failure);
-    // The footer names the command behind the view on screen, whatever
-    // background requests finished last.
-    else if (token === navToken && VIEW_CLI[name]) showCli(VIEW_CLI[name]);
+    const ob = await fetchOnboarding();
+    if (token !== navToken) return;
+    if (attempt.failure) {
+      failed(attempt.failure);
+    } else if (ob && ob.initialized === false) {
+      if (name === "dashboard") renderWelcome(ob);
+      else renderUninitializedTab(destName || name, ob);
+      showCli("muster init");
+    } else {
+      if (!skillsDotLoaded && ob && ob.initialized === true) refreshSkillsDot();
+      await views[name](token, ob);
+      if (token === navToken && attempt.failure) failed(attempt.failure);
+      // The footer names the command behind the view on screen, whatever
+      // background requests finished last.
+      else if (token === navToken && VIEW_CLI[name]) showCli(VIEW_CLI[name]);
+    }
   } catch (err) {
     if (token !== navToken) return;
     failed("Failed to load: " + err.message);
@@ -1541,6 +2013,97 @@ $("#secret-form").addEventListener("submit", async (event) => {
     input.value = "";
     $("#secret-save").disabled = false;
   }
+});
+
+// Access-policy editing: the allow side of a secret's policy (no allow
+// list, deny everyone, or a list of agents), saved through `secret/allow` —
+// the same signed-publication circuit as the CLI. An approval policy
+// (approval/approval_ttl) is never editable here and survives every choice;
+// the confirmation teaches the exact change; secret values are never read.
+const policyDialog = $("#secret-policy");
+let policySecret = null;
+// The three editable allow states, resolved from per-radio ids (the fake DOM
+// used by the Node suite does not support attribute selectors).
+const POLICY_STATE_INPUTS = ["none", "deny_all", "allows"].map((state) => [state, `secret-policy-state-${state === "deny_all" ? "deny-all" : state}`]);
+function policyRadio(dialog, state) {
+  return dialog.querySelector(`#${POLICY_STATE_INPUTS.find(([s]) => s === state)[1]}`);
+}
+function policyStateOf(s) {
+  // "approval_only" (no allow list, approval policy kept) edits like "none":
+  // both mean "no allow list".
+  if (s.policy_state === "deny_all") return "deny_all";
+  if (s.policy_state === "allows" && (s.allow || []).length) return "allows";
+  return "none";
+}
+// What each choice means for THIS secret: picking "no allow list" on a
+// secret with an approval policy removes only the allow list — the
+// confirmation must say the approval policy is kept, not claim "no policy".
+function policyText(state, entries, s) {
+  if (state === "deny_all") return "no agent may receive it (allow = [])";
+  if (state === "allows") return `allow = [${entries.join(", ")}]`;
+  if (s && s.approval === "each") {
+    return `no allow list (the approval policy is kept: per-use approval, ttl ${s.approval_ttl || "15m"})`;
+  }
+  return "no access policy";
+}
+function openPolicyEdit(s) {
+  policySecret = s;
+  const state = policyStateOf(s);
+  $("#secret-policy-ref").textContent = s.reference;
+  const approvalNote = s.approval === "each"
+    ? ` Approval "each" (ttl ${s.approval_ttl || "15m"}) is never edited here and is preserved by every choice.` : "";
+  $("#secret-policy-current").textContent =
+    `Current: ${policyText(state, s.allow || [], s)}.${approvalNote}`;
+  const radio = policyRadio(policyDialog, state);
+  if (radio) radio.checked = true;
+  $("#secret-policy-entries").value = state === "allows" ? (s.allow || []).join(", ") : "";
+  $("#secret-policy-error").textContent = "";
+  policyDialog.showModal();
+  (radio || $("#secret-policy-save")).focus();
+}
+$("#secret-policy-cancel").addEventListener("click", () => policyDialog.close());
+$("#secret-policy-save").addEventListener("click", async () => {
+  const save = $("#secret-policy-save");
+  if (save.disabled || !policySecret) return;
+  const state = POLICY_STATE_INPUTS
+    .map(([s, id]) => [s, policyDialog.querySelector(`#${id}`)])
+    .filter(([, input]) => input && input.checked)
+    .map(([s]) => s)[0];
+  const entries = $("#secret-policy-entries").value.split(",").map((x) => x.trim()).filter(Boolean);
+  const error = $("#secret-policy-error");
+  error.textContent = "";
+  if (!state) return void (error.textContent = "Choose one of the three policy states.");
+  if (state === "allows" && !entries.length) {
+    error.textContent = "Name at least one agent, or choose \"Deny everyone\".";
+    return;
+  }
+  const current = policyText(policyStateOf(policySecret), policySecret.allow || [], policySecret);
+  const next = policyText(state, entries, policySecret);
+  const confirmed = await askConfirm(
+    `Change the access policy for ${policySecret.reference}? From: ${current}. To: ${next}.`,
+    "Edit access policy", "Change policy");
+  if (!confirmed) return;
+  const body = { reference: policySecret.reference, confirm: true };
+  if (state === "allows") body.entry = entries;
+  else if (state === "deny_all") body.deny_all = true;
+  else body.remove = true;
+  await busy(save, async () => {
+    try {
+      const data = await api("secret/allow", body);
+      if (data.ok) {
+        const quorum = data.result && data.result.quorum;
+        policyDialog.close();
+        if (quorum && quorum.pending) {
+          toast(`Change saved as a proposal: ${quorum.received} of ${quorum.required} admin signatures. Other machines keep the last accepted state until the rest co-sign.`, "info");
+        }
+        await show("secrets");
+      } else {
+        error.textContent = failMessage(data);
+      }
+    } catch (err) {
+      error.textContent = "Failed to save: " + err.message;
+    }
+  });
 });
 
 // Profile editing: a dialog with the profile TOML, a dry-run diff preview and
@@ -1831,52 +2394,129 @@ function openMcpEdit(server) {
   $("#mcp-name").focus();
 }
 
+// Add-a-machine dialog: shows remote setup guidance when no Git remote is
+// configured, or prefilled Git join commands (with signer fingerprint) plus
+// the SSH one-liner once a remote exists.
+const machineAddDialog = $("#machine-add");
+let machineAddOpener = null;
+async function openAddMachineDialog(fallbackOb) {
+  if (!machineAddDialog) return;
+  machineAddOpener = document.activeElement;
+  const ob = (await fetchOnboarding()) || fallbackOb;
+  const body = $("#machine-add-body");
+  const hasRemote = Boolean(ob && ob.has_remote && ob.remote_url);
+  if (!hasRemote) {
+    body.replaceChildren(
+      el("div", { class: "machine-add-section" },
+        el("h3", {}, "Connect a Git remote first"),
+        el("p", {}, "Adding another machine requires a Git remote so the new machine can pull this fleet's shared config and submit its enrollment request."),
+        commandBlock("muster sync --remote <your-git-repo-url>", "Copy command", "run on this machine"),
+        el("p", { class: "muted" }, "Once your config repo has a remote, reopen this dialog to get the exact join commands with this fleet's signer fingerprint.")));
+  } else {
+    const joinCmds = buildJoinCommands(ob.remote_url, ob.signer_fingerprint);
+    body.replaceChildren(
+      el("div", { class: "machine-add-section" },
+        el("h3", {}, "Option 1: Join via Git"),
+        el("p", {}, "Run these commands on the new machine to pull this fleet (verified against its signer) and submit an enrollment request:"),
+        commandBlock(joinCmds, "Copy join commands", "run on the new machine"),
+        el("p", { class: "muted" },
+          "After enrolling on the new machine, run ",
+          el("code", {}, "muster sync --pull"),
+          " (or click Sync now on the Dashboard) on this machine to fetch the request, then approve it under Pending enrollment requests on this page.")),
+      el("div", { class: "machine-add-section" },
+        el("h3", {}, "Option 2: Add over SSH"),
+        el("p", {}, "For a server reachable via SSH, run this one-liner from an enrolled admin machine:"),
+        commandBlock("muster machine add <ssh-host>", "Copy SSH command", "run on an enrolled admin machine over SSH")));
+  }
+  if (typeof machineAddDialog.showModal === "function") machineAddDialog.showModal();
+  const closeBtn = $("#machine-add-close");
+  if (closeBtn) closeBtn.focus();
+}
+if (machineAddDialog) {
+  const machineAddClose = $("#machine-add-close");
+  if (machineAddClose) machineAddClose.addEventListener("click", () => machineAddDialog.close());
+  machineAddDialog.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); machineAddDialog.close(); return; }
+    if (e.key !== "Tab" || typeof machineAddDialog.querySelectorAll !== "function") return;
+    const focusables = Array.from(machineAddDialog.querySelectorAll("button, a[href], input, select, textarea, [tabindex]:not([tabindex=\"-1\"])"))
+      .filter((n) => !n.disabled);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+  machineAddDialog.addEventListener("close", () => {
+    if (machineAddOpener && machineAddOpener.isConnected && typeof machineAddOpener.focus === "function") machineAddOpener.focus();
+    else { const main = $("#main"); if (main) main.focus(); }
+  });
+}
+
 // Skill editor: pick a file inside the skill, edit it, save. The server
 // confines every path to the skills directory and caps the size; the panel only
 // ever sends the relative path it was given by `skills/files`.
 const skillDialog = $("#skill-edit");
 let skillEditing = null;
+let skillEditSession = 0;
 let skillFileLoaded = null;
 let skillFileSaved = "";
 
 async function loadSkillFile(path) {
+  const session = ++skillEditSession;
+  skillFileLoaded = null;
+  const editor = $("#skill-text");
+  editor.value = "";
+  editor.readOnly = true;
   $("#skill-error").textContent = "";
   const data = await api(`skills/file?name=${encodeURIComponent(skillEditing)}&path=${encodeURIComponent(path)}`);
+  if (session !== skillEditSession) return;
   if (!data.ok) {
     $("#skill-error").textContent = failMessage(data);
-    $("#skill-text").value = "";
-    skillFileLoaded = null;
     return;
   }
   skillFileLoaded = path;
   skillFileSaved = (data.result && data.result.content) || "";
-  $("#skill-text").value = skillFileSaved;
+  editor.value = skillFileSaved;
+  editor.readOnly = false;
 }
 
 // Unsaved edits are lost on file switch or close; ask first.
-function skillEditsDiscardable() {
-  return skillFileLoaded === null
-    || $("#skill-text").value === skillFileSaved
-    || confirm(`Discard unsaved changes to ${skillFileLoaded}?`);
+function skillHasUnsavedEdits() {
+  return skillFileLoaded !== null && $("#skill-text").value !== skillFileSaved;
+}
+async function skillEditsDiscardable() {
+  if (!skillHasUnsavedEdits()) return true;
+  return askConfirm(`Discard unsaved changes to ${skillFileLoaded}?`, "Discard changes", "Discard");
 }
 
 async function customizeSkill(s) {
   if (s.customized) {
-    await act(`Remove the customization of ${s.name}?`, "skills/customize", { name: s.name, clear: true });
+    const res = await act(`Remove the customization of ${s.name}? Run Sync now (muster sync) afterwards to update agent skill files.`, "skills/customize", { name: s.name, clear: true });
+    if (res && res.ok) toast(`Customization removed from ${s.name}. Run Sync now (muster sync) to update agent skill files.`, "info", true);
     return;
   }
-  const text = prompt(`Markdown to append to ${s.name}'s SKILL.md:`);
+  const text = await askPrompt(
+    `Markdown to append to ${s.name}'s SKILL.md:`,
+    "",
+    `Customize ${s.name}`,
+    "Continue",
+    { multiline: true, placeholder: "Additional instructions in Markdown..." }
+  );
   if (!text) return;
-  await act(`Append this to ${s.name}?\n\n${text}`, "skills/customize", { name: s.name, append: text });
+  const res = await act(`Append this to ${s.name}?\n\n${text}`, "skills/customize", { name: s.name, append: text });
+  if (res && res.ok) toast(`Saved customization for ${s.name}. Run Sync now (muster sync) to render it into agent skill files.`, "info", true);
 }
 
 async function openSkillEdit(name) {
+  const session = ++skillEditSession;
   skillEditing = name;
   skillFileLoaded = null;
   $("#skill-edit-title").textContent = `Edit skill ${name}`;
   $("#skill-error").textContent = "";
   $("#skill-text").value = "";
+  $("#skill-text").readOnly = true;
   const data = await api(`skills/files?name=${encodeURIComponent(name)}`);
+  if (session !== skillEditSession) return;
   const select = $("#skill-file");
   const files = ((data.result || {}).files || []).map((f) => f.path);
   select.replaceChildren(...files.map((path) => el("option", { value: path }, path)));
@@ -1892,17 +2532,37 @@ async function openSkillEdit(name) {
 }
 
 const skillFileEl = $("#skill-file");
-if (skillFileEl) skillFileEl.addEventListener("change", () => {
-  if (!skillEditsDiscardable()) { skillFileEl.value = skillFileLoaded; return; }
-  loadSkillFile(skillFileEl.value);
+if (skillFileEl) skillFileEl.addEventListener("change", async () => {
+  const next = skillFileEl.value;
+  if (!(await skillEditsDiscardable())) { skillFileEl.value = skillFileLoaded; return; }
+  loadSkillFile(next);
 });
 const skillCloseEl = $("#skill-close");
-if (skillCloseEl) skillCloseEl.addEventListener("click", () => {
-  if (skillDialog && skillEditsDiscardable()) skillDialog.close();
+if (skillCloseEl) skillCloseEl.addEventListener("click", async () => {
+  if (!skillDialog) return;
+  if (!skillHasUnsavedEdits()) {
+    ++skillEditSession;
+    skillDialog.close();
+    return;
+  }
+  if (await skillEditsDiscardable()) {
+    ++skillEditSession;
+    skillDialog.close();
+  }
 });
 // Escape closes a <dialog> via "cancel"; guard it the same way.
 if (skillDialog) skillDialog.addEventListener("cancel", (event) => {
-  if (!skillEditsDiscardable()) event.preventDefault();
+  if (!skillHasUnsavedEdits()) {
+    ++skillEditSession;
+    return;
+  }
+  event.preventDefault();
+  skillEditsDiscardable().then((discard) => {
+    if (discard) {
+      ++skillEditSession;
+      skillDialog.close();
+    }
+  });
 });
 if (skillDialog) skillDialog.addEventListener("close", () => { if (current === "skills") show("skills"); });
 const skillFormEl = $("#skill-form");
@@ -1910,15 +2570,20 @@ if (skillFormEl) skillFormEl.addEventListener("submit", async (event) => {
   event.preventDefault();
   const saveBtn = $("#skill-save");
   if (!saveBtn || saveBtn.disabled || skillFileLoaded === null) return;
-  if (!confirm(`Save ${skillFileLoaded} in skill ${skillEditing}?`)) return;
+  const session = skillEditSession;
+  const name = skillEditing;
+  const path = skillFileLoaded;
+  const content = $("#skill-text").value;
+  if (!(await askConfirm(`Save ${path} in skill ${name}?`, "Save skill file", "Save"))) return;
+  if (session !== skillEditSession) return;
   await busy(saveBtn, async () => {
-    const data = await api("skills/file", {
-      name: skillEditing, path: skillFileLoaded, content: $("#skill-text").value, confirm: true,
-    });
+    const data = await api("skills/file", { name, path, content, confirm: true }, true);
+    if (session !== skillEditSession) return;
+    showCli(data.cli);
     if (data.ok) {
       $("#skill-error").textContent = "";
-      skillFileSaved = $("#skill-text").value;
-      toast(`Saved ${skillFileLoaded}.`, "info");
+      skillFileSaved = content;
+      toast(`Saved ${path}.`, "info");
       await show("skills");
     } else {
       $("#skill-error").textContent = failMessage(data);

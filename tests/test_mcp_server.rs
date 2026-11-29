@@ -226,7 +226,7 @@ fn mcp_server_add_preserves_unrelated_manifest_content() {
         ],
     );
     let toml = manifest(&env);
-    let with_extension = format!("{toml}\nx-note = \"keep me\"\n");
+    let with_extension = format!("x-note = \"keep me\"\n{toml}");
     std::fs::write(env.config_dir().join("muster.toml"), with_extension).unwrap();
 
     ok(
@@ -284,6 +284,15 @@ fn mcp_server_changes_are_admin_only_in_team_mode() {
         &["--config", &config, "mcp-server", "rm", "context", "--yes"],
         5,
     );
+    for args in [
+        &["builtin", "--off", "--yes"][..],
+        &["reveal", "native://ci/token", "--yes"][..],
+    ] {
+        let mut command = vec!["--config", &config, "mcp-server"];
+        command.extend(args);
+        let denied = fails(&alice, &command, 5);
+        assert!(denied.raw.to_string().contains("admin"), "{}", denied.raw);
+    }
 }
 
 #[test]
@@ -519,4 +528,25 @@ fn list_params_do_not_swallow_leading_global_flags() {
         added["server"]["args"],
         serde_json::json!(["-y", "server.js"])
     );
+}
+
+#[test]
+fn mcp_server_reveal_restores_the_manifest_when_signing_fails() {
+    let env = MusterEnv::new();
+    init(&env);
+    let state_path = env.config_dir().join("fleet.state.json");
+    let before_state = std::fs::read(&state_path).unwrap();
+    let before_manifest = manifest(&env);
+    std::fs::remove_file(env.path().join(".local/state/muster/signing.key")).unwrap();
+
+    let denied = fails(
+        &env,
+        &["mcp-server", "reveal", "native://ci/token", "--yes"],
+        5,
+    );
+    let message = denied.diagnostics()[0]["message"].as_str().unwrap();
+    assert!(message.contains("cannot sign the fleet state"), "{message}");
+    assert_eq!(manifest(&env), before_manifest);
+    assert_eq!(std::fs::read(state_path).unwrap(), before_state);
+    ok(&env, &["status"]);
 }

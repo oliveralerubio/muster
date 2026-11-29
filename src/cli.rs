@@ -4,10 +4,11 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::Value;
 
+use crate::commands::mcp_server;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
 use crate::output::{self, Envelope, Format};
@@ -63,13 +64,31 @@ pub fn execute(
     params: &Params,
     interactive: bool,
 ) -> (Envelope, i32) {
+    let spec = if spec.name == mcp_server::BUILTIN.name
+        && !params.get_bool("on")
+        && !params.get_bool("off")
+    {
+        &mcp_server::BUILTIN_STATUS
+    } else {
+        spec
+    };
     let expect_signer = params.get_string("expect-signer").map(str::to_owned);
     let expect_state = params.get_string("expect-state").map(str::to_owned);
+    // A Cloud pull joins a possibly different history: the signer the user
+    // expects is the REMOTE fleet's, never the local scaffold's own key.
+    let sync_cloud_pull =
+        spec.name == "sync" && params.get_bool("pull") && params.get_string("remote").is_none();
+    let read_only_override = spec.name == "skill.add" && params.get_bool("list");
     execute_with(
         spec,
         globals,
         interactive,
-        (expect_signer, expect_state),
+        (
+            expect_signer,
+            expect_state,
+            sync_cloud_pull,
+            read_only_override,
+        ),
         |ctx| (spec.handler)(ctx, params),
     )
 }
@@ -79,17 +98,26 @@ pub(crate) fn execute_with(
     spec: &'static CommandSpec,
     globals: Globals,
     interactive: bool,
-    (expect_signer, expect_state): (Option<String>, Option<String>),
+    (expect_signer, expect_state, sync_cloud_pull, read_only_override): (
+        Option<String>,
+        Option<String>,
+        bool,
+        bool,
+    ),
     handler: impl FnOnce(&mut Context) -> Result<Value, MusterError>,
 ) -> (Envelope, i32) {
+    let mutating = spec.mutating && !read_only_override;
     let (result, mut diagnostics, failed) = match Context::new(globals) {
         Ok(mut ctx) => {
             ctx.is_tty &= interactive;
             ctx.expect_signer = expect_signer;
             ctx.expect_state = expect_state;
+            ctx.sync_cloud_pull = sync_cloud_pull;
             // One mutation at a time per machine, so a concurrent command can
             // never clobber a live revocation stage or a half-written commit.
-            let lock = if spec.mutating && !ctx.dry_run {
+            // `init` acquires the lock after its preflight checks so a refused
+            // init never creates `state_dir` or `mutation.lock`.
+            let lock = if mutating && !ctx.dry_run && spec.name != "init" {
                 let wait = if spec.name == "sync" {
                     std::time::Duration::ZERO
                 } else {
@@ -101,7 +129,10 @@ pub(crate) fn execute_with(
             };
             let result = match lock {
                 // A scheduled sync yields to a running command instead of failing.
-                Err(MusterError::Operational(_)) if spec.name == "sync" => {
+                Err(err)
+                    if spec.name == "sync"
+                        && matches!(err.unreported(), MusterError::Operational(_)) =>
+                {
                     ctx.diag(crate::output::Diagnostic::new(
                         crate::output::Severity::Info,
                         "sync_skipped_locked",
@@ -110,8 +141,19 @@ pub(crate) fn execute_with(
                     Ok(serde_json::json!({"skipped": "locked", "applied": false}))
                 }
                 Err(e) => Err(e),
-                Ok(_held) => crate::trust::guard(&mut ctx, spec.name, spec.mutating)
-                    .and_then(|()| handler(&mut ctx)),
+                Ok(_held) => {
+                    let guard = if read_only_override {
+                        Ok(())
+                    } else {
+                        match spec.scope() {
+                            registry::CommandScope::Fleet => {
+                                crate::trust::guard(&mut ctx, spec.name, mutating)
+                            }
+                            registry::CommandScope::LocalAccount => Ok(()),
+                        }
+                    };
+                    guard.and_then(|()| handler(&mut ctx))
+                }
             };
             (result, ctx.take_diagnostics(), ctx.failed())
         }
@@ -121,7 +163,14 @@ pub(crate) fn execute_with(
         Ok(value) if failed => (false, value, 1),
         Ok(value) => (true, value, 0),
         Err(err) => {
-            diagnostics.push(err.to_diagnostic());
+            let mut diagnostic = err.to_diagnostic();
+            if err.code() == "confirmation_required" && diagnostic.suggestion.is_none() {
+                let command = spec.name.replace('.', " ");
+                diagnostic = diagnostic.with_suggestion(format!(
+                    "Repeat `muster {command}` with the same arguments and add --yes."
+                ));
+            }
+            diagnostics.push(diagnostic);
             (false, Value::Null, err.exit_code())
         }
     };
@@ -199,6 +248,56 @@ pub fn command() -> Command {
     })
 }
 
+/// Help text of each command group that has no spec of its own, by dotted
+/// path. `tests/test_cli_base.rs` checks every group has one.
+const GROUPS: &[(&str, &str)] = &[
+    (
+        "cloud",
+        "Link this fleet to Muster Cloud and manage the link",
+    ),
+    (
+        "provider",
+        "Manage AI providers and agent subscription sign-in",
+    ),
+    (
+        "machine",
+        "List, add, assign, sync and remove fleet machines",
+    ),
+    (
+        "secret",
+        "Store, share, inject and audit secrets in the vault",
+    ),
+    ("skill", "Add, import, update and customize agent skills"),
+    ("skill.file", "Read or write one file of a skill"),
+    ("member", "Manage team members, their roles and profiles"),
+    ("group", "Manage secret groups and who can read them"),
+    (
+        "profile",
+        "Manage configuration profiles for machines, members and groups",
+    ),
+    (
+        "mcp-server",
+        "Manage the MCP servers rendered into every agent",
+    ),
+    ("schedule", "Run `muster sync` on a timer"),
+    (
+        "import",
+        "Import secrets, dotfiles or config from other tools",
+    ),
+    ("proposal", "Propose, list and accept configuration changes"),
+    (
+        "trust",
+        "Inspect and maintain the signed fleet state (trust pin)",
+    ),
+];
+
+fn group_about(path: &str) -> &'static str {
+    GROUPS
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map_or("", |(_, about)| about)
+}
+
 /// Insert `spec` under `parent` following its dotted path, creating group
 /// commands (`secret` for `secret.add`) on the way. A spec named like an
 /// existing group (`agents` next to `agents.apply`) makes the group runnable.
@@ -219,8 +318,15 @@ fn insert(parent: Command, path: &[&'static str], spec: &'static CommandSpec) ->
             let parent = if parent.find_subcommand(group).is_some() {
                 parent
             } else {
+                let dotted = spec
+                    .name
+                    .split('.')
+                    .take(spec.name.split('.').count() - rest.len())
+                    .collect::<Vec<_>>()
+                    .join(".");
                 parent.subcommand(
                     Command::new(*group)
+                        .about(group_about(&dotted))
                         .subcommand_required(true)
                         .arg_required_else_help(true),
                 )
@@ -249,6 +355,10 @@ fn with_params(cmd: Command, spec: &'static CommandSpec) -> Command {
                 // List values that look like flags themselves (MCP `--args -y`)
                 // need the `--args=-y` form: `allow_hyphen_values` would swallow
                 // following global flags (`--args --dry-run`, `--args --yes`).
+                ParamKind::List if p.positional => arg
+                    .action(ArgAction::Append)
+                    .num_args(1..)
+                    .trailing_var_arg(true),
                 ParamKind::List => arg.action(ArgAction::Append),
                 ParamKind::Secret => unreachable!("filtered above"),
             })
@@ -320,29 +430,82 @@ fn clap_failure(err: &clap::Error, args: &[OsString]) -> i32 {
         let _ = err.print();
         return 2;
     }
-    let usage = MusterError::Usage(clap_message(err));
-    let envelope = Envelope::new(ROOT, false, Value::Null, vec![usage.to_diagnostic()]);
+    let rendered = err.render().to_string();
+    let line = rendered.lines().next().unwrap_or("invalid usage");
+    let message = line.strip_prefix("error: ").unwrap_or(line);
+    let (command, suggestion) = clap_recovery(err, args, &rendered);
+    let usage = MusterError::Usage(message.into());
+    let diagnostic = usage.to_diagnostic().with_suggestion(suggestion);
+    let envelope = Envelope::new(&command, false, Value::Null, vec![diagnostic]);
     output::render(&envelope, Format::Json, false);
     usage.exit_code()
 }
 
-/// First line of clap's message without the `error: ` prefix.
-fn clap_message(err: &clap::Error) -> String {
-    let rendered = err.render().to_string();
-    let line = rendered.lines().next().unwrap_or("invalid usage");
-    line.strip_prefix("error: ").unwrap_or(line).to_string()
+fn clap_recovery(err: &clap::Error, args: &[OsString], rendered: &str) -> (String, String) {
+    // Reparse only for the partial matches. No command runs on this path.
+    let mut parser = command().ignore_errors(true);
+    let path = parser
+        .try_get_matches_from_mut(args)
+        .map(|matches| leaf(&matches).0)
+        .unwrap_or_default();
+    let resolved =
+        path.split('.')
+            .filter(|name| !name.is_empty())
+            .fold(&mut parser, |cmd, name| {
+                cmd.find_subcommand_mut(name)
+                    .expect("clap resolved the subcommand")
+            });
+    let mut hints = rendered
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("tip:"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let usage = rendered
+        .lines()
+        .find(|line| line.starts_with("Usage:"))
+        .map_or_else(|| resolved.render_usage().to_string(), str::to_owned);
+    hints.push(usage);
+
+    // Clap can print only [OPTIONS] for an unexpected positional argument.
+    if err.kind() == ErrorKind::UnknownArgument
+        && matches!(err.get(ContextKind::InvalidArg), Some(ContextValue::String(arg)) if !arg.starts_with('-'))
+    {
+        let flags: Vec<_> = resolved
+            .get_arguments()
+            .filter(|arg| !arg.is_global_set())
+            .filter_map(Arg::get_long)
+            .filter(|flag| *flag != "help" && *flag != "version")
+            .map(|flag| format!("--{flag}"))
+            .collect();
+        if !flags.is_empty() {
+            hints.push(format!("Options: {}", flags.join(", ")));
+        }
+    }
+
+    if path.is_empty() {
+        hints.push(format!("{ROOT} --help"));
+        (ROOT.into(), hints.join("\n"))
+    } else {
+        hints.push(format!("{ROOT} {} --help", path.replace('.', " ")));
+        (path, hints.join("\n"))
+    }
 }
 
 /// Best-effort `--format` lookup when clap could not parse the arguments.
 fn requested_format(args: &[OsString]) -> Format {
     let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
-    let flag = args.iter().enumerate().find_map(|(i, a)| {
-        if a == "--format" {
-            args.get(i + 1).map(|v| v.to_string())
-        } else {
-            a.strip_prefix("--format=").map(str::to_string)
-        }
-    });
+    let flag = args
+        .iter()
+        .take_while(|a| *a != "--")
+        .enumerate()
+        .find_map(|(i, a)| {
+            if a == "--format" {
+                args.get(i + 1).map(|v| v.to_string())
+            } else {
+                a.strip_prefix("--format=").map(str::to_string)
+            }
+        });
     let value = flag.or_else(|| std::env::var("MUSTER_FORMAT").ok());
     value.map_or(Format::Text, |v| parse_format(&v))
 }

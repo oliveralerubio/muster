@@ -5,6 +5,24 @@ use support::MusterEnv;
 /// `effective` verifies the signed fleet state, so a hand-written
 /// `muster.toml` must be re-signed first (as a user would).
 fn resign(env: &MusterEnv) {
+    let manifest_path = env.config_dir().join("muster.toml");
+    let current = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+    if !current.contains("[machines.") {
+        let base_out = std::process::Command::new("git")
+            .args([
+                "-C",
+                env.config_dir().to_str().unwrap(),
+                "show",
+                "HEAD:muster.toml",
+            ])
+            .output()
+            .expect("git show HEAD:muster.toml");
+        if base_out.status.success() {
+            let base = String::from_utf8_lossy(&base_out.stdout);
+            let stripped = current.strip_prefix("version = 1\n").unwrap_or(&current);
+            std::fs::write(&manifest_path, format!("{base}\n{stripped}")).unwrap();
+        }
+    }
     env.run(&["--format", "json", "trust", "resign", "--yes"])
         .assert()
         .success();
@@ -209,8 +227,12 @@ fn effective_lists_project_layer() {
         "json",
     ]);
     assert_eq!(result.result()["layers"][1]["kind"], "project");
-    assert_eq!(result.result()["mcp"][0]["name"], "local");
-    assert_eq!(result.result()["mcp"][0]["layer"], "project");
+    let servers = result.result()["mcp"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0]["name"], "muster");
+    assert_eq!(servers[0]["layer"], "builtin");
+    assert_eq!(servers[1]["name"], "local");
+    assert_eq!(servers[1]["layer"], "project");
 }
 
 #[test]
@@ -331,11 +353,13 @@ fn effective_project_reports_both_user_and_project_disk_states() {
         "json",
     ]);
     let servers = result.result()["mcp"].as_array().unwrap();
-    assert_eq!(servers.len(), 2);
+    assert_eq!(servers.len(), 3);
     assert_eq!(servers[0]["name"], "user");
     assert_eq!(servers[0]["adapters"]["claude"]["state"], "in_sync");
-    assert_eq!(servers[1]["name"], "local");
-    assert_eq!(servers[1]["adapters"]["claude"]["state"], "in_sync");
+    assert_eq!(servers[1]["name"], "muster");
+    assert_eq!(servers[1]["layer"], "builtin");
+    assert_eq!(servers[2]["name"], "local");
+    assert_eq!(servers[2]["adapters"]["claude"]["state"], "in_sync");
 }
 
 #[test]
@@ -461,10 +485,12 @@ fn effective_project_mcp_overrides_lower_layers_and_merges_extras() {
     let r = result.result();
     // The project layer's `tool` replaces the team one instead of duplicating it.
     let servers = r["mcp"].as_array().unwrap();
-    assert_eq!(servers.len(), 1);
-    assert_eq!(servers[0]["name"], "tool");
-    assert_eq!(servers[0]["layer"], "project");
-    assert_eq!(servers[0]["overridden_layers"], serde_json::json!(["team"]));
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0]["name"], "muster");
+    assert_eq!(servers[0]["layer"], "builtin");
+    assert_eq!(servers[1]["name"], "tool");
+    assert_eq!(servers[1]["layer"], "project");
+    assert_eq!(servers[1]["overridden_layers"], serde_json::json!(["team"]));
     // Extras from both scopes are merged per adapter.
     assert_eq!(
         r["extra_on_disk"]["claude"],

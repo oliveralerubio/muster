@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::audit;
+use crate::commands::secret::shell_quote;
 use crate::context::Context;
 use crate::errors::MusterError;
-use crate::manifest::{Manifest, SecretApproval};
-use crate::output::Diagnostic;
+use crate::manifest::{Manifest, SecretApproval, SecretPolicy};
 
 pub const FILE: &str = "secret-leases.json";
 
@@ -158,6 +158,29 @@ impl Store {
     }
 }
 
+pub(crate) fn not_allowed(
+    reference: &str,
+    agent: &str,
+    policy: Option<&SecretPolicy>,
+) -> MusterError {
+    let allowed = policy.map_or_else(|| "none".to_owned(), SecretPolicy::allowed_text);
+    let mut command = format!(
+        "muster secret allow {} --entry {}",
+        shell_quote(reference),
+        shell_quote(agent)
+    );
+    for entry in policy.into_iter().flat_map(SecretPolicy::allow_list) {
+        command.push_str(&format!(" --entry {}", shell_quote(entry)));
+    }
+    MusterError::Security(format!(
+        "{reference} is not allowed for {agent}; allowed: {allowed}"
+    ))
+    .with_diagnostic(
+        "secret_not_allowed_for_agent",
+        Some(format!("Ask the user to run `{command}`.")),
+    )
+}
+
 /// Returns the held lock for lease-protected reveals, preventing a revoke from
 /// completing between the lease check and the audited delivery of the value.
 pub fn authorize(
@@ -166,16 +189,9 @@ pub fn authorize(
     agent: &str,
 ) -> Result<Option<Store>, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
-    let Some(policy) = manifest
-        .secrets
-        .get(reference)
-        .filter(|p| p.allows(agent, None))
-    else {
-        ctx.diag(Diagnostic::error(
-            "secret_not_allowed_for_agent",
-            format!("{reference} is not allowed for {agent}"),
-        ));
-        return Err(MusterError::Security("secret not allowed for agent".into()));
+    let policy = manifest.secrets.get(reference);
+    let Some(policy) = policy.filter(|p| p.allows(agent, None)) else {
+        return Err(not_allowed(reference, agent, policy));
     };
     if policy.approval != SecretApproval::Each {
         return Ok(None);
@@ -216,12 +232,11 @@ pub fn authorize(
         }
         request_id
     };
-    ctx.diag(
-        Diagnostic::error(
-            "secret_approval_required",
-            format!("human approval required for {agent} to use {reference}"),
-        )
-        .with_suggestion(format!("muster secret approve {request_id}")),
-    );
-    Err(MusterError::Security("secret_approval_required".into()))
+    Err(MusterError::Security(format!(
+        "human approval required for {agent} to use {reference}"
+    ))
+    .with_diagnostic(
+        "secret_approval_required",
+        Some(format!("muster secret approve {request_id}")),
+    ))
 }
