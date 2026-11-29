@@ -33,7 +33,7 @@ const INVALID_PARAMS: i64 = -32602;
 
 pub const SPEC: CommandSpec = CommandSpec {
     name: "mcp",
-    about: "Run the MCP server over stdio (tools: status, doctor, plan, effective, why, usage, provider_list, secret_list_meta, propose_change, secret_reveal)",
+    about: "Run the Muster MCP server over stdio",
     params: &[ParamSpec {
         name: "agent",
         about: "Pin client agent identity (e.g. claude, codex)",
@@ -112,6 +112,24 @@ const TOOLS: &[Tool] = &[
         forced: &[],
     },
     Tool {
+        name: "skill_list",
+        command: "skill.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
+        name: "mcp_server_list",
+        command: "mcp-server.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
+        name: "proposal_list",
+        command: "proposal.list",
+        hidden: &[],
+        forced: &[],
+    },
+    Tool {
         name: "propose_change",
         command: "proposal.create",
         hidden: &[],
@@ -151,19 +169,24 @@ impl Tool {
             }
         }
         let about = self.spec().about;
+        let annotations = if self.name == "propose_change" {
+            json!({ "readOnlyHint": false, "destructiveHint": false })
+        } else {
+            json!({ "readOnlyHint": true })
+        };
         let description = if self.name == "secret_reveal" {
-            format!(
-                "{about}. Refused unless the reference is listed in muster.toml [mcp_server] reveal \
-                 and its [secrets.\"<reference>\"] allow grants the calling agent"
-            )
+            "Reveal a secret on the MCP reveal list if the secret's allow policy grants \
+             access to the calling agent. A secret that requires approval also needs a valid lease."
+                .to_owned()
         } else if self.name == "propose_change" {
-            format!("{about}. To enable or disable an item, propose muster.toml with the item moved to the corresponding [agents.toggles] enable or disable list; a human accepts the proposal")
+            format!("{about}. To enable or disable an item, propose muster.toml with the item moved to the corresponding [agents.toggles] enable or disable list. A human accepts the proposal")
         } else {
             about.to_string()
         };
         json!({
             "name": self.name,
             "description": description,
+            "annotations": annotations,
             "inputSchema": {
                 "type": "object",
                 "properties": properties,
@@ -443,9 +466,10 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "muster", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Read-only tools return the same JSON envelope as `muster --format json <command>`. \
-    Changes go through propose_change: it records a proposal and returns its plan; a human accepts it \
-    (`muster proposal accept <id>`) and applies it with `muster sync`.",
+        "instructions": "Tools return the same JSON envelope as `muster --format json <command>`. \
+    Use skill_list for skills, mcp_server_list for declared servers, and proposal_list for pending proposals. \
+    propose_change records a proposal and returns its plan. A human can accept it with \
+    `muster proposal accept <id>` and apply it with `muster sync`.",
     })
 }
 

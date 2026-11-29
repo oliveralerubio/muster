@@ -12,7 +12,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use support::MusterEnv;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
-const EXPECTED_TOOLS: [&str; 10] = [
+const EXPECTED_TOOLS: [&str; 13] = [
     "status",
     "doctor",
     "plan",
@@ -23,6 +23,9 @@ const EXPECTED_TOOLS: [&str; 10] = [
     "effective",
     "why",
     "usage",
+    "skill_list",
+    "mcp_server_list",
+    "proposal_list",
 ];
 
 /// A live `muster mcp` subprocess bound to an isolated machine environment.
@@ -221,6 +224,7 @@ fn tools_list_exposes_the_muster_tools() {
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
+    assert_eq!(names.len(), EXPECTED_TOOLS.len(), "{names:?}");
     for expected in EXPECTED_TOOLS {
         assert!(
             names.contains(&expected),
@@ -228,6 +232,11 @@ fn tools_list_exposes_the_muster_tools() {
         );
     }
     for tool in result["tools"].as_array().unwrap() {
+        let read_only = tool["name"] != "propose_change";
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{tool}");
+        if !read_only {
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+        }
         assert_eq!(
             tool["inputSchema"]["type"].as_str(),
             Some("object"),
@@ -338,8 +347,43 @@ fn every_read_only_tool_matches_its_cli_command() {
     init_machine(&env);
     seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
     reveal_granted_to_claude(&env);
+    env.run(&[
+        "mcp-server",
+        "add",
+        "example",
+        "--command",
+        "example-mcp",
+        "--yes",
+    ])
+    .assert()
+    .success();
+    env.run(&[
+        "proposal",
+        "create",
+        "--path",
+        "AGENTS.md",
+        "--contents",
+        "Example instructions",
+    ])
+    .assert()
+    .success();
 
-    let cases: [(&str, Value, &[&str]); 3] = [
+    let cases: [(&str, Value, &[&str]); 6] = [
+        (
+            "skill_list",
+            json!({}),
+            &["--format", "json", "skill", "list"],
+        ),
+        (
+            "mcp_server_list",
+            json!({}),
+            &["--format", "json", "mcp-server", "list"],
+        ),
+        (
+            "proposal_list",
+            json!({}),
+            &["--format", "json", "proposal", "list"],
+        ),
         ("plan", json!({}), &["--format", "json", "plan"]),
         (
             "secret_list_meta",
