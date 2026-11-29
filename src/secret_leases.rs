@@ -71,7 +71,7 @@ pub struct Store {
 }
 impl Store {
     pub fn open(state: &Path) -> Result<Self, MusterError> {
-        std::fs::create_dir_all(state).map_err(io)?;
+        crate::lock::create_private_dir(state)?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]

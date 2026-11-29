@@ -69,11 +69,15 @@ pub fn execute(
     // expects is the REMOTE fleet's, never the local scaffold's own key.
     let sync_cloud_pull =
         spec.name == "sync" && params.get_bool("pull") && params.get_string("remote").is_none();
+    // A plain `doctor` only reads: it must not create `state_dir` or
+    // `mutation.lock` on a machine that was never initialized.
+    let read_only = spec.name == "doctor" && !params.get_bool("fix");
     execute_with(
         spec,
         globals,
         interactive,
         (expect_signer, expect_state, sync_cloud_pull),
+        read_only,
         |ctx| (spec.handler)(ctx, params),
     )
 }
@@ -84,6 +88,7 @@ pub(crate) fn execute_with(
     globals: Globals,
     interactive: bool,
     (expect_signer, expect_state, sync_cloud_pull): (Option<String>, Option<String>, bool),
+    read_only: bool,
     handler: impl FnOnce(&mut Context) -> Result<Value, MusterError>,
 ) -> (Envelope, i32) {
     let (result, mut diagnostics, failed) = match Context::new(globals) {
@@ -96,7 +101,7 @@ pub(crate) fn execute_with(
             // never clobber a live revocation stage or a half-written commit.
             // `init` acquires the lock after its preflight checks so a refused
             // init never creates `state_dir` or `mutation.lock`.
-            let lock = if spec.mutating && !ctx.dry_run && spec.name != "init" {
+            let lock = if spec.mutating && !read_only && !ctx.dry_run && spec.name != "init" {
                 let wait = if spec.name == "sync" {
                     std::time::Duration::ZERO
                 } else {
