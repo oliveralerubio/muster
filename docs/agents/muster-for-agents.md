@@ -7,7 +7,7 @@ Guide for autonomous and human-supervised AI agents interacting with Muster via 
 Agents interact with Muster through two surfaces:
 
 1. **MCP stdio server (`muster mcp`):** Native JSON-RPC 2.0 tool interface with safety boundaries. Mutating actions are gated behind a proposal workflow.
-2. **CLI (`muster --format json <command>`):** Scriptable CLI emitting a single JSON envelope on stdout and logs on stderr. Non-interactive invocations require `--yes` for commands that prompt.
+2. **CLI (`muster --format json <command>`):** The CLI writes a JSON envelope to stdout and logs to stderr. Use the diagnostic code to decide how to handle a confirmation.
 
 ## Output Contract & JSON Envelope
 
@@ -34,6 +34,29 @@ Every CLI command with `--format json`, and every MCP tool call result, produces
   - `path`: (Optional) Associated filesystem path.
   - `suggestion`: (Optional) Command or hint to resolve the diagnostic.
 
+## Recover from a command failure
+
+Each failure in the table produces one error diagnostic. Read `diagnostics[].code` and `diagnostics[].suggestion` to choose the next step.
+
+| Code | Exit | What to do |
+|---|---|---|
+| `not_initialized` | 1 | Run `muster init` for a new fleet. Follow the join command in the message for an existing fleet. |
+| `confirmation_required` | 2 | Repeat the command with `--yes` when you have permission to confirm. |
+| `approval_required` | 2 | Ask the user to run `muster sync` in a terminal or approve the listed items in `muster ui`. Never add `--yes` to pass this check. |
+| `secret_not_found` | 1 | Run `muster secret list` to check the reference. |
+| `secret_policy_requires_agent` | 5 | Use `suggestion` to add your agent ID to the original command. For `secret.run`, keep everything after `--`. |
+| `secret_not_allowed_for_agent` | 5 | Ask the user to run the suggested `muster secret allow <ref> --entry <agent>` command. |
+| `secret_approval_required` | 5 | Ask the user to run the suggested `muster secret approve <id>` command. |
+| `unknown_agent_id` | 2 | Choose an ID from `suggestion`. |
+| `governance_mismatch` | 5 | If the changes were intentional, ask an admin to run `muster trust resign`. |
+| `proposal_governance_field` | 5 | Ask an admin to make the change. |
+| `proposal_not_found` | 1 | Run `muster proposal list` to check the ID. |
+| `locked` | 1 | Wait for the other command to finish, then retry. |
+
+For CLI syntax errors, `command` names the deepest resolved subcommand or `muster`. The suggestion includes the usage line, any parser tip, and a help command.
+Use `muster schema --command secret.get --format json` to look up flags for one command. Pass the command's dotted name.
+For remote sync, review and approve on the target machine. For a remote enrollment that can install Muster, repeat the enrollment command in a terminal.
+
 ## Exit Codes
 
 Muster CLI exits with predictable process codes:
@@ -48,11 +71,21 @@ Muster CLI exits with predictable process codes:
 | `5` | Security | Unauthorized action, recipient key mismatch, or self-approval attempt. |
 | `130` | Interrupted | SIGINT received (clean termination). |
 
-## MCP Server (`muster mcp`)
+## MCP server (`muster mcp`)
 
-The MCP server runs over stdio using newline-delimited JSON-RPC 2.0.
+The MCP server runs over stdio using newline-delimited JSON-RPC 2.0. On a new
+fleet, `muster sync` registers it in each enabled agent that supports stdio MCP.
+Each entry starts `muster mcp --agent <id>` with that agent's ID.
 
-### Supported Tools
+On an existing fleet, run `muster mcp-server builtin --on` followed by
+`muster sync`. Run `muster mcp-server builtin --off` and sync to remove the
+built-in entries. In team mode, an admin changes this setting. Run
+`muster mcp-server builtin` to check the setting. A declared `[mcp.muster]`
+takes precedence. Use `muster disable mcp:muster@<id>` and sync to disable the
+server for one agent. The `effective` command reports the built-in server with
+`"layer": "builtin"`.
+
+### Supported tools
 
 | Tool | Registry Equivalent | Description | Mutating? |
 |---|---|---|---|
@@ -63,24 +96,40 @@ The MCP server runs over stdio using newline-delimited JSON-RPC 2.0.
 | `why` | `why` | Find text in agent context | No |
 | `usage` | `usage` | Local agent usage | No |
 | `provider_list` | `provider.list` | AI endpoint settings, key references and receiving agents | No |
+| `skill_list` | `skill.list` | Skills, their origins and versions | No |
+| `mcp_server_list` | `mcp-server.list` | MCP servers declared in the manifest | No |
+| `proposal_list` | `proposal.list` | Pending configuration proposals | No |
 | `secret_list_meta` | `secret.list` | Secret metadata, groups, readers, allowed agents (never secret values) | No |
 | `propose_change` | `proposal.create` | Stashes a proposed config change and returns its plan | Proposal only |
 | `secret_reveal` | `secret.get --reveal` | Reveals an explicitly allowlisted secret reference | Read-only |
 
-The new read-only tools use global scope: `project` is hidden, as is `usage`'s `max-file-bytes`.
+The `effective`, `why`, and `usage` tools use global scope. Use the CLI for
+`--project` or `usage --max-file-bytes`.
 
-### Safety Boundaries
+### Safety boundaries
 
-- **No Unsupervised Mutating Actions:** Commands like `sync`, `init`, `agents.apply`, `secret.add`, or `rollback` are not exposed directly as MCP tools.
-- **Secret Hygiene:** Plaintext secret values are never exposed across tools, listings, plans, or diffs. The only exception is `secret_reveal`, which requires BOTH that the reference is listed in `[mcp_server] reveal` AND that the secret's `allow` list grants the calling agent:
-  ```toml
-  [mcp_server]
-  reveal = ["native://ci/deploy_token"]
+Use `propose_change` to request configuration changes. A human accepts the
+proposal and runs `muster sync`.
 
-  [secrets."native://ci/deploy_token"]
-  allow = ["claude"]          # or "codex@my-repo" for one project only
-  ```
-  The calling agent is identified from the `initialize` request's `clientInfo.name` (contains `claude` -> claude, `codex` -> codex, `opencode` -> opencode, `antigravity`/`agy` -> antigravity). Unknown clients are never granted. A denied reveal returns a `security` diagnostic and `isError: true`.
+To grant an agent access to a secret over MCP, set both the secret's allow
+policy and the server's reveal list.
+
+```sh
+muster secret allow native://ci/deploy_token --entry claude
+muster mcp-server reveal native://ci/deploy_token
+```
+
+Use `muster mcp-server reveal native://ci/deploy_token --remove` to remove the
+MCP grant. In team mode, an admin manages the reveal list.
+
+When you configure the server by hand, pass `--agent <id>` to pin its agent.
+Without that flag, Muster checks the exact client name in the MCP
+`initialize` request, such as `codex-mcp-client`. A denied reveal returns a
+`security` diagnostic and `isError: true`.
+
+If the server lists the reference but the secret's policy excludes the identified
+agent, the diagnostic code is `secret_not_allowed_for_agent`.
+
 - **Secret isolation in generated configs:** deny by default. When Muster renders an agent's MCP `env`/`headers`, a secret reference resolves only if its `[secrets."<ref>"] allow` grants that agent (`agent` everywhere, `agent@project` only in that project's scope). Otherwise the key is omitted and a `secret_not_allowed_for_agent` warning is emitted.
 
 ## Effective configuration
@@ -116,11 +165,11 @@ The new read-only tools use global scope: `project` is hidden, as is `usage`'s `
 
 ## Scheduled sync and adding machines
 
-- `muster schedule enable [--pull]` installs the systemd timer / launchd agent. With `--pull` the scheduled command is `sync --pull --quiet` (fetch and apply, never push). Scheduled runs never pass `--yes`, so new hooks/MCP servers wait for a human. `schedule status` reports `pull`, `self_update` and `last_self_update`.
+- `muster schedule enable [--pull]` installs the systemd timer / launchd agent. With `--pull` the scheduled command is `sync --pull --quiet` (fetch and apply, never push). Scheduled runs never pass `--yes`, so new hooks and declared MCP servers wait for a human. `schedule status` reports `pull`, `self_update` and `last_self_update`.
 - `muster self update [--check] [--version <tag>]` (CLI only, not an MCP tool or web route) installs the latest Muster release for this machine, or the exact `--version` (also older). Without `--version` it never downgrades. Result: `current`, `latest`, `target_version`, `update_available`, `updated` (false when already current, exit 0), `asset`, `sha256`, `path`, `check`, `dry_run`. Checksum mismatch exits 5; a missing build for this platform exits 4; a binary that does not start, an unwritable directory or a package-manager path (`/Cellar/`, `/homebrew/`, `/nix/store/`) fail without changing anything. `muster schedule enable --self-update` runs it before each scheduled sync on this machine; a failed update never stops the sync and is recorded in `status.self_update`. See [Updating Muster](../guides/updating.md).
 - `muster machine add <ssh-host> [--name N] [--role R] [--profile P] [--recovery-key-stdin]` enrolls a remote machine in one go (mutating; needs `--yes` without a terminal). It runs, over `ssh -o BatchMode=yes`: probe platform/hostname, ensure `muster` exists on the host (copied to `~/.local/bin/muster` only if OS and architecture match this machine, else it fails with an install hint), `sync --remote <origin> --pull` on the host (skipped if it already has a config repo), `enroll`, then here: pull, approve, push; finally `sync --pull` on the host.
 - Requirements: the config repo has a git remote, this machine is a fleet member (or gives the recovery key), a clean config repo, and the host has its own git access to the remote (read, plus write for the enrollment request). Muster never copies credentials, and refuses remote URLs with embedded passwords.
-- The host sync runs without `--yes`: agent installs stay pending and new hooks/MCP servers make it exit 2. The result then has `status: "enrolled_needs_approval"`, `applied: false` and `pending_approvals`; the human runs `muster sync` on the host. Nothing is auto-approved.
+- The host sync runs without `--yes`: agent installs stay pending and new hooks and declared MCP servers make it exit 2. The result then has `status: "enrolled_needs_approval"`, `applied: false` and `pending_approvals`; the human runs `muster sync` on the host. Nothing is auto-approved.
 - `--dry-run` prints the steps without running ssh. Tests (and unusual setups) can replace the programs with `MUSTER_SSH` / `MUSTER_SCP`.
 - Result: `machine`, `host`, `recipient`, `platform`, `status`, `steps`, `applied`, `pending_approvals`.
 - A host with no config yet can also join by hand: `muster sync --remote <url> --pull` fetches the repo without applying anything.
@@ -152,7 +201,7 @@ When an agent needs to adjust Muster configuration (e.g. adding an MCP server, t
 3. **Human reviews and accepts:**
    - Human inspects: `muster proposal list` or checks the plan.
    - Human accepts: `muster proposal accept <id>` (copies files into config repo and creates git commit).
-   - Human syncs: `muster sync` (runs standard plan and interactive approval for new hooks/MCP servers).
+   - Human syncs: `muster sync` (runs standard plan and interactive approval for new hooks and declared MCP servers).
 
 
 ## AI providers
@@ -185,6 +234,14 @@ MCP exposes `provider_list`, but not `provider_add`, `provider_rm`,
 normal sync. This preserves the existing mutation policy, not accidental
 surface parity. The web panel offers list/add/remove/use routes with its
 normal session and confirmation requirements.
+
+`muster import agents --dry-run --format json` reports what the agents on
+this machine already use (instructions, MCP servers, models, Claude
+permissions and hooks, Pi packages, providers, subagents, skills) before
+`muster import agents` commits it. Literal secrets are dropped with
+`literal_secret_dropped`; `${VAR}` becomes `env://VAR`. Existing entries are
+kept and reported as `import_conflict`. `muster init --import` runs it right
+after init, and `--only-detected` enables only the agents installed here.
 
 `muster import cuartel <directory> --dry-run --format json` detects native
 `.claude/settings.json`, `.codex/config.toml` and
@@ -235,10 +292,10 @@ has a policy, Muster infers the agent from the environment (`CLAUDECODE`,
 `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_AGENT`,
 `PI_CODING_AGENT`, `AI_AGENT`) only if exactly one is detected, and reports
 `secret_agent_inferred`. With none or several (nested agents),
-`secret_policy_requires_agent` lists the candidates (or the known ids) and the
-command to rerun. An unknown id is a usage error (exit 2, `unknown_agent_id`,
-listing the known ids). A valid id the policy excludes is exit 5,
-`secret_not_allowed_for_agent`, with `allowed: <entries>` in the message.
+`secret_policy_requires_agent` lists the candidates or the known ids in the
+message and puts the command to rerun in `suggestion`. An unknown id returns
+exit 2 and `unknown_agent_id`. A valid id the policy excludes returns exit 5
+and `secret_not_allowed_for_agent`. The message lists the current allow entries.
 
 CLI agent names and MCP client names are self-declared, not authenticated.
 These controls provide traceability and prevent accidental delivery, not
@@ -341,3 +398,25 @@ plaintext to the model:
 - **Self-declared `--agent`:** As with `secret.get`, `--agent` on the CLI is
   self-declared for policy selection and audit attribution, not cryptographically
   authenticated per process.
+
+## Recovery key during init
+
+Running `muster init --yes` from an agent environment writes the recovery key to a file with permissions 0600 instead of printing it to stdout. Muster detects the caller with the environment variables `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_AGENT`, `PI_CODING_AGENT`, and `AI_AGENT`.
+
+Pass `--recovery-key-file <path>` to choose the file path for any caller, interactive or non-interactive. Muster refuses to overwrite an existing file and exits with code 2. When no flag is given and an agent is detected in non-interactive mode, Muster writes to `<state_dir>/recovery.key`. When no agent is detected and no flag is given, `result.recovery_key` returns the key as before and no file is written.
+
+Result fields when a file is written:
+
+```json
+{
+  "recovery_key": null,
+  "recovery_key_file": "/abs/path/to/recovery.key"
+}
+```
+
+Diagnostics:
+
+- `recovery_key_saved_to_file`: warning emitted by `init` when Muster writes `<state_dir>/recovery.key` for a detected agent. `path` holds the file path. `suggestion` tells the user to move the file offline and delete it.
+- `recovery_key_on_disk`: warning emitted by `doctor` while `<state_dir>/recovery.key` exists. `path` holds the file path. `suggestion` repeats the offline move and delete instruction.
+
+Agents must not read or print the recovery key file. Tell the user the path from `result.recovery_key_file` so they can move it to a password manager or printed copy and delete it from disk.

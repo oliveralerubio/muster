@@ -301,7 +301,7 @@ pub fn with_sync_lock<T>(
     f: impl FnOnce() -> Result<T, MusterError>,
 ) -> Result<T, MusterError> {
     let io = |e: std::io::Error| MusterError::Operational(format!("sync lock: {e}"));
-    std::fs::create_dir_all(state_dir).map_err(io)?;
+    crate::lock::create_private_dir(state_dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]

@@ -50,7 +50,7 @@ impl Signer {
         getrandom::getrandom(&mut *seed)
             .map_err(|e| MusterError::Operational(format!("no randomness available: {e}")))?;
         let signer = Self(SigningKey::from_bytes(&seed));
-        fs::create_dir_all(state_dir).map_err(|e| io_err(state_dir, e))?;
+        crate::lock::create_private_dir(state_dir)?;
         restrict(state_dir, 0o700)?;
         signer.save(&state_dir.join(KEY_FILE))?;
         Ok(signer)

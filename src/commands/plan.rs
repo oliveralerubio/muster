@@ -73,7 +73,7 @@ fn plan(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     if params.get_bool("explain") {
         result["explain"] = plan.explain();
     }
-    Ok(result)
+    Ok(super::text::human(ctx, result, super::text::plan))
 }
 
 fn rollback(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {

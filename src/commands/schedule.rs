@@ -318,6 +318,11 @@ fn disable(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     Ok(json!({ "enabled": false, "removed": removed, "dry_run": ctx.dry_run }))
 }
 
+/// Whether any periodic sync scheduler unit is currently installed.
+pub(crate) fn is_enabled() -> bool {
+    Units::locate().is_ok_and(|units| !units.installed().is_empty())
+}
+
 fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let installed = Units::locate()?.installed();
     let backend = installed.first().map(|(b, _)| b.as_str());
@@ -336,7 +341,7 @@ fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         let text = std::fs::read_to_string(path).ok()?;
         installed_interval(*b, path, &text)
     });
-    Ok(json!({
+    let result = json!({
         "enabled": !installed.is_empty(),
         "backend": backend,
         "files": files,
@@ -344,7 +349,12 @@ fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         "self_update": self_update,
         "last_self_update": crate::commands::self_update::last(&ctx.state_dir),
         "interval_minutes": interval_minutes,
-    }))
+    });
+    Ok(super::text::human(
+        ctx,
+        result,
+        super::text::schedule_status,
+    ))
 }
 
 /// The interval an installed unit file runs at, in minutes.

@@ -382,6 +382,10 @@ fn cosign_refuses_when_working_tree_does_not_match_payload_digests() {
     // Bob tries to cosign: MUST refuse with Security BEFORE signing
     let (code, raw) = fail(&bob, &["trust", "cosign", "--yes"]);
     assert_eq!(code, 5, "{raw}");
+    assert_eq!(
+        raw["diagnostics"][0]["code"], "governance_mismatch",
+        "{raw}"
+    );
     assert!(
         raw.to_string().contains("working tree does not match"),
         "{raw}"

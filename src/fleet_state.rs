@@ -148,8 +148,7 @@ impl TrustAnchor {
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), MusterError> {
-        fs::create_dir_all(state_dir)
-            .map_err(|e| MusterError::Operational(format!("{}: {e}", state_dir.display())))?;
+        crate::lock::create_private_dir(state_dir)?;
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| MusterError::Operational(format!("cannot serialize trust pin: {e}")))?;
         write_atomic(&Self::path(state_dir), &bytes)
@@ -2295,6 +2294,12 @@ pub fn verify_against(
              recipients or secret policies) do not match the signed fleet state; if you edited \
              them on purpose run `muster trust resign`, otherwise do not trust this repo"
                 .into(),
+        )
+        .with_diagnostic(
+            "governance_mismatch",
+            Some(
+                "If the edits were intentional, ask an admin to run `muster trust resign`.".into(),
+            ),
         ));
     }
     let actual = vault_hashes(config_dir)?;
@@ -2445,7 +2450,10 @@ mod tests {
     }
 
     fn message(err: MusterError) -> String {
-        assert!(matches!(err, MusterError::Security(_)), "{err:?}");
+        assert!(
+            matches!(err.unreported(), MusterError::Security(_)),
+            "{err:?}"
+        );
         err.to_string()
     }
 
@@ -2741,6 +2749,7 @@ mod tests {
         let before = governance_digest(&f.manifest).unwrap();
         f.manifest.mcp_server = Some(crate::manifest::McpServerConfig {
             reveal: vec!["native://app/key".into()],
+            ..Default::default()
         });
         assert_ne!(before, governance_digest(&f.manifest).unwrap());
     }

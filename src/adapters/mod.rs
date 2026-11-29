@@ -12,6 +12,8 @@ pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod config;
+pub mod copilot;
+pub mod cursor;
 pub mod hermes;
 pub mod opencode;
 pub mod pi;
@@ -296,6 +298,12 @@ impl Adapter {
         self.render.is_some()
     }
 
+    pub(crate) fn reads_shared_project_mcp(&self) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.project == Some(SHARED_PROJECT_MCP))
+    }
+
     pub fn supports(&self, capability: Capability) -> bool {
         self.capabilities.contains(&capability)
     }
@@ -386,7 +394,9 @@ impl Adapter {
         for feature in desired.features() {
             if !self.supports(feature)
                 && match feature {
+                    // Per-adapter settings only concern the adapter they name.
                     Capability::AiProviders => desired.agents.ai_providers.contains_key(self.id),
+                    Capability::Models => desired.agents.models.contains_key(self.id),
                     Capability::Packages => desired.agents.packages.contains_key(self.id),
                     _ => true,
                 }
@@ -410,6 +420,8 @@ impl Adapter {
     }
 }
 
+pub(crate) const SHARED_PROJECT_MCP: &str = ".mcp.json";
+
 /// Every adapter Muster knows, stable ones first.
 pub static ADAPTERS: &[&Adapter] = &[
     &claude::ADAPTER,
@@ -417,6 +429,8 @@ pub static ADAPTERS: &[&Adapter] = &[
     &opencode::ADAPTER,
     &antigravity::ADAPTER,
     &pi::ADAPTER,
+    &cursor::ADAPTER,
+    &copilot::ADAPTER,
     &hermes::ADAPTER,
 ];
 
@@ -434,6 +448,10 @@ const AGENT_ALIASES: &[(&str, &str)] = &[
     ("open-code", "opencode"),
     ("agy", "antigravity"),
     ("pi-coding-agent", "pi"),
+    ("cursor-ide", "cursor"),
+    ("cursor-agent", "cursor"),
+    ("github-copilot", "copilot"),
+    ("gh-copilot", "copilot"),
     ("hermes-agent", "hermes"),
 ];
 
@@ -460,6 +478,16 @@ pub fn unknown_agent_message(input: &str) -> String {
     format!(
         "unknown agent id \"{input}\"; known ids: {}",
         known_agent_ids()
+    )
+}
+
+pub(crate) fn unknown_agent_error(message: impl Into<String>) -> MusterError {
+    MusterError::Usage(message.into()).with_diagnostic(
+        "unknown_agent_id",
+        Some(format!(
+            "Use one of these agent ids: {}.",
+            known_agent_ids()
+        )),
     )
 }
 
@@ -493,6 +521,12 @@ pub fn detect_calling_agent_signals(
     }
     if set("PI_CODING_AGENT") {
         add("pi", "PI_CODING_AGENT");
+    }
+    if set("CURSOR_AGENT") {
+        add("cursor", "CURSOR_AGENT");
+    }
+    if set("COPILOT_CLI") {
+        add("copilot", "COPILOT_CLI");
     }
     if let Some(value) = get("AI_AGENT") {
         let lower = value.trim().to_ascii_lowercase();
@@ -553,20 +587,20 @@ fn push_skills(
 }
 
 /// One whole file per subagent, installed byte-exact (adapters whose native
-/// subagent format matches the canonical Markdown one): `<global_dir>/<name>.md`
-/// under `base`, `<project_dir>/<name>.md` under a project root.
+/// subagent format matches the canonical Markdown one), with its native suffix.
 fn push_subagents_raw(
     desired: &Desired,
     base: Base,
     global_dir: &str,
     project_dir: &str,
+    suffix: &str,
     plan: &mut RenderPlan,
 ) {
     for subagent in desired.subagents.values() {
         plan.tree.push(RenderedTreeFile {
             base,
-            path: format!("{global_dir}/{}.md", subagent.name),
-            project: Some(format!("{project_dir}/{}.md", subagent.name)),
+            path: format!("{global_dir}/{}{suffix}", subagent.name),
+            project: Some(format!("{project_dir}/{}{suffix}", subagent.name)),
             contents: subagent.source.clone(),
         });
     }
@@ -610,13 +644,13 @@ fn resolve_mcp_map(
             kept.insert(key.clone(), value.clone());
             continue;
         }
-        let (code, why) = if !desired.access.allows(adapter.id, value) {
+        let (code, why) = if let Some(denied) = desired.access.mcp_denied_agent(adapter.id, value) {
             (
                 "secret_not_allowed_for_agent",
                 format!(
                     "{value} is not allowed for agent `{}` (allowed: {}; add it to \
                      [secrets.\"{value}\"] allow in muster.toml)",
-                    adapter.id,
+                    denied,
                     desired.access.allowed_list(value)
                 ),
             )
@@ -642,6 +676,60 @@ fn resolve_mcp_map(
         );
     }
     kept
+}
+
+fn render_json_mcp(
+    adapter: &Adapter,
+    file: &'static ManagedFile,
+    remote_type: Option<&str>,
+    desired: &Desired,
+    current: &Current,
+    plan: &mut RenderPlan,
+) -> Result<(), MusterError> {
+    let mut object = json_object(current.get(file.path), file.path)?;
+    let servers = child_object(&mut object, "mcpServers");
+
+    for (name, server) in desired.mcp {
+        let mut entry = Map::new();
+        match transport(name, server)? {
+            Transport::Stdio { command } => {
+                entry.insert("command".into(), Value::String(command.to_string()));
+                if !server.args.is_empty() {
+                    let args: Vec<Value> = server.args.iter().cloned().map(Value::String).collect();
+                    entry.insert("args".into(), Value::Array(args));
+                }
+                let env = resolve_mcp_map(&server.env, desired, adapter, name, plan);
+                if !env.is_empty() {
+                    let map: Map<String, Value> = env
+                        .into_iter()
+                        .map(|(k, v)| (k, Value::String(v)))
+                        .collect();
+                    entry.insert("env".into(), Value::Object(map));
+                }
+            }
+            Transport::Remote { url } => {
+                if let Some(kind) = remote_type {
+                    entry.insert("type".into(), kind.into());
+                }
+                entry.insert("url".into(), Value::String(url.to_string()));
+                let headers = resolve_mcp_map(&server.headers, desired, adapter, name, plan);
+                if !headers.is_empty() {
+                    let map: Map<String, Value> = headers
+                        .into_iter()
+                        .map(|(k, v)| (k, Value::String(v)))
+                        .collect();
+                    entry.insert("headers".into(), Value::Object(map));
+                }
+            }
+        }
+        servers.insert(name.clone(), Value::Object(entry));
+    }
+
+    plan.files.push(RenderedFile {
+        file,
+        contents: json_text(object),
+    });
+    Ok(())
 }
 
 fn transport<'a>(name: &str, server: &'a McpServer) -> Result<Transport<'a>, MusterError> {
@@ -720,6 +808,24 @@ pub(crate) fn strip_markdown_block(text: &str) -> String {
                 (false, true) => format!("{before}\n"),
                 (false, false) => format!("{before}\n\n{after}"),
             }
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// `text` with Muster's managed block markers removed and the block's body
+/// kept in place, so nothing the file says is lost.
+pub(crate) fn unwrap_markdown_block(text: &str) -> String {
+    match (text.find(BLOCK_BEGIN), text.find(BLOCK_END)) {
+        (Some(start), Some(end)) if start < end => {
+            let body = text[start + BLOCK_BEGIN.len()..end].trim_matches('\n');
+            let after = text[end + BLOCK_END.len()..].trim_start_matches('\n');
+            let before = text[..start].trim_end();
+            [before, body, after]
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
         }
         _ => text.to_string(),
     }
@@ -972,6 +1078,10 @@ mod agent_id_tests {
         assert_eq!(resolve_agent_id("agy"), Some("antigravity"));
         assert_eq!(resolve_agent_id("codex-cli"), Some("codex"));
         assert_eq!(resolve_agent_id("pi-coding-agent"), Some("pi"));
+        assert_eq!(resolve_agent_id("Cursor-IDE"), Some("cursor"));
+        assert_eq!(resolve_agent_id("cursor-agent"), Some("cursor"));
+        assert_eq!(resolve_agent_id("GitHub-Copilot"), Some("copilot"));
+        assert_eq!(resolve_agent_id("gh-copilot"), Some("copilot"));
         assert_eq!(resolve_agent_id("nope"), None);
         assert_eq!(resolve_agent_id("claude-code-x"), None);
     }
@@ -980,7 +1090,7 @@ mod agent_id_tests {
     fn unknown_message_lists_known_ids() {
         assert_eq!(
             unknown_agent_message("claude-code-x"),
-            "unknown agent id \"claude-code-x\"; known ids: claude, codex, opencode, antigravity, pi, hermes"
+            "unknown agent id \"claude-code-x\"; known ids: claude, codex, opencode, antigravity, pi, cursor, copilot, hermes"
         );
     }
 
@@ -993,6 +1103,9 @@ mod agent_id_tests {
         assert_eq!(detect(&[("AI_AGENT", "opencode")]), ["opencode"]);
         assert_eq!(detect(&[("ANTIGRAVITY_AGENT", "1")]), ["antigravity"]);
         assert_eq!(detect(&[("PI_CODING_AGENT", "true")]), ["pi"]);
+        assert_eq!(detect(&[("CURSOR_AGENT", "1")]), ["cursor"]);
+        assert_eq!(detect(&[("COPILOT_CLI", "true")]), ["copilot"]);
+        assert!(detect(&[("CURSOR_AGENT", ""), ("COPILOT_CLI", "")]).is_empty());
         assert_eq!(
             detect(&[("AI_AGENT", "claude-code_2-1-332_agent")]),
             ["claude"]

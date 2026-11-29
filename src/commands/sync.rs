@@ -61,7 +61,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let _lock = if ctx.dry_run {
         None
     } else {
-        std::fs::create_dir_all(&ctx.state_dir).map_err(sync_io)?;
+        crate::lock::create_private_dir(&ctx.state_dir)?;
         let mut options = std::fs::OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
@@ -143,9 +143,30 @@ fn enrolled(ctx: &Context) -> bool {
         .unwrap_or(false)
 }
 
+/// First pull of a fleet into a machine with no config yet (`sync --remote
+/// <url> --pull` and `join`): creates the repo, pulls `--remote` and verifies
+/// the pulled fleet state like any pull (ADR-0005: the signer must be named
+/// with `--expect-signer` / `--expect-state` or confirmed on a terminal; a
+/// refusal discards what was pulled). Returns the transport report.
+pub(crate) fn join_pull(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    git::init_repo(&ctx.config_dir)?;
+    let (joined, _) = transport(ctx, params, false)?;
+    if !ctx.config_dir.join(crate::manifest::FILE_NAME).exists() {
+        return Err(MusterError::Operational(
+            "the remote has no Muster config yet; run `muster init` on the first machine and `muster sync --push`".into(),
+        ));
+    }
+    Ok(joined)
+}
+
 /// The lock file remains in place: unlinking it would allow a second inode
 /// to be locked while a waiting process still owns the first one.
 fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    // A merge, rebase or cherry-pick the user left unfinished in the config
+    // repo (or an index with conflicts) stops the sync before it commits,
+    // changes the remote, pulls, pushes or applies anything: committing would
+    // conclude the operation and applying would install conflicted files.
+    git::ensure_no_pending_operation(&ctx.config_dir)?;
     // A machine with no config yet can join a fleet with `--remote <url> --pull`:
     // it only fetches the repo. Nothing is applied until it is enrolled, since
     // it cannot read the fleet's secrets before that.
@@ -154,13 +175,7 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         && params.get_bool("pull")
         && !ctx.config_dir.join(crate::manifest::FILE_NAME).exists();
     if joining {
-        git::init_repo(&ctx.config_dir)?;
-        let (joined, _) = transport(ctx, params, false)?;
-        if !ctx.config_dir.join(crate::manifest::FILE_NAME).exists() {
-            return Err(MusterError::Operational(
-                "the remote has no Muster config yet; run `muster init` on the first machine and `muster sync --push`".into(),
-            ));
-        }
+        let joined = join_pull(ctx, params)?;
         return Ok(json!({"joined": true, "applied": false, "transport": joined}));
     }
     Manifest::load(&ctx.config_dir)?;
@@ -205,6 +220,7 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     } else {
         None
     };
+    engine::recover(ctx)?;
     let plan = engine::plan(
         ctx,
         &Options {
@@ -398,6 +414,8 @@ fn transport(
         pulled = match pull_result {
             Pulled::Empty => json!("remote_empty"),
             Pulled::Updated => json!("updated"),
+            // A repo with no commits had no history to replace or back up.
+            Pulled::Joined { .. } if previous.is_none() => json!("joined"),
             Pulled::Joined { backup } => {
                 ctx.diag(Diagnostic::new(
                     Severity::Warning,

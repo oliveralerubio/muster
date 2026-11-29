@@ -6,6 +6,28 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// tiny_http switches to chunked transfer encoding for bodies over 32 KiB.
+fn decode_chunked(raw: &str) -> String {
+    let mut rest = raw.as_bytes();
+    let mut body = Vec::new();
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size line");
+        let size_line = std::str::from_utf8(&rest[..line_end]).unwrap();
+        let size_hex = size_line.split(';').next().unwrap().trim();
+        let size = usize::from_str_radix(size_hex, 16).expect("hex chunk size");
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        body.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+    String::from_utf8(body).expect("UTF-8 body")
+}
+
 struct Ui {
     child: Child,
     token: String,
@@ -100,7 +122,17 @@ impl Ui {
             .unwrap()
             .parse()
             .unwrap();
-        (status, head.to_string(), content.to_string())
+        let chunked = head.lines().any(|line| {
+            line.to_ascii_lowercase()
+                .replace(' ', "")
+                .starts_with("transfer-encoding:chunked")
+        });
+        let content = if chunked {
+            decode_chunked(content)
+        } else {
+            content.to_string()
+        };
+        (status, head.to_string(), content)
     }
 
     fn authorized(&mut self, path: &str) -> (u16, String, String) {
@@ -1921,5 +1953,247 @@ fn secret_value_never_appears_in_schema_history_or_cli_line() {
         let (status, _, text) = ui.request("POST", "/api/secret/add", Some(&cookie), Some(body));
         assert_eq!(status, expected, "{body}");
         assert!(!text.contains("\"v\""));
+    }
+}
+
+#[test]
+fn web_import_agents_route_matches_cli() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let claude = env.home.path().join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(claude.join("CLAUDE.md"), "Be kind.\n").unwrap();
+
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/import/agents",
+        &serde_json::json!({"agent": "claude", "dry_run": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["result"]["instructions"][0]["action"], "add");
+    assert!(!env.config_dir().join("AGENTS.md").exists());
+
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/import/agents",
+        &serde_json::json!({"agent": ["claude"], "confirm": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply["cli"]
+            .as_str()
+            .is_some_and(|cli| cli.contains("muster import agents")),
+        "{reply}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.config_dir().join("AGENTS.md")).unwrap(),
+        "Be kind.\n"
+    );
+}
+
+#[test]
+fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() {
+    // 1. Uninitialized HOME: /api/onboarding returns HTTP 200 with initialized=false
+    //    and requires authentication (401 without session, 405 on POST).
+    let env = support::MusterEnv::new();
+    let mut ui = Ui::start(&env);
+    assert_eq!(ui.request("GET", "/api/onboarding", None, None).0, 401);
+    let cookie = ui.session();
+    assert_eq!(
+        ui.request("POST", "/api/onboarding", Some(&cookie), Some("{}"))
+            .0,
+        405
+    );
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let uninit: Value = serde_json::from_str(&body).expect("onboarding JSON");
+    assert_eq!(uninit["ok"], true, "{uninit}");
+    let r = &uninit["result"];
+    assert_eq!(r["initialized"], false);
+    assert_eq!(r["config_path"], env.config_dir().display().to_string());
+    assert_eq!(r["has_remote"], false);
+    assert!(r["remote_url"].is_null());
+    assert!(r["signer_fingerprint"].is_null());
+    assert_eq!(r["machine_count"], 0);
+    assert_eq!(r["team_mode"], false);
+    assert_eq!(r["has_synced"], false);
+    assert_eq!(r["schedule_enabled"], false);
+    assert_eq!(r["unmanaged_skills_count"], 0);
+    assert_eq!(r["has_agent_config"], false);
+
+    // 2. Freshly initialized solo fleet: initialized=true, machine_count=1,
+    //    signer_fingerprint populated, no remote, no team mode, no agent config yet.
+    let (_, init_out) = env.run_json(&["--format", "json", "--yes", "init"]);
+    let recovery_key = init_out.result()["recovery_key"]
+        .as_str()
+        .expect("init returns recovery key")
+        .to_owned();
+    let signing_key_hex =
+        std::fs::read_to_string(env.path().join(".local/state/muster/signing.key"))
+            .expect("signing key exists")
+            .trim()
+            .to_owned();
+
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let solo: Value = serde_json::from_str(&body).expect("solo onboarding JSON");
+    let r = &solo["result"];
+    assert_eq!(r["initialized"], true);
+    assert_eq!(r["has_remote"], false);
+    assert!(r["remote_url"].is_null());
+    let fp = r["signer_fingerprint"]
+        .as_str()
+        .expect("signer_fingerprint present after init");
+    assert!(fp.starts_with("SHA256:") && fp.len() == 7 + 64, "{fp}");
+    assert_eq!(r["machine_count"], 1);
+    assert_eq!(r["team_mode"], false);
+    assert_eq!(r["has_synced"], false);
+    assert_eq!(r["unmanaged_skills_count"], 0);
+    assert_eq!(r["has_agent_config"], false);
+    assert!(
+        !body.contains(&recovery_key),
+        "recovery key must never leak"
+    );
+    assert!(
+        !body.contains("AGE-SECRET-KEY"),
+        "age secret must never leak"
+    );
+    assert!(
+        !body.contains(&signing_key_hex),
+        "private signing key must never leak"
+    );
+
+    // 3. A failed first sync to a nonexistent remote writes sync-status.json with
+    //    result="error"; /api/onboarding must still report has_synced=false.
+    env.run(&[
+        "--yes",
+        "sync",
+        "--remote",
+        "file:///nonexistent-muster-onboarding-remote-does-not-exist",
+    ])
+    .assert()
+    .failure();
+    assert!(env
+        .path()
+        .join(".local/state/muster/sync-status.json")
+        .is_file());
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let after_failed_sync: Value = serde_json::from_str(&body).expect("failed sync JSON");
+    assert_eq!(after_failed_sync["result"]["has_remote"], true);
+    assert_eq!(
+        after_failed_sync["result"]["has_synced"], false,
+        "failed sync must not mark has_synced true"
+    );
+
+    // Clear the unreachable remote before running a local sync.
+    let status_git = Command::new("git")
+        .args([
+            "-C",
+            env.config_dir().to_str().unwrap(),
+            "remote",
+            "remove",
+            "origin",
+        ])
+        .status()
+        .expect("git remote remove");
+    assert!(status_git.success());
+
+    // 4. Configure a secret, create an unmanaged skill on disk, add AGENTS.md,
+    //    sync locally, configure a remote with credentials, and invite a team member.
+    let secret_sentinel = "onboarding-vault-secret-999";
+    env.run(&["--yes", "secret", "add", "app/token", "--value-stdin"])
+        .write_stdin(secret_sentinel)
+        .assert()
+        .success();
+
+    // Unmanaged skill on disk for Claude.
+    let unmanaged_dir = env.home.path().join(".claude/skills/disk-helper");
+    std::fs::create_dir_all(&unmanaged_dir).unwrap();
+    std::fs::write(
+        unmanaged_dir.join("SKILL.md"),
+        "---\nname: disk-helper\ndescription: helper on disk\n---\nBody\n",
+    )
+    .unwrap();
+
+    // Shared instructions file in config repo.
+    std::fs::write(env.config_dir().join("AGENTS.md"), "# Shared rules\n").unwrap();
+
+    // Run local sync so sync-status.json reports result="ok" and generation 1 exists.
+    env.run(&["--yes", "sync"]).assert().success();
+
+    // Add a remote-helper URL with embedded userinfo and query token.
+    let cred_password = "super-secret-git-token-xyz";
+    let status_git = Command::new("git")
+        .args([
+            "-C",
+            env.config_dir().to_str().unwrap(),
+            "remote",
+            "add",
+            "origin",
+            &format!(
+                "https::https://alice:{cred_password}@example.invalid/org/fleet.git?token=leakme"
+            ),
+        ])
+        .status()
+        .expect("git remote add");
+    assert!(status_git.success());
+
+    // Invite a team member to activate team mode.
+    env.run(&["--yes", "member", "add", "bob"])
+        .assert()
+        .success();
+
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let team: Value = serde_json::from_str(&body).expect("team onboarding JSON");
+    let r = &team["result"];
+    assert_eq!(r["initialized"], true);
+    assert_eq!(r["has_remote"], true);
+    assert_eq!(
+        r["remote_url"],
+        "https::https://example.invalid/org/fleet.git"
+    );
+    assert_eq!(r["team_mode"], true);
+    assert_eq!(r["has_synced"], true);
+    assert_eq!(r["has_agent_config"], true);
+    assert!(
+        r["unmanaged_skills_count"].as_u64().unwrap_or(0) >= 1,
+        "expected unmanaged skill on disk: {r}"
+    );
+    assert!(!body.contains(cred_password), "remote password leaked");
+    assert!(!body.contains("leakme"), "remote query token leaked");
+    assert!(!body.contains(secret_sentinel), "vault secret leaked");
+    assert!(!body.contains(&recovery_key), "recovery key leaked");
+    assert!(!body.contains("AGE-SECRET-KEY"), "age secret key leaked");
+    assert!(!body.contains(&signing_key_hex), "signing key leaked");
+
+    // 5. Verify SCP-like SSH remotes with '@' and ':' in the path and `ssh+git://`
+    //    remotes preserve their exact account/host/path verbatim.
+    for remote in [
+        "git@example.invalid:repo@release.git",
+        "example.invalid:repo@release:tag.git",
+        "ssh+git://git@example.invalid/org/repo.git",
+    ] {
+        let status_git = Command::new("git")
+            .args([
+                "-C",
+                env.config_dir().to_str().unwrap(),
+                "remote",
+                "set-url",
+                "origin",
+                remote,
+            ])
+            .status()
+            .expect("git remote set-url");
+        assert!(status_git.success());
+        let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+        assert_eq!(status, 200, "{body}");
+        let res: Value = serde_json::from_str(&body).expect("ssh onboarding JSON");
+        assert_eq!(res["result"]["remote_url"], remote);
     }
 }
