@@ -67,6 +67,10 @@ pub mod routes {
     pub const WORKSPACE_BILLING_CANCEL: &str = "/v1/workspaces/{ws}/billing/cancel";
     pub const WORKSPACE_BILLING_PLAN: &str = "/v1/workspaces/{ws}/billing/plan";
     pub const BILLING_WEBHOOK: &str = "/v1/billing/webhook";
+    /// `GET`: the workspace's Cloud public key ([`super::AgentKeyResponse`]),
+    /// created on first use. Account token with
+    /// [`super::scopes::WORKSPACES_READ`]; members only.
+    pub const WORKSPACE_AGENT_KEY: &str = "/v1/workspaces/{ws}/agent-key";
 }
 
 // ---------------------------------------------------------------------------
@@ -687,6 +691,18 @@ pub mod scopes {
     pub const WORKSPACES_WRITE: &str = "workspaces:write";
     /// What a CLI login grants (all of the above, nothing else).
     pub const CLI_LOGIN: &[&str] = &[WORKSPACES_READ, DEVICES_LINK];
+}
+
+/// `GET /v1/workspaces/{ws}/agent-key` response (200): the public half of
+/// the age key Cloud holds for the workspace. `muster secret cloud-enable`
+/// adds it to `[cloud] recipient` and to the readers of the marked group, so
+/// Cloud can decrypt that group (and only groups marked this way).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentKeyResponse {
+    /// Workspace UUID the key belongs to.
+    pub workspace: String,
+    /// `age1...` x25519 recipient.
+    pub recipient: String,
 }
 
 /// `POST /v1/device/authorize` body (no authentication).

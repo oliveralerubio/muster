@@ -414,6 +414,14 @@ pub fn governance_content(manifest: &Manifest) -> Value {
     if !manifest.revoked_signing_keys.is_empty() {
         content["revoked_signing_keys"] = json!(sorted(&manifest.revoked_signing_keys));
     }
+    // Omitted when absent, for the same reason.
+    if let Some(cloud) = &manifest.cloud {
+        content["cloud"] = json!({
+            "workspace": cloud.workspace,
+            "recipient": cloud.recipient,
+            "groups": sorted(&cloud.groups),
+        });
+    }
     content
 }
 
@@ -3373,6 +3381,59 @@ mod tests {
             approvals: signed,
         };
         f.seal_as(&f.signer, scratch.path(), vec![ev]);
+        assert!(matches!(f.verify().unwrap(), Verification::Verified { .. }));
+    }
+
+    #[test]
+    fn cloud_reader_is_governance() {
+        let mut f = fixture();
+        let base = governance_digest(&f.manifest).unwrap();
+        f.manifest.cloud = Some(crate::manifest::CloudReader {
+            workspace: "6f1c2a52-8d0e-4b8a-9a43-2f1e8d5c7b10".into(),
+            recipient: "age1cloud".into(),
+            groups: vec!["work".into()],
+        });
+        let marked = governance_digest(&f.manifest).unwrap();
+        assert_ne!(base, marked);
+        f.manifest
+            .cloud
+            .as_mut()
+            .unwrap()
+            .groups
+            .push("more".into());
+        assert_ne!(marked, governance_digest(&f.manifest).unwrap());
+        // Without a signed re-seal, a hand edit of `[cloud]` is refused.
+        let mut f = fixture();
+        f.seal();
+        f.manifest.cloud = Some(crate::manifest::CloudReader {
+            workspace: "6f1c2a52-8d0e-4b8a-9a43-2f1e8d5c7b10".into(),
+            recipient: "age1cloud".into(),
+            groups: vec!["work".into()],
+        });
+        assert!(message(f.verify().unwrap_err()).contains("muster trust resign"));
+    }
+
+    #[test]
+    fn marking_a_group_for_cloud_needs_the_admin_quorum() {
+        let (mut f, k2, _k3) = quorum_fixture();
+        let scratch = tempdir().unwrap();
+        f.manifest.cloud = Some(crate::manifest::CloudReader {
+            workspace: "6f1c2a52-8d0e-4b8a-9a43-2f1e8d5c7b10".into(),
+            recipient: "age1cloud".into(),
+            groups: vec!["ops".into()],
+        });
+        f.seal_as(&f.signer, scratch.path(), vec![]);
+        match f.verify().unwrap() {
+            Verification::Pending {
+                received: 1,
+                required: 2,
+                ..
+            } => {}
+            other => panic!("cloud reader accepted with one admin signature: {other:?}"),
+        }
+        let mut state = FleetState::load(&f.config).unwrap().unwrap();
+        state.add_cosignature(&k2).unwrap();
+        state.save(&f.config).unwrap();
         assert!(matches!(f.verify().unwrap(), Verification::Verified { .. }));
     }
 

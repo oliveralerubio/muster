@@ -93,6 +93,42 @@ Logout attempts remote account-token revocation and reports `server_revoked`.
 It removes the local login even if the service is unreachable. It does not
 revoke fleet keys or cancel billing.
 
+## Let agents connected to Cloud use a secret
+
+By default Cloud cannot decrypt any secret. To let agents that connect to your
+workspace's hosted MCP server use a secret, an admin marks it:
+
+```sh
+muster secret cloud-enable native://work/api
+```
+
+The command reads the workspace's Cloud public key (`GET
+/v1/workspaces/{ws}/agent-key` with your login), adds it to `[cloud]` in
+`muster.toml` and re-encrypts the secret's group for it. A vault group is one
+ciphertext, so Cloud can then decrypt every secret in that group; the
+confirmation lists them. For those secrets you give up the promise that Cloud
+cannot read your secrets. Agents still only receive what `[secrets."<ref>"]
+allow` grants them, and they never see the value.
+
+```toml
+[cloud]
+workspace = "6f1c2a52-8d0e-4b8a-9a43-2f1e8d5c7b10"
+recipient = "age1..."
+groups = ["work"]
+```
+
+`[cloud]` is signed governance: under `[team] required_approvals = 2` the change
+stays pending until a second admin co-signs. `muster secret list` shows
+`cloud: true` for every secret Cloud can decrypt. Only `native://` secrets can
+be marked; keep secrets Cloud must never read in a group that is not marked.
+
+```sh
+muster secret cloud-disable native://work/api
+```
+
+re-encrypts the group without the Cloud key. Cloud could read the earlier
+values, so rotate them.
+
 ## Export a verified copy and leave Cloud
 
 `muster cloud export` downloads the workspace's complete Git bundle with your

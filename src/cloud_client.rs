@@ -584,3 +584,49 @@ pub fn reject_proposal(
     serde_json::from_slice(&response)
         .map_err(|_| MusterError::Operational("invalid proposal resolution response".into()))
 }
+
+/// The workspace's Cloud public key (`GET /v1/workspaces/{ws}/agent-key`),
+/// read with the account session. The answer must name the same workspace
+/// and be a valid age recipient; any other answer is an error.
+pub fn fetch_agent_key(
+    account: &CloudAccount,
+    workspace: &str,
+) -> Result<crate::cloud_protocol::AgentKeyResponse, MusterError> {
+    let unavailable = |why: &str| {
+        MusterError::Operational(format!(
+            "cannot read the workspace's Cloud key: {why}; check `muster cloud status` and \
+             `muster cloud login`"
+        ))
+    };
+    let agent: ureq::Agent = ureq::config::Config::builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
+    let path = crate::cloud_protocol::routes::WORKSPACE_AGENT_KEY.replace("{ws}", workspace);
+    let mut response = send_with_rate_limit(true, || {
+        agent
+            .get(format!("{}{path}", account.endpoint))
+            .header("Authorization", format!("Bearer {}", account.token()))
+            .call()
+            .map_err(|_| unavailable("Cloud is unreachable"))
+    })?;
+    let status = response.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err(unavailable("the Cloud login is missing or expired"));
+    }
+    if !response.status().is_success() {
+        return Err(unavailable(&format!("Cloud answered HTTP {status}")));
+    }
+    let key: crate::cloud_protocol::AgentKeyResponse = response
+        .body_mut()
+        .read_json()
+        .map_err(|_| unavailable("malformed answer"))?;
+    if key.workspace != workspace || key.recipient.parse::<age::x25519::Recipient>().is_err() {
+        return Err(MusterError::Security(
+            "Cloud answered with a key for another workspace or an invalid recipient".into(),
+        ));
+    }
+    Ok(key)
+}

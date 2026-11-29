@@ -18,6 +18,7 @@ use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
 use crate::secrets::{is_name, is_reference, Scheme, SecretRef, SecretValue};
+use crate::team;
 use crate::vault::Vault;
 
 pub const ADD: CommandSpec = CommandSpec {
@@ -326,6 +327,39 @@ pub const ALLOW: CommandSpec = CommandSpec {
     ],
     mutating: true,
     handler: allow,
+};
+
+const CLOUD_REFERENCE: ParamSpec = ParamSpec {
+    name: "reference",
+    about:
+        "Secret reference in the native vault (e.g. native://work/api); its whole group is marked",
+    kind: ParamKind::String,
+    required: true,
+    positional: true,
+};
+
+pub const CLOUD_ENABLE: CommandSpec = CommandSpec {
+    name: "secret.cloud-enable",
+    about: "Let Muster Cloud decrypt a secret's group so agents connected to Cloud can use it",
+    params: &[
+        CLOUD_REFERENCE,
+        team::RECOVERY_KEY_PARAM,
+        team::RECOVERY_KEY_STDIN_PARAM,
+    ],
+    mutating: true,
+    handler: cloud_enable,
+};
+
+pub const CLOUD_DISABLE: CommandSpec = CommandSpec {
+    name: "secret.cloud-disable",
+    about: "Stop Muster Cloud from decrypting a secret's group (re-encrypts it without Cloud)",
+    params: &[
+        CLOUD_REFERENCE,
+        team::RECOVERY_KEY_PARAM,
+        team::RECOVERY_KEY_STDIN_PARAM,
+    ],
+    mutating: true,
+    handler: cloud_disable,
 };
 
 /// The four distinguishable states of a secret's access policy. They are not
@@ -729,6 +763,8 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
                 "created_by": meta.created_by,
                 "updated_by": meta.updated_by,
                 "readers": readers(&manifest, &meta.recipients),
+                // Usable from Muster Cloud: its group is in `[cloud] groups`.
+                "cloud": manifest.as_ref().is_some_and(|m| m.cloud_reads(&group)),
             }));
         }
     }
@@ -736,6 +772,206 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         return Ok(Value::String(format_list_text(&secrets)));
     }
     Ok(Value::Array(secrets))
+}
+
+/// The vault group of a `native://<group>/<name>` reference marked for Cloud.
+fn cloud_group(params: &Params) -> Result<String, MusterError> {
+    let reference = required(params, "reference")?;
+    let usage = || {
+        MusterError::Usage(format!(
+            "only native:// secrets can be marked for Muster Cloud (got '{reference}'); other \
+             providers resolve on your machines, which Cloud cannot reach"
+        ))
+    };
+    let parsed = SecretRef::parse(reference).map_err(|_| usage())?;
+    if parsed.scheme() != Scheme::Native {
+        return Err(usage());
+    }
+    let (group, _) = reference
+        .strip_prefix("native://")
+        .and_then(|rest| rest.split_once('/'))
+        .ok_or_else(usage)?;
+    Ok(group.to_owned())
+}
+
+/// References of every secret in vault group `group`.
+fn group_references(vault: &Vault, group: &str) -> Result<Vec<String>, MusterError> {
+    Ok(vault
+        .list(group)?
+        .into_iter()
+        .map(|meta| format!("native://{group}/{}", meta.name))
+        .collect())
+}
+
+/// Applies the `[cloud]` change from `before` to `manifest`: re-encrypts the
+/// affected groups and commits, like `muster group grant`.
+fn apply_cloud_change(
+    ctx: &mut Context,
+    params: &Params,
+    actor: &team::Actor,
+    before: &Manifest,
+    manifest: &Manifest,
+    summary: &str,
+) -> Result<Vec<String>, MusterError> {
+    let identity = team::unlock(ctx, params, manifest)?;
+    let mut vault = Vault::open(&ctx.config_dir)?;
+    let changes = team::pending_rekeys(ctx, &vault, before, manifest)?;
+    team::check_can_rekey(&vault, &changes, &identity)?;
+    if ctx.dry_run {
+        return Ok(changes.into_iter().map(|(g, _)| g).collect());
+    }
+    manifest.save(&ctx.config_dir)?;
+    let groups = team::rekey(&mut vault, &changes, &identity)?;
+    team::commit(ctx, actor, summary)?;
+    Ok(groups)
+}
+
+/// `muster secret cloud-enable <ref>`: Cloud becomes a declared reader of the
+/// secret's group (`[cloud] groups`), with the workspace key fetched from the
+/// linked workspace. An existing `[cloud]` key is never replaced.
+fn cloud_enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    let group = cloud_group(params)?;
+    let mut before = Manifest::load(&ctx.config_dir)?;
+    let actor = team::admin(&before, &ctx.state_dir)?;
+    let vault = Vault::open(&ctx.config_dir)?;
+    let secrets = group_references(&vault, &group)?;
+    if secrets.is_empty() {
+        return Err(MusterError::Usage(format!(
+            "group '{group}' has no secrets in the native vault"
+        )));
+    }
+    let link = crate::cloud_client::CloudLink::load(&ctx.state_dir)?.ok_or_else(|| {
+        MusterError::Operational(
+            "this machine is not linked to a Muster Cloud workspace; run `muster cloud link`"
+                .into(),
+        )
+    })?;
+    let account = crate::cloud_client::CloudAccount::load(&ctx.state_dir)?;
+    if let Some(cloud) = &before.cloud {
+        if cloud.workspace != link.workspace {
+            return Err(MusterError::Security(format!(
+                "muster.toml already names Cloud workspace {} but this machine is linked to {}; \
+                 one fleet has one Cloud reader",
+                cloud.workspace, link.workspace
+            )));
+        }
+    }
+    let key = crate::cloud_client::fetch_agent_key(&account, &link.workspace)?;
+    if let Some(cloud) = &before.cloud {
+        if cloud.recipient != key.recipient {
+            return Err(MusterError::Security(format!(
+                "Cloud answered with a different recipient ({}) than the one muster.toml \
+                 declares for workspace {} ({}); refusing to swap the Cloud key",
+                key.recipient, cloud.workspace, cloud.recipient
+            )));
+        }
+    }
+    if before.cloud_reads(&group) {
+        return Ok(json!({
+            "group": group,
+            "workspace": link.workspace,
+            "recipient": key.recipient,
+            "secrets": secrets,
+            "changed": false,
+            "reencrypted_groups": [],
+        }));
+    }
+    team::materialize(&mut before);
+    let mut manifest = before.clone();
+    let cloud = manifest
+        .cloud
+        .get_or_insert_with(|| crate::manifest::CloudReader {
+            workspace: link.workspace.clone(),
+            recipient: key.recipient.clone(),
+            groups: Vec::new(),
+        });
+    cloud.groups.push(group.clone());
+    cloud.groups.sort();
+    ctx.confirm(&format!(
+        "Muster Cloud will be able to decrypt EVERY secret in group '{group}': {}. For these \
+         secrets you give up \"Cloud cannot read your secrets\"; agents that muster.toml allows \
+         will be able to use them through Cloud. Mark group '{group}' for Cloud?",
+        secrets.join(", ")
+    ))?;
+    let groups = apply_cloud_change(
+        ctx,
+        params,
+        &actor,
+        &before,
+        &manifest,
+        &format!("feat(cloud): let Muster Cloud read group {group}"),
+    )?;
+    if !ctx.dry_run {
+        crate::audit::record(&ctx.state_dir, "secret.cloud-enable", &group)?;
+    }
+    Ok(json!({
+        "group": group,
+        "workspace": link.workspace,
+        "recipient": key.recipient,
+        "secrets": secrets,
+        "changed": true,
+        "reencrypted_groups": groups,
+    }))
+}
+
+/// `muster secret cloud-disable <ref>`: removes the secret's group from
+/// `[cloud] groups` (dropping `[cloud]` when none is left) and re-encrypts it
+/// without the Cloud key. Values Cloud already read stay exposed: rotate them.
+fn cloud_disable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    let group = cloud_group(params)?;
+    let mut before = Manifest::load(&ctx.config_dir)?;
+    let actor = team::admin(&before, &ctx.state_dir)?;
+    let vault = Vault::open(&ctx.config_dir)?;
+    let secrets = group_references(&vault, &group)?;
+    let advice = format!(
+        "Rotate every secret of group '{group}' (`muster secret rotate {group}/<name>`): \
+         Muster Cloud could decrypt their previous values."
+    );
+    if !before.cloud_reads(&group) {
+        return Ok(json!({
+            "group": group,
+            "secrets": secrets,
+            "changed": false,
+            "reencrypted_groups": [],
+            "advice": Value::Null,
+        }));
+    }
+    team::materialize(&mut before);
+    let mut manifest = before.clone();
+    if let Some(cloud) = manifest.cloud.as_mut() {
+        cloud.groups.retain(|g| g != &group);
+        if cloud.groups.is_empty() {
+            manifest.cloud = None;
+        }
+    }
+    ctx.confirm(&format!(
+        "Re-encrypt group '{group}' without Muster Cloud? Agents connected to Cloud lose access \
+         to {}.",
+        secrets.join(", ")
+    ))?;
+    let groups = apply_cloud_change(
+        ctx,
+        params,
+        &actor,
+        &before,
+        &manifest,
+        &format!("feat(cloud): stop Muster Cloud reading group {group}"),
+    )?;
+    if !ctx.dry_run {
+        crate::audit::record(&ctx.state_dir, "secret.cloud-disable", &group)?;
+        ctx.diag(Diagnostic::new(
+            Severity::Warning,
+            "rotate_after_cloud_disable",
+            &advice,
+        ));
+    }
+    Ok(json!({
+        "group": group,
+        "secrets": secrets,
+        "changed": true,
+        "reencrypted_groups": groups,
+        "advice": advice,
+    }))
 }
 
 fn format_list_text(secrets: &[Value]) -> String {
@@ -768,8 +1004,13 @@ fn format_list_text(secrets: &[Value]) -> String {
         } else {
             String::new()
         };
+        let cloud = if s["cloud"] == Value::Bool(true) {
+            "\n  usable from Muster Cloud (Cloud can decrypt its group)"
+        } else {
+            ""
+        };
         text.push_str(&format!(
-            "{}  {}  (updated {} by {})\n  {access}{approval}\n",
+            "{}  {}  (updated {} by {})\n  {access}{approval}{cloud}\n",
             s["reference"].as_str().unwrap_or_default(),
             s["readers"]
                 .as_array()
