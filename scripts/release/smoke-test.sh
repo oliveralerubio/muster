@@ -77,9 +77,16 @@ if [ "$#" -gt 0 ]; then
         printf 'ok   - static: no program interpreter\n'
     fi
     for image in "$@"; do
+        # Pull first, with retries: a pull writes progress to stderr, which
+        # must not count as output of muster.
+        for attempt in 1 2 3; do
+            docker pull -q "$image" >/dev/null && break
+            [ "$attempt" = 3 ] && die "cannot pull $image"
+            sleep $((attempt * 5))
+        done
         check_version "$image --version" \
-            docker run --rm -v "$bin:/muster:ro" "$image" /muster --version
+            docker run --rm --pull=never -v "$bin:/muster:ro" "$image" /muster --version
         check_exit "$image --format json schema" \
-            docker run --rm -v "$bin:/muster:ro" "$image" /muster --format json schema
+            docker run --rm --pull=never -v "$bin:/muster:ro" "$image" /muster --format json schema
     done
 fi
