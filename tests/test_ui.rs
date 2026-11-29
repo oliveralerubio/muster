@@ -6,6 +6,28 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+/// tiny_http switches to chunked transfer encoding for bodies over 32 KiB.
+fn decode_chunked(raw: &str) -> String {
+    let mut rest = raw.as_bytes();
+    let mut body = Vec::new();
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .expect("chunk size line");
+        let size_line = std::str::from_utf8(&rest[..line_end]).unwrap();
+        let size_hex = size_line.split(';').next().unwrap().trim();
+        let size = usize::from_str_radix(size_hex, 16).expect("hex chunk size");
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        body.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+    String::from_utf8(body).expect("UTF-8 body")
+}
+
 struct Ui {
     child: Child,
     token: String,
@@ -100,7 +122,17 @@ impl Ui {
             .unwrap()
             .parse()
             .unwrap();
-        (status, head.to_string(), content.to_string())
+        let chunked = head.lines().any(|line| {
+            line.to_ascii_lowercase()
+                .replace(' ', "")
+                .starts_with("transfer-encoding:chunked")
+        });
+        let content = if chunked {
+            decode_chunked(content)
+        } else {
+            content.to_string()
+        };
+        (status, head.to_string(), content)
     }
 
     fn authorized(&mut self, path: &str) -> (u16, String, String) {

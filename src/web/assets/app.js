@@ -973,7 +973,7 @@ const views = {
       await act("Add or replace this AI provider?", "provider/add", body, submit);
     });
 
-    const agentList = ["claude", "codex", "opencode", "pi", "hermes", "antigravity"];
+    const agentList = ["claude", "codex", "opencode", "pi", "hermes", "antigravity", "cursor", "copilot"];
     const useProv = selectInput("Provider", providers.map((p) => p.id));
     const useAgent = selectInput("Agent", agentList);
     const useForm = el("div", { class: "skill-form" },

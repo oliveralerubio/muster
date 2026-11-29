@@ -303,6 +303,8 @@ pub fn client_agent(name: &str) -> Option<&'static str> {
         "codex" => Some("codex"),
         "opencode" => Some("opencode"),
         "antigravity" | "agy" => Some("antigravity"),
+        "cursor" | "cursor-ide" | "cursor-agent" => Some("cursor"),
+        "copilot" | "github-copilot" | "gh-copilot" => Some("copilot"),
         _ => None,
     }
 }
@@ -465,5 +467,15 @@ mod client_identity_security_tests {
         assert_eq!(client_agent("claude-code"), Some("claude"));
         assert_eq!(client_agent("not-claude-code"), None);
         assert_eq!(client_agent("codex-impersonator"), None);
+    }
+
+    #[test]
+    fn cursor_and_copilot_client_names_resolve_to_their_adapter_ids() {
+        for name in ["Cursor", "cursor-ide", "cursor-agent"] {
+            assert_eq!(client_agent(name), Some("cursor"));
+        }
+        for name in ["Copilot", "github-copilot", "gh-copilot"] {
+            assert_eq!(client_agent(name), Some("copilot"));
+        }
     }
 }
