@@ -68,7 +68,8 @@ include = ["pdf"]                          # optional: only these skills
 |---|---|
 | `muster skill list` | List every skill with origin, version, last update and status. Offline. |
 | `muster skill add <name> [--description <text>]` | Scaffold an own skill at `skills/<name>/SKILL.md`. |
-| `muster skill add --url <git-url> [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to a Git repository of skills and vendor them. |
+| `muster skill add <owner>/<repo>[@<skill>] [--list] [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to a GitHub repository of skills (or preview available skills with `--list`). Auto-discovers root subdirs, `skills/`, `.agents/skills/`, `.claude/skills/`, and single-skill root `SKILL.md` when `--path` is omitted, and defaults source IDs to `<owner>-<repo>`. |
+| `muster skill add --url <git-url> [--list] [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to any Git repository URL (HTTPS, SSH, or `file://`) or preview it with `--list`. |
 | `muster skill import <name> [--adapter <id>]` / `--all` | Bring skills installed directly in an agent's skills folder (not managed by Muster) under Muster. When `~/.agents/.skill-lock.json` (written by `npx skills`) says which repository a skill came from, it is subscribed to that repository so it keeps receiving updates (the result reports `replaced_local_copy` when your copy differed from upstream); otherwise it is copied in as an own skill. `--all` imports every importable one in a single commit. The original folder is left untouched; `skill list` shows these under `unmanaged`, with their `source`. |
 | `muster skill auto-update on\|off` | Let `muster sync` (including a scheduled one) apply upstream updates of subscribed skills unattended. See below. |
 | `muster skill pin <name>` | Record the reviewed files of an own skill in `skills.lock` after editing. |

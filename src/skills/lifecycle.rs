@@ -27,6 +27,7 @@ use super::{
 pub struct UpstreamSkill {
     pub files: BTreeMap<String, String>,
     pub hash: String,
+    pub description: Option<String>,
     pub version: Option<String>,
     pub deprecated: Option<String>,
 }
@@ -41,25 +42,62 @@ impl UpstreamSkill {
     }
 }
 
-/// Read skill `name` from `checkout`. `Ok(None)` when upstream no longer has it
-/// (no `SKILL.md`).
+/// Read skill `name` from `checkout`. Supports both standard `<root>/<name>/SKILL.md`
+/// layouts and single-skill repositories where `SKILL.md` sits directly at `<root>`
+/// with matching frontmatter `name`. Returns `Ok(None)` when upstream no longer has it.
 pub fn read_upstream(
     checkout: &Checkout,
     remote: &SkillRemote,
     name: &str,
 ) -> Result<Option<UpstreamSkill>, MusterError> {
-    let dir = checkout.contained_skills_root(remote)?.join(name);
-    let Ok(skill_md) = std::fs::read_to_string(dir.join("SKILL.md")) else {
+    let root = checkout.contained_skills_root(remote)?;
+    let valid_single_component = !name.is_empty()
+        && !name.contains(['/', '\\'])
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !valid_single_component {
         return Ok(None);
-    };
-    let meta = parse_frontmatter(&skill_md).unwrap_or_default();
-    let files = read_skill_files(&dir)?;
-    Ok(Some(UpstreamSkill {
-        hash: content_hash(&files),
-        files,
-        version: meta.version,
-        deprecated: meta.deprecated,
-    }))
+    }
+
+    let child_dir = root.join(name);
+    if std::fs::symlink_metadata(&child_dir).is_ok_and(|m| m.file_type().is_dir())
+        && std::fs::symlink_metadata(child_dir.join("SKILL.md"))
+            .is_ok_and(|m| m.file_type().is_file())
+    {
+        if let Ok(skill_md) = std::fs::read_to_string(child_dir.join("SKILL.md")) {
+            let meta = parse_frontmatter(&skill_md).unwrap_or_default();
+            let files = read_skill_files(&child_dir)?;
+            return Ok(Some(UpstreamSkill {
+                hash: content_hash(&files),
+                files,
+                description: meta.description,
+                version: meta.version,
+                deprecated: meta.deprecated,
+            }));
+        }
+    }
+
+    // Single-skill directory: `SKILL.md` directly inside `root` whose frontmatter `name` matches.
+    let root_md = root.join("SKILL.md");
+    if std::fs::symlink_metadata(&root_md).is_ok_and(|m| m.file_type().is_file()) {
+        if let Ok(skill_md) = std::fs::read_to_string(&root_md) {
+            if let Some(meta) = parse_frontmatter(&skill_md) {
+                if meta.name.as_deref() == Some(name) && validate_skill_name(name).is_ok() {
+                    let files = read_skill_files(&root)?;
+                    return Ok(Some(UpstreamSkill {
+                        hash: content_hash(&files),
+                        files,
+                        description: meta.description,
+                        version: meta.version,
+                        deprecated: meta.deprecated,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 /// The declared upstream sources of a manifest.
