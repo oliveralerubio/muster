@@ -6,8 +6,8 @@ use std::sync::Mutex;
 
 use muster::broker::{
     Approval, ApprovalStore, AuditSink, Broker, BrokerError, CredentialResolver, FetchEvent,
-    FetchRequest, IdentityStatus, IdentityStore, Inbound, Limits, Outbound, PolicyStore,
-    Transport, TransportError,
+    FetchRequest, IdentityStatus, IdentityStore, Inbound, Limits, Outbound, PolicyStore, Transport,
+    TransportError,
 };
 use muster::errors::MusterError;
 use muster::manifest::{Manifest, SecretPolicy};
@@ -162,7 +162,10 @@ fn secret_fetch_runs_on_in_memory_stores() {
 
     // The github catalog entry: api.github.com, bearer header, no hosts written.
     let response = broker
-        .fetch("claude-web", request("native://app/gh", "https://api.github.com/user"))
+        .fetch(
+            "claude-web",
+            request("native://app/gh", "https://api.github.com/user"),
+        )
         .expect("allowed");
     assert_eq!(response.status, 200);
     assert!(!response.body.contains(TOKEN), "{}", response.body);
@@ -181,7 +184,10 @@ fn secret_fetch_runs_on_in_memory_stores() {
     broker
         .fetch(
             "claude-web",
-            request("native://app/conn", "https://www.googleapis.com/drive/v3/files"),
+            request(
+                "native://app/conn",
+                "https://www.googleapis.com/drive/v3/files",
+            ),
         )
         .expect("connection credential");
     let sent = net.0.lock().unwrap().last().cloned().unwrap();
@@ -195,7 +201,11 @@ fn secret_fetch_runs_on_in_memory_stores() {
         let err = broker
             .fetch(agent, request(reference, url))
             .expect_err("denied");
-        assert_eq!(net.0.lock().unwrap().len(), before, "nothing sent for {url}");
+        assert_eq!(
+            net.0.lock().unwrap().len(),
+            before,
+            "nothing sent for {url}"
+        );
         assert!(!err.message.contains(TOKEN));
         err
     };
@@ -204,7 +214,12 @@ fn secret_fetch_runs_on_in_memory_stores() {
         "fetch_host_not_allowed"
     );
     assert_eq!(
-        denied("revoked-bot", "native://app/gh", "https://api.github.com/user").code,
+        denied(
+            "revoked-bot",
+            "native://app/gh",
+            "https://api.github.com/user"
+        )
+        .code,
         "identity_revoked"
     );
     assert_eq!(
@@ -212,10 +227,19 @@ fn secret_fetch_runs_on_in_memory_stores() {
         "identity_unknown"
     );
     assert_eq!(
-        denied("claude-web", "native://app/gh", "https://169.254.169.254/latest").code,
+        denied(
+            "claude-web",
+            "native://app/gh",
+            "https://169.254.169.254/latest"
+        )
+        .code,
         "fetch_host_not_allowed"
     );
-    let pending = denied("claude-web", "native://app/each", "https://api.github.com/user");
+    let pending = denied(
+        "claude-web",
+        "native://app/each",
+        "https://api.github.com/user",
+    );
     assert_eq!(pending.code, "secret_approval_required");
     assert_eq!(pending.request_id.as_deref(), Some("req-in-memory-1"));
     approvals
@@ -225,7 +249,10 @@ fn secret_fetch_runs_on_in_memory_stores() {
         .push(("native://app/each".into(), "claude-web".into()));
     // Approved: the vault has no value for it, which is a plain failure.
     let missing = broker
-        .fetch("claude-web", request("native://app/each", "https://api.github.com/user"))
+        .fetch(
+            "claude-web",
+            request("native://app/each", "https://api.github.com/user"),
+        )
         .expect_err("no credential");
     assert_eq!(missing.code, "secret_not_found");
 

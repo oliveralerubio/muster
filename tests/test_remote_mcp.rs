@@ -48,8 +48,16 @@ fn b64(bytes: &[u8]) -> String {
             | u32::from(*c.get(2).unwrap_or(&0));
         out.push(T[(n >> 18) as usize & 63] as char);
         out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -180,8 +188,15 @@ fn add_identity(env: &MusterEnv, id: &str) -> String {
         "--label",
         "Test identity",
     ]);
-    assert!(out.status.success(), "remote-agent add {id}: {}", envelope.raw);
-    let token = envelope.result()["token"].as_str().expect("token").to_owned();
+    assert!(
+        out.status.success(),
+        "remote-agent add {id}: {}",
+        envelope.raw
+    );
+    let token = envelope.result()["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
     assert!(token.len() >= 32, "token too short: {token}");
     token
 }
@@ -371,10 +386,17 @@ impl Modern<'_> {
     }
 
     fn tool(&self, name: &str, arguments: Value) -> (bool, String) {
-        let reply = self.call(7, "tools/call", json!({"name": name, "arguments": arguments}));
+        let reply = self.call(
+            7,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
         assert_eq!(reply.status, 200, "tools/call {name}: {}", reply.raw);
         let result = &reply.body["result"];
-        let text = result["content"][0]["text"].as_str().unwrap_or("").to_owned();
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
         (result["isError"] == true, text)
     }
 
@@ -480,7 +502,10 @@ fn http_server_requires_a_bearer_token_and_serves_both_protocol_eras() {
     }
     .call(1, "tools/list", json!({}));
     assert_eq!(anonymous.status, 401, "{}", anonymous.raw);
-    let challenge = anonymous.headers.get("www-authenticate").expect("challenge");
+    let challenge = anonymous
+        .headers
+        .get("www-authenticate")
+        .expect("challenge");
     assert!(challenge.starts_with("Bearer"), "{challenge}");
 
     // A wrong token: 401 with error="invalid_token".
@@ -499,7 +524,9 @@ fn http_server_requires_a_bearer_token_and_serves_both_protocol_eras() {
     };
     let discover = modern.call(1, "server/discover", json!({}));
     assert_eq!(discover.status, 200, "{}", discover.raw);
-    let versions = discover.body["result"]["supportedVersions"].as_array().unwrap();
+    let versions = discover.body["result"]["supportedVersions"]
+        .as_array()
+        .unwrap();
     assert!(versions.contains(&json!(MODERN)), "{versions:?}");
     assert!(versions.contains(&json!(LEGACY)), "{versions:?}");
     assert!(discover.headers.get("mcp-session-id").is_none());
@@ -511,8 +538,16 @@ fn http_server_requires_a_bearer_token_and_serves_both_protocol_eras() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    for expected in ["status", "secret_reveal", "secret_list_meta", "secret_fetch"] {
-        assert!(names.contains(&expected), "{expected} missing from {names:?}");
+    for expected in [
+        "status",
+        "secret_reveal",
+        "secret_list_meta",
+        "secret_fetch",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
     }
     let fetch_tool = &list.body["result"]["tools"]
         .as_array()
@@ -523,7 +558,10 @@ fn http_server_requires_a_bearer_token_and_serves_both_protocol_eras() {
     for key in ["reference", "method", "url", "header", "body"] {
         assert!(fetch_tool.get(key).is_some(), "secret_fetch lacks {key}");
     }
-    assert!(fetch_tool.get("agent").is_none(), "agent is never an argument");
+    assert!(
+        fetch_tool.get("agent").is_none(),
+        "agent is never an argument"
+    );
 
     // Unsupported version: 400 with the modern error listing what is supported.
     let mut bad = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {"_meta": {
@@ -562,7 +600,10 @@ fn http_server_requires_a_bearer_token_and_serves_both_protocol_eras() {
     let init = legacy.initialize();
     assert_eq!(init.status, 200, "{}", init.raw);
     assert_eq!(init.body["result"]["protocolVersion"], LEGACY);
-    assert!(legacy.session.is_some(), "legacy initialize mints a session");
+    assert!(
+        legacy.session.is_some(),
+        "legacy initialize mints a session"
+    );
     let listed = legacy.call(2, "tools/list", json!({}));
     assert_eq!(listed.status, 200, "{}", listed.raw);
     assert!(listed.raw.contains("secret_fetch"));
@@ -679,7 +720,10 @@ fn secret_fetch_injects_the_credential_and_scrubs_every_echo() {
     }));
     assert!(!is_error, "{text}");
     assert_eq!(envelope["result"]["status"], 200);
-    assert!(envelope["result"]["url"].as_str().unwrap().ends_with("/echo"));
+    assert!(envelope["result"]["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/echo"));
     assert_no_value(&text);
 }
 
@@ -770,7 +814,11 @@ hosts = ["127.0.0.1"]
         assert_no_value(&text);
     }
     // None of the refused requests reached the upstream.
-    assert_eq!(f.upstream.seen().len(), before, "refused requests were sent");
+    assert_eq!(
+        f.upstream.seen().len(),
+        before,
+        "refused requests were sent"
+    );
 
     // A redirect to another domain is not followed with the credential.
     let (is_error, envelope, text) = web.fetch(json!({
@@ -779,15 +827,21 @@ hosts = ["127.0.0.1"]
     }));
     assert!(is_error, "{text}");
     assert!(
-        diag_codes(&envelope).iter().any(|c| c == "fetch_redirect_refused"),
+        diag_codes(&envelope)
+            .iter()
+            .any(|c| c == "fetch_redirect_refused"),
         "{text}"
     );
-    assert!(text.contains(&format!("localhost:{port}")), "names the target: {text}");
+    assert!(
+        text.contains(&format!("localhost:{port}")),
+        "names the target: {text}"
+    );
     assert_no_value(&text);
     let seen = f.upstream.seen();
     assert!(
-        seen.iter().all(|s| s.headers.get("host").map(String::as_str)
-            != Some(&format!("localhost:{port}"))),
+        seen.iter().all(
+            |s| s.headers.get("host").map(String::as_str) != Some(&format!("localhost:{port}"))
+        ),
         "the redirect target was contacted: {seen:?}"
     );
 }
@@ -851,14 +905,20 @@ private_network = true
 
     let (is_error, envelope, text) = web.fetch(args.clone());
     assert!(is_error, "{text}");
-    assert!(diag_codes(&envelope).contains(&"secret_approval_required".into()), "{text}");
+    assert!(
+        diag_codes(&envelope).contains(&"secret_approval_required".into()),
+        "{text}"
+    );
     let (_, requests) = f.env.run_json(&["secret", "requests", "--format", "json"]);
     let pending = requests.result().as_array().unwrap();
     assert_eq!(pending.len(), 1, "{}", requests.raw);
     assert_eq!(pending[0]["agent"], "claude-web");
     assert_eq!(pending[0]["source"], "mcp");
     let request_id = pending[0]["id"].as_str().unwrap().to_owned();
-    assert!(text.contains(&request_id), "the agent is told the request id: {text}");
+    assert!(
+        text.contains(&request_id),
+        "the agent is told the request id: {text}"
+    );
     assert_eq!(f.upstream.seen().len(), 0);
 
     approve_from_terminal(&f.env, &request_id);
@@ -871,7 +931,10 @@ private_network = true
     std::thread::sleep(Duration::from_secs(4));
     let (is_error, envelope, text) = web.fetch(args);
     assert!(is_error, "an expired lease asks again: {text}");
-    assert!(diag_codes(&envelope).contains(&"secret_approval_required".into()), "{text}");
+    assert!(
+        diag_codes(&envelope).contains(&"secret_approval_required".into()),
+        "{text}"
+    );
     assert_eq!(f.upstream.seen().len(), 1);
 }
 
@@ -897,17 +960,29 @@ fn revoking_an_identity_cuts_its_next_request_without_a_restart() {
     };
     legacy.initialize();
 
-    let (out, envelope) =
-        f.env.run_json(&["--format", "json", "--yes", "remote-agent", "revoke", "claude-web"]);
+    let (out, envelope) = f.env.run_json(&[
+        "--format",
+        "json",
+        "--yes",
+        "remote-agent",
+        "revoke",
+        "claude-web",
+    ]);
     assert!(out.status.success(), "{}", envelope.raw);
 
     let after = web.call(3, "tools/list", json!({}));
     assert_eq!(after.status, 401, "{}", after.raw);
     assert!(after.headers["www-authenticate"].contains("invalid_token"));
     let session = legacy.call(4, "tools/list", json!({}));
-    assert_eq!(session.status, 401, "an open session is cut too: {}", session.raw);
+    assert_eq!(
+        session.status, 401,
+        "an open session is cut too: {}",
+        session.raw
+    );
 
-    let (_, list) = f.env.run_json(&["--format", "json", "remote-agent", "list"]);
+    let (_, list) = f
+        .env
+        .run_json(&["--format", "json", "remote-agent", "list"]);
     let entry = list.result()["agents"]
         .as_array()
         .unwrap()
@@ -938,23 +1013,42 @@ fn secret_reveal_over_http_needs_the_reveal_list_and_the_allow_list() {
         url: &server.base,
         token: Some(&f.web),
     };
-    let (is_error, text) = web.tool("secret_reveal", json!({"reference": "native://app/upstream"}));
+    let (is_error, text) = web.tool(
+        "secret_reveal",
+        json!({"reference": "native://app/upstream"}),
+    );
     assert!(is_error, "not on the reveal list: {text}");
     assert!(!text.contains(VALUE));
 
-    append_manifest(&f.env, "[mcp_server]\nreveal = [\"native://app/upstream\"]\n");
+    let (out, envelope) = f.env.run_json(&[
+        "--format",
+        "json",
+        "--yes",
+        "mcp-server",
+        "reveal",
+        "native://app/upstream",
+    ]);
+    assert!(out.status.success(), "{}", envelope.raw);
     let other = Modern {
         url: &server.base,
         token: Some(&f.other),
     };
-    let (is_error, text) =
-        other.tool("secret_reveal", json!({"reference": "native://app/upstream"}));
+    let (is_error, text) = other.tool(
+        "secret_reveal",
+        json!({"reference": "native://app/upstream"}),
+    );
     assert!(is_error, "listed but not allowed for this identity: {text}");
     assert!(!text.contains(VALUE));
 
-    let (is_error, text) = web.tool("secret_reveal", json!({"reference": "native://app/upstream"}));
+    let (is_error, text) = web.tool(
+        "secret_reveal",
+        json!({"reference": "native://app/upstream"}),
+    );
     assert!(!is_error, "{text}");
-    assert!(text.contains(VALUE), "an explicitly marked secret is revealed");
+    assert!(
+        text.contains(VALUE),
+        "an explicitly marked secret is revealed"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -980,13 +1074,22 @@ fn service_github_needs_no_hosts_and_an_unknown_service_fails_validation() {
     let (is_error, envelope, text) = web.fetch(json!({
         "reference": "native://app/gh", "url": "https://evil.example.com/user"}));
     assert!(is_error, "{text}");
-    assert!(diag_codes(&envelope).contains(&"fetch_host_not_allowed".into()), "{text}");
-    assert!(text.contains("api.github.com"), "names the allowed hosts: {text}");
+    assert!(
+        diag_codes(&envelope).contains(&"fetch_host_not_allowed".into()),
+        "{text}"
+    );
+    assert!(
+        text.contains("api.github.com"),
+        "names the allowed hosts: {text}"
+    );
     // So is plain HTTP to the right host.
     let (is_error, envelope, text) = web.fetch(json!({
         "reference": "native://app/gh", "url": "http://api.github.com/user"}));
     assert!(is_error, "{text}");
-    assert!(diag_codes(&envelope).contains(&"fetch_https_required".into()), "{text}");
+    assert!(
+        diag_codes(&envelope).contains(&"fetch_https_required".into()),
+        "{text}"
+    );
     drop(server);
 
     // The catalog is visible to people choosing a service.
@@ -999,19 +1102,37 @@ fn service_github_needs_no_hosts_and_an_unknown_service_fails_validation() {
         .map(|s| s["id"].as_str().unwrap())
         .collect();
     for id in [
-        "github", "google", "slack", "linear", "notion", "openai", "anthropic", "stripe", "workos",
+        "github",
+        "google",
+        "slack",
+        "linear",
+        "notion",
+        "openai",
+        "anthropic",
+        "stripe",
+        "workos",
     ] {
         assert!(ids.contains(&id), "{id} missing from {ids:?}");
     }
 
     let path = env.config_dir().join("muster.toml");
     let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("service = \"github\"", "service = \"githbu\"")).unwrap();
-    let out = env.run(&["--format", "json", "secret", "list"]).output().unwrap();
+    std::fs::write(
+        &path,
+        text.replace("service = \"github\"", "service = \"githbu\""),
+    )
+    .unwrap();
+    let out = env
+        .run(&["--format", "json", "--yes", "trust", "resign"])
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(3), "invalid config");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("unknown service `githbu`"), "{stdout}");
-    assert!(stdout.contains("github"), "suggests the closest id: {stdout}");
+    assert!(
+        stdout.contains("github"),
+        "suggests the closest id: {stdout}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,7 +1184,11 @@ fn every_fetch_leaves_an_audit_event_without_values() {
             let bytes = std::fs::read(&entry).unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes);
             assert_no_value(&text);
-            assert!(!text.contains(&f.web), "token stored in {}", entry.display());
+            assert!(
+                !text.contains(&f.web),
+                "token stored in {}",
+                entry.display()
+            );
         }
     }
 }
@@ -1099,14 +1224,23 @@ fn response_size_limit_and_timeout_are_enforced() {
     let (is_error, envelope, text) = web.fetch(json!({
         "reference": "native://app/upstream", "url": f.upstream.url("/big")}));
     assert!(is_error, "{text}");
-    assert!(diag_codes(&envelope).contains(&"fetch_response_too_large".into()), "{text}");
+    assert!(
+        diag_codes(&envelope).contains(&"fetch_response_too_large".into()),
+        "{text}"
+    );
 
     let started = std::time::Instant::now();
     let (is_error, envelope, text) = web.fetch(json!({
         "reference": "native://app/upstream", "url": f.upstream.url("/slow")}));
     assert!(is_error, "{text}");
-    assert!(diag_codes(&envelope).contains(&"fetch_timeout".into()), "{text}");
-    assert!(started.elapsed() < Duration::from_secs(4), "gave up before the upstream answered");
+    assert!(
+        diag_codes(&envelope).contains(&"fetch_timeout".into()),
+        "{text}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "gave up before the upstream answered"
+    );
     assert_no_value(&text);
 }
 
@@ -1120,7 +1254,13 @@ fn stdio_client_names_of_pi_and_hermes_resolve_to_their_adapters() {
     for name in ["pi", "pi-mcp-adapter", "pi-mcp-muster", "pi-coding-agent"] {
         assert_eq!(client_agent(name), Some("pi"), "{name}");
     }
-    for name in ["hermes", "Hermes", "hermes-agent", "Hermes Agent", "hermes_agent"] {
+    for name in [
+        "hermes",
+        "Hermes",
+        "hermes-agent",
+        "Hermes Agent",
+        "hermes_agent",
+    ] {
         assert_eq!(client_agent(name), Some("hermes"), "{name}");
     }
     for name in ["pi-impersonator", "not-hermes", "mcp", "pi-mcp-"] {
@@ -1139,26 +1279,56 @@ fn allow_accepts_declared_identities_and_suggests_on_a_typo() {
     seed(&env, "app/key", VALUE);
     add_identity(&env, "claude-web");
     let text = std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
-    assert!(text.contains("remote_agents"), "declared in the manifest: {text}");
+    assert!(
+        text.contains("remote_agents"),
+        "declared in the manifest: {text}"
+    );
     assert!(!text.contains("mstr_"), "no credential in the manifest");
 
     let (out, envelope) = env.run_json(&[
-        "--format", "json", "--yes", "secret", "allow", "native://app/key", "--entry", "claude-web",
+        "--format",
+        "json",
+        "--yes",
+        "secret",
+        "allow",
+        "native://app/key",
+        "--entry",
+        "claude-web",
     ]);
     assert!(out.status.success(), "{}", envelope.raw);
     assert_eq!(envelope.result()["allow"], json!(["claude-web"]));
 
     let (out, envelope) = env.run_json(&[
-        "--format", "json", "--yes", "secret", "allow", "native://app/key", "--entry", "claude-wbe",
+        "--format",
+        "json",
+        "--yes",
+        "secret",
+        "allow",
+        "native://app/key",
+        "--entry",
+        "claude-wbe",
     ]);
     assert_eq!(out.status.code(), Some(2), "{}", envelope.raw);
-    assert!(envelope.raw.to_string().contains("did you mean `claude-web`"), "{}", envelope.raw);
+    assert!(
+        envelope
+            .raw
+            .to_string()
+            .contains("did you mean `claude-web`"),
+        "{}",
+        envelope.raw
+    );
 
     let path = env.config_dir().join("muster.toml");
     let manifest = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, manifest.replace("allow = [\"claude-web\"]", "allow = [\"claude-wbe\"]"))
+    std::fs::write(
+        &path,
+        manifest.replace("allow = [\"claude-web\"]", "allow = [\"claude-wbe\"]"),
+    )
+    .unwrap();
+    let out = env
+        .run(&["--format", "json", "--yes", "trust", "resign"])
+        .output()
         .unwrap();
-    let out = env.run(&["--format", "json", "secret", "list"]).output().unwrap();
     assert_eq!(out.status.code(), Some(3));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("did you mean `claude-web`"), "{stdout}");

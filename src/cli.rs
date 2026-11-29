@@ -34,6 +34,16 @@ where
     let globals = globals(&matches);
     if spec.name == crate::mcp::SPEC.name {
         let p = params(spec, sub);
+        if p.get_string("http").is_some() {
+            return crate::mcp::http::serve(globals, &p);
+        }
+        let http_only = ["allow-origin", "fetch-timeout", "max-response-bytes"]
+            .into_iter()
+            .find(|flag| p.get_int(flag).is_some() || !p.get_list(flag).is_empty());
+        if let Some(flag) = http_only {
+            eprintln!("muster mcp: error[usage]: --{flag} needs --http <addr>");
+            return 2;
+        }
         let pinned = p.get_string("agent").map(str::to_owned);
         return crate::mcp::serve(globals, pinned);
     }

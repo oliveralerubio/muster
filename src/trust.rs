@@ -44,6 +44,7 @@ const SECURITY_CONSUMING: &[&str] = &[
     "secret.get",
     "secret.run",
     "secret.exec",
+    "secret.fetch",
     "secret.approve",
     "secret.check",
     "secret.deny",
