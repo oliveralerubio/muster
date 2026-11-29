@@ -196,19 +196,18 @@ pub fn check_or_request(
     source: &str,
 ) -> Result<Option<String>, MusterError> {
     let mut store = Store::open(state)?;
-    if store
-        .data
-        .leases
-        .iter()
-        .any(|l| l.reference == reference && l.agent == agent && l.expires_at > now())
-    {
+    if store.data.leases.iter().any(|l| {
+        // Remote agents have no project: only an approval for the agent
+        // everywhere counts, never one scoped to a project.
+        l.reference == reference && l.agent == agent && l.project.is_none() && l.expires_at > now()
+    }) {
         return Ok(None);
     }
     if let Some(request) = store
         .data
         .requests
         .iter()
-        .find(|r| r.reference == reference && r.agent == agent)
+        .find(|r| r.reference == reference && r.agent == agent && r.project.is_none())
     {
         return Ok(Some(request.id.clone()));
     }
@@ -218,6 +217,7 @@ pub fn check_or_request(
         id: request_id.clone(),
         reference: reference.into(),
         agent: agent.into(),
+        project: None,
         requested_at: now(),
         source: source.into(),
     });
