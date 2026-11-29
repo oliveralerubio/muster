@@ -181,6 +181,45 @@ pub(crate) fn not_allowed(
     )
 }
 
+/// `None` when `agent` holds a live lease for `reference`; otherwise the id
+/// of its pending request, created (and audited) when none is pending yet.
+/// The caller has already checked the allow list.
+pub fn check_or_request(
+    state: &Path,
+    reference: &str,
+    agent: &str,
+    source: &str,
+) -> Result<Option<String>, MusterError> {
+    let mut store = Store::open(state)?;
+    if store
+        .data
+        .leases
+        .iter()
+        .any(|l| l.reference == reference && l.agent == agent && l.expires_at > now())
+    {
+        return Ok(None);
+    }
+    if let Some(request) = store
+        .data
+        .requests
+        .iter()
+        .find(|r| r.reference == reference && r.agent == agent)
+    {
+        return Ok(Some(request.id.clone()));
+    }
+    let request_id = id();
+    audit::record_with_actor(state, "secret.request", reference, agent)?;
+    store.data.requests.push(Request {
+        id: request_id.clone(),
+        reference: reference.into(),
+        agent: agent.into(),
+        requested_at: now(),
+        source: source.into(),
+    });
+    store.save()?;
+    Ok(Some(request_id))
+}
+
 /// Returns the held lock for lease-protected reveals, preventing a revoke from
 /// completing between the lease check and the audited delivery of the value.
 pub fn authorize(

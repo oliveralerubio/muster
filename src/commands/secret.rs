@@ -10,7 +10,7 @@ use crate::context::Context;
 use crate::errors::MusterError;
 use crate::identity::Identity;
 use crate::machine;
-use crate::manifest::{validate_allow_entry, Manifest, SecretApproval, SecretPolicy};
+use crate::manifest::{validate_allow_entry_in, Manifest, SecretApproval, SecretPolicy};
 use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
@@ -357,9 +357,7 @@ fn allow(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 .into(),
         ));
     }
-    for entry in &entries {
-        validate_allow_entry(entry).map_err(MusterError::Usage)?;
-    }
+    validate_allow_entries(ctx, &entries)?;
 
     let mut manifest = Manifest::load(&ctx.config_dir)?;
     let reference = reference.as_str().to_owned();
@@ -580,9 +578,7 @@ fn format_allow_text(result: &Value) -> String {
 fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let (group, name) = parse_path(params)?;
     let allow = params.get_list("allow");
-    for entry in &allow {
-        validate_allow_entry(entry).map_err(MusterError::Usage)?;
-    }
+    validate_allow_entries(ctx, &allow)?;
     let reason = validate_reason(params.get_string("reason"))?;
     if params.get_bool("prompt") && params.get_bool("value-stdin") {
         return Err(MusterError::Usage(
@@ -624,9 +620,7 @@ pub(crate) fn add_with_value(
 ) -> Result<Value, MusterError> {
     let (group, name) = parse_path(params)?;
     let allow = params.get_list("allow");
-    for entry in &allow {
-        validate_allow_entry(entry).map_err(MusterError::Usage)?;
-    }
+    validate_allow_entries(ctx, &allow)?;
 
     let vault = Vault::open(&ctx.config_dir)?;
     if vault.groups()?.contains(&group) && vault.list(&group)?.iter().any(|s| s.name == name) {
@@ -866,6 +860,22 @@ fn missing_native_secret(group: &str, name: &str) -> MusterError {
         .with_diagnostic("secret_not_found", Some("muster secret list".into()))
 }
 
+/// Allow entries name an adapter or a declared remote agent. The manifest is
+/// read leniently here: an unreadable one only narrows the accepted ids.
+fn validate_allow_entries(ctx: &Context, entries: &[String]) -> Result<(), MusterError> {
+    let declared = if entries.is_empty() {
+        Vec::new()
+    } else {
+        Manifest::load(&ctx.config_dir)
+            .map(|m| m.remote_agents)
+            .unwrap_or_default()
+    };
+    for entry in entries {
+        validate_allow_entry_in(entry, &declared).map_err(MusterError::Usage)?;
+    }
+    Ok(())
+}
+
 /// Quote `value` for a POSIX shell only when it has characters outside the safe set.
 pub(crate) fn shell_quote(value: &str) -> String {
     let safe = !value.is_empty()
@@ -976,7 +986,7 @@ fn authorize_secret_use(
 /// The declared agent for a secret command: `--agent` (alias-resolved, unknown
 /// ids refused), else the MCP actor, else the single agent the environment
 /// reveals, when the secret has a policy that needs one.
-fn declared_actor(
+pub(crate) fn declared_actor(
     ctx: &mut Context,
     params: &Params,
     references: &[&SecretRef],
@@ -1060,9 +1070,7 @@ fn get(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 fn prompt_command(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let (group, name) = parse_path(params)?;
     let allow = params.get_list("allow");
-    for entry in &allow {
-        validate_allow_entry(entry).map_err(MusterError::Usage)?;
-    }
+    validate_allow_entries(ctx, &allow)?;
     let reason = validate_reason(params.get_string("reason"))?;
     let vault = Vault::open(&ctx.config_dir)?;
     let exists =
@@ -1456,7 +1464,7 @@ fn validate_run_env_var(var: &str) -> Result<(), MusterError> {
     Ok(())
 }
 
-fn scrub_secrets(
+pub(crate) fn scrub_secrets(
     text: &str,
     secrets: &std::collections::BTreeMap<String, SecretValue>,
 ) -> (String, bool) {
@@ -1477,7 +1485,7 @@ fn scrub_secrets(
     (out, redacted)
 }
 
-fn secret_redaction_forms(value: &str) -> Vec<String> {
+pub(crate) fn secret_redaction_forms(value: &str) -> Vec<String> {
     let json_escaped = serde_json::to_string(value)
         .unwrap_or_default()
         .trim_matches('"')
