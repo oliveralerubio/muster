@@ -9,107 +9,13 @@ Git repository you control. Each machine decrypts secrets with its own key; no
 accounts, no third-party servers. Git is the only required dependency (`curl`
 is needed only when you let Muster download an agent CLI for you).
 
-## Supported agents
+## Install
 
-One canonical configuration is rendered into each agent's native files.
-Capabilities are as implemented in v1; unsupported features are skipped with a
-warning, never silently lost.
-
-| Agent | Binary | Capabilities | Skills — user scope | Skills — project scope |
-|---|---|---|---|---|
-| Claude Code | `claude` | instructions, MCP (stdio + remote), models, permissions, hooks, skills, subagents | `~/.claude/skills/<skill>/` | `.claude/skills/<skill>/` |
-| Codex | `codex` | instructions, MCP (stdio + remote), models, skills, subagents | `~/.agents/skills/<skill>/` | `.agents/skills/<skill>/` |
-| OpenCode | `opencode` | instructions, MCP (stdio + remote), models, skills, subagents | `$XDG_CONFIG_HOME/opencode/skills/<skill>/` | `.opencode/skills/<skill>/` |
-| Antigravity CLI | `agy` | instructions, MCP (stdio + remote), skills, subagents | `~/.gemini/antigravity-cli/skills/<skill>/` | `.agents/skills/<skill>/` |
-| Pi | `pi` | instructions, MCP (stdio + remote), models, skills, subagents, packages | `~/.pi/agent/skills/<skill>/` | `.pi/skills/<skill>/` |
-
-- Instructions are written once in `AGENTS.md`; each agent gets its native copy (Claude Code's `CLAUDE.md` imports it through a managed block).
-- MCP servers, models, permissions and hooks are merged into the agent's own config files, rewriting only the keys Muster manages.
-- Project scope comes from `<project>/.muster/muster.toml`. Codex and Antigravity share `.agents/skills` in a project; the file is written once.
-- Skills removed from the source are deleted on the next apply; skills you add by hand are left alone (bring them under Muster with `muster skill import`).
-
-## Effective configuration
-
-Run `muster effective` to see the active layers, instructions, skills, MCP servers, and subagents, their origins, and their state on disk for each adapter. Use `--project DIR` to inspect a project, `--agent ID` to select an adapter, and `--format json` for machine-readable output. The web panel also has an **Effective** tab. Unmanaged entries found on disk are listed separately. Token counts are approximate.
-
-States describe each adapter's files:
-
-- `in_sync`: the managed configuration matches the expected content.
-- `drifted`: the files differ from the expected content.
-- `missing`: the expected files or configuration are absent.
-- `skipped`: Muster does not apply that configuration for the adapter.
-- `installed`: the item is present on disk.
-
-## Agent Skills
-
-Declare a skills folder in `muster.toml` (`[agents.skills] source = "skills"`), one subfolder per skill with a `SKILL.md` (YAML frontmatter with `name` and `description`) plus any extra files. Muster verifies each skill against `skills.lock`, then installs its reviewed files byte for byte into the skill folders listed in the table above. Missing or mismatching pins produce a warning and keep the previously installed copy; other configuration and verified skills still sync. Empty directories are ignored. A skill without `SKILL.md` or without `name`/`description` is skipped with a `skill_invalid` warning.
-
-Skill files must be UTF-8; unreadable skills are skipped with a warning and their installed copies kept. Muster ignores dot-names, names ending in `~`, `.bak`, `.orig`, `.rej`, `.swp`, `.swo`, or `.tmp`, names containing `.bak-`, and the directories `node_modules` and `__pycache__`.
-
-### Skill lifecycle (own and subscribed skills)
-
-Write your own skills in the config repo, or subscribe to an external Git repository of skills. Subscribed skills are copied (vendored) into the skills folder under `skills/<name>/`, so every machine gets them through the normal sync, even offline.
-
-```toml
-[agents.skills]
-source = "skills"
-
-[[agents.skills.remote]]
-name = "anthropic"                         # source id
-url = "https://github.com/org/skills"      # any git URL
-ref = "main"                               # optional branch or tag
-path = "skills"                            # optional folder inside the repo
-include = ["pdf"]                          # optional: only these skills
+```sh
+curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
 ```
 
-`skills.lock` (next to `muster.toml`, committed to Git) records for each skill its `origin` (`local` or the source id), upstream `commit`, `content_hash` (`sha256:` over its files), `version` (from `SKILL.md` frontmatter) and `updated_at`.
-
-| Command | What it does |
-|---|---|
-| `muster skill list` | List every skill with origin, version, last update and status. Offline. |
-| `muster skill add <name> [--description <text>]` | Scaffold an own skill at `skills/<name>/SKILL.md`. |
-| `muster skill add --url <git-url> [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to a Git repository of skills and vendor them. |
-| `muster skill import <name> [--adapter <id>]` / `--all` | Bring skills installed directly in an agent's skills folder (not managed by Muster) under Muster. When `~/.agents/.skill-lock.json` (written by `npx skills`) says which repository a skill came from, it is subscribed to that repository so it keeps receiving updates (the result reports `replaced_local_copy` when your copy differed from upstream); otherwise it is copied in as an own skill. `--all` imports every importable one in a single commit. The original folder is left untouched; `skill list` shows these under `unmanaged`, with their `source`. |
-| `muster skill auto-update on\|off` | Let `muster sync` (including a scheduled one) apply upstream updates of subscribed skills unattended. See below. |
-| `muster skill pin <name>` | Record the reviewed files of an own skill in `skills.lock` after editing. |
-| `muster skill check [name]` | Query upstream repositories for updates, deprecations and removals. |
-| `muster skill update [name] [--all] [--force]` | Apply upstream changes, showing files added, changed or removed (`--force` overwrites local edits). |
-| `muster skill rm <name> [--detach]` | Delete a skill, or with `--detach` keep a subscribed skill as your own. |
-
-Editing an own skill through Muster (`skill file set`, or the panel) re-pins it in `skills.lock` in the same commit, so the edit spreads on the next sync. Edits made by hand outside Muster still need `muster skill pin <name>`. Subscribed skills use `skill update` and are never re-pinned.
-
-**Auto-update.** With `[agents.skills] auto_update = true` (`muster skill auto-update on`), `muster sync` checks the subscribed sources after pulling and before pushing, updates the skills, pushes the commit and applies the new files in the same run, and lists them as `skills_updated`. It needs no `--yes`, so a scheduled sync (`muster schedule enable`) keeps skills current; `--yes` is not used because it would also approve new hooks and MCP servers. Locally modified skills are skipped with a warning, never overwritten; an unreachable source is a warning, not a failure; in a team only admins update skills. It is off by default; see [ADR 0004](docs/adr/0004-skill-auto-update.md).
-
-Every command accepts `--format json`, `--dry-run` and `--yes`.
-
-Statuses: `local`, `up_to_date`, `update_available`, `deprecated` (upstream `SKILL.md` has `deprecated: true` or `deprecated: "<reason>"`), `upstream_removed`, `unknown` (not checked yet, or the source could not be reached). Nothing is applied or deleted on its own: updates need `muster skill update`, and a skill removed upstream stays until you run `muster skill rm` (with or without `--detach`). A skill edited by hand shows `modified` and `update` refuses to overwrite it without `--force`. In a team, only admins add, update or remove skills; members can list and check.
-
-The web admin panel (`muster ui`) includes a **Skills** tab showing installed skills, upstream status, and an attention indicator when updates are available, with buttons to check sources, update skills and toggle auto-update. A section "On disk, not managed by Muster" lists skills found in the agents' skills folders with their source (or "own"), and subscribes to the source or imports them as own skills, one at a time or all at once.
-
-## Subagents
-
-Declare a subagents folder in `muster.toml` (`[agents.subagents] source = "subagents"`), one Markdown file per subagent (`<name>.md`) with YAML frontmatter (`name` and `description` required, optional `tools` and `model`) and the body as the system prompt. The frontmatter is parsed as YAML (block scalars, quoted strings and list-form `tools` all work). `name` must match `[a-z0-9][a-z0-9._-]*` (no `/`, `\`, `..` or leading dot) and equal the file stem. Muster installs the file byte for byte where that is the agent's native format, and translates it where it differs:
-
-| Agent | User scope | Project scope |
-|---|---|---|
-| Claude Code | `~/.claude/agents/<name>.md` | `.claude/agents/<name>.md` |
-| Codex | `~/.codex/agents/<name>.toml` | `.codex/agents/<name>.toml` |
-| OpenCode | `$XDG_CONFIG_HOME/opencode/agents/<name>.md` | `.opencode/agents/<name>.md` |
-| Antigravity CLI | `~/.gemini/antigravity-cli/agents/<name>.md` | `.agents/agents/<name>.md` |
-| Pi | `~/.pi/agent/agents/<name>.md` | `.pi/agents/<name>.md` |
-
-Pi has no built-in subagents: its subagent extension (for example Pi's official example) discovers these files, so install it with `[agents.packages]` (below). Codex gets a TOML custom-agent file (`developer_instructions`); OpenCode gets a Markdown agent file with `mode: subagent` (the file name is the agent name); generated frontmatter is serialized as proper YAML/TOML, so descriptions with colons, quotes or line breaks stay valid. Fields a target cannot express (`tools`, and any other non-canonical frontmatter key, for Codex and OpenCode) are skipped with a `subagent_field_untranslated` warning. Subagents removed from the source are deleted on the next apply; files you add by hand are left alone. A file without valid frontmatter (missing fields or malformed YAML) is skipped with a `subagent_invalid` warning.
-
-### Pi packages
-
-Only Pi supports `[agents.packages]`. List package sources per adapter id:
-
-```toml
-[agents.packages]
-pi = ["npm:some-extension@1.0.0", "git:github.com/acme/ext@v1", "./pi/my-ext"]
-```
-
-Muster writes them to the `packages` array of Pi's `settings.json` (`~/.pi/agent/settings.json`, or `.pi/settings.json` in a project). Entries starting with `./` or `../` are resolved against the config repository and written as absolute paths; everything else is written as-is. Empty entries are rejected. While `[agents.packages].pi` is declared, Muster owns the whole `packages` list, so packages added with `pi install` are replaced on the next apply; remove the declaration and the key is removed. Declaring packages for an agent that does not support them gives an `unsupported_feature` warning.
+The installer verifies the release tarball against `SHA256SUMS` and places `muster` in `~/.local/bin`. See [installation and pinned agent CLIs](docs/reference/installation.md) for `MUSTER_VERSION`, `MUSTER_INSTALL_DIR`, and `MUSTER_REPO` overrides, building from source with Cargo, and pinning agent CLIs in `muster.lock`.
 
 ## Platforms
 
@@ -117,182 +23,63 @@ Linux, WSL2 and macOS, on x86_64 and aarch64. Native Windows is not supported.
 The Linux release binary is statically linked against musl, so it has no glibc
 requirement: it runs on any distribution, including Alpine and Debian 11.
 
-## Install
-
-**Option 1 — install script (recommended):**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
-```
-
-The script is tested in CI, and every release is installed with it on Linux
-and macOS before it becomes the latest one. It detects your OS and architecture
-(Linux and macOS, x86_64 and aarch64), downloads `SHA256SUMS` and the release
-tarball, verifies the tarball's SHA-256 checksum, and installs the binary to
-`~/.local/bin`, telling you how to extend your `PATH` if the directory is not
-on it. On Linux it installs the static build, which has no glibc requirement;
-for releases that have no static build (v0.1.0) it installs the glibc build.
-It renames the new binary over the old one, so running the same command again
-upgrades Muster even while `muster` is running.
-
-Override defaults with optional environment variables:
-- `MUSTER_VERSION`: release tag to install, e.g. `v0.1.0` or `0.1.0` (default: latest published release).
-- `MUSTER_INSTALL_DIR`: directory where the executable will be placed (default: `~/.local/bin`).
-- `MUSTER_REPO`: GitHub repository to download from (default: `oliveralerubio/muster`).
-
-**Option 2 — from source with Cargo:**
-
-```sh
-git clone https://github.com/oliveralerubio/muster
-cd muster
-cargo install --path .
-```
-
-Requires a Rust toolchain and Git. You get a single executable — no interpreter
-or runtime to install — dynamically linked against your system libraries (glibc
-on GNU/Linux), like any standard Rust build.
-
-### Pinned agent CLIs
-
-After enrollment is approved, `muster sync --yes` installs agent CLIs pinned in
-`muster.lock` into `~/.local/bin`, alongside configuration, secrets and verified
-skills. Make sure that directory is on `PATH`. Preview with `muster plan` or
-`muster sync --dry-run`; neither downloads artifacts. Pins are written by a
-person, not resolved automatically from release feeds:
-
-```toml
-[agents.claude]
-version = "1.2.3"
-
-[agents.claude.artifacts.linux-x86_64]
-url = "https://example.com/claude-1.2.3-linux-x86_64"
-sha256 = "<64 hexadecimal characters from the trusted release>"
-```
-
-Artifact keys follow the machine platform reported by Muster (for example,
-`linux-x86_64` or `macos-aarch64`). Legacy pins with `url` and `sha256` directly
-under `[agents.claude]` still work. No artifact for this platform means a warning,
-not an attempted install. You can also use `muster agents install [--agent claude]`
-without applying configuration.
-
-Interactive sync asks before installing a new pinned version and shows the old
-and new versions, URL and checksum. Without a terminal and without `--yes`, sync
-never changes agent binaries, even previously approved ones: it applies the rest and
-records approval needed. New hooks or MCP servers still refuse unattended sync
-as before. A failed download or checksum keeps the previous binary, lets the
-rest of sync continue and returns a partial-failure exit code (1). Check
-`muster status` for versions, skipped skills and pending approvals. Rollback
-restores managed files only; it never downgrades agent binaries.
-
 ## Quick start
 
 ```sh
-muster init          # config repo, this machine's identity, recovery key, empty vault
-muster agents apply  # write the canonical config into each enabled agent's files
-muster ui            # web admin on 127.0.0.1 with a one-time login token
+muster init --only-detected --import  # config repo, identity, recovery key, vault; imports what your agents already use
+muster agents apply                   # write the canonical config into each enabled agent's files
+muster ui                             # web admin on 127.0.0.1 with a one-time login token
 ```
 
-1. **`muster init`** creates your config repository (`$XDG_CONFIG_HOME/muster` by default), generates this machine's identity and an empty age vault, and shows your recovery key once — store it somewhere safe.
-2. **`muster agents apply`** renders your configuration into the native files of every agent in `[agents].enabled` — by default every stable adapter (the five in the table above), whether or not its binary is installed on this machine. List the agents you want in `muster.toml` to restrict the set; preview first with `muster plan` if you want the exact diff.
+1. **`muster init`** creates your config repository (`$XDG_CONFIG_HOME/muster` by default), generates this machine's identity and an empty age vault, and shows your recovery key once — store it somewhere safe. `--only-detected` enables only the agents installed on this machine. `--import` runs [`muster import agents`](docs/reference/import.md) right away (an interactive `init` asks instead).
+2. **`muster agents apply`** renders your configuration into the native files of every agent in `[agents].enabled` — by default every stable adapter in the table below, whether or not its binary is installed on this machine. List the agents you want in `muster.toml` to restrict the set; preview first with `muster plan` if you want the exact diff.
 3. **`muster ui`** opens the web admin interface in your browser: machines, secrets, agents, skills and history in one panel.
 
 Everything the UI does has a CLI equivalent, and every ordinary command answers `--format json` with a stable envelope for scripts and AI agents. Two commands are their own protocol: `muster mcp` speaks JSON-RPC over stdio, and `muster ui` prints one startup JSON object (`url`, `port`, `token`) before serving.
 
-To keep an agent's user-scope instructions personal, set `skip_instructions = ["hermes"]` under `[agents]`. For only one machine, set it under `[profiles.personal.agents]` and assign that profile to the machine. This leaves Hermes `~/.hermes/SOUL.md` untouched except for removing any previously managed block; MCP, models, and skills still sync. Project-scope instructions are unaffected. Higher-precedence lists replace lower ones; use `skip_instructions = []` to clear the setting.
+## Supported agents
 
-## Instruction overlays
+One canonical configuration is rendered into each agent's native files.
+Capabilities are as implemented in v1; unsupported features are skipped with a
+warning, never silently lost.
 
-Place `AGENTS.<agent-id>.md` next to the canonical `AGENTS.md` to add instructions for one agent. For example, `AGENTS.claude.md` adds instructions for Claude. Muster warns about unknown agent IDs and skips user overlays for agents listed in `skip_instructions`.
+| Agent | ID | Binary | Capabilities | Skills (user scope) | Skills (project scope) |
+|---|---|---|---|---|---|
+| Claude Code | `claude` | `claude` | instructions, MCP (stdio + remote), models, permissions, hooks, skills, subagents | `~/.claude/skills/<skill>/` | `.claude/skills/<skill>/` |
+| Codex | `codex` | `codex` | instructions, MCP (stdio + remote), models, skills, subagents | `~/.agents/skills/<skill>/` | `.agents/skills/<skill>/` |
+| OpenCode | `opencode` | `opencode` | instructions, MCP (stdio + remote), models, skills, subagents | `$XDG_CONFIG_HOME/opencode/skills/<skill>/` | `.opencode/skills/<skill>/` |
+| Antigravity CLI | `antigravity` | `agy` | instructions, MCP (stdio + remote), skills, subagents | `~/.gemini/antigravity-cli/skills/<skill>/` | `.agents/skills/<skill>/` |
+| Pi | `pi` | `pi` | instructions, MCP (stdio + remote), models, skills, subagents, packages | `~/.pi/agent/skills/<skill>/` | `.pi/skills/<skill>/` |
+| Cursor | `cursor` | `cursor` | instructions, MCP (stdio + remote), skills, subagents | `~/.cursor/skills/<skill>/` | `.cursor/skills/<skill>/` |
+| GitHub Copilot | `copilot` | `copilot` | instructions, MCP (stdio + remote), skills, subagents | `~/.copilot/skills/<skill>/` | `.github/skills/<skill>/` |
 
-For a project, place the files in the project instruction source directory, normally `.muster/`. Claude's overlay goes into `CLAUDE.md`. If multiple enabled agents share root `AGENTS.md`, Muster leaves overlays that would go into that shared file out and warns.
+- Instructions are written once in `AGENTS.md`; each agent gets its native copy (Claude Code's `CLAUDE.md` imports it through a managed block).
+- MCP servers, models, permissions and hooks are merged into the agent's own config files, rewriting only the keys Muster manages.
+- Project scope comes from `<project>/.muster/muster.toml`. Codex and Antigravity share `.agents/skills` in a project; the file is written once.
+- Skills removed from the source are deleted on the next apply; skills you add by hand are left alone (bring them under Muster with `muster skill import`).
 
-## Why
+Cursor uses `AGENTS.md` and `.cursor/mcp.json` at the project root. For user scope, Muster writes `~/.cursor/rules/muster.mdc` and `~/.cursor/mcp.json`. Copilot CLI uses `.github/copilot-instructions.md` and `.mcp.json` in projects, and `copilot-instructions.md` and `mcp-config.json` under `~/.copilot/` for user scope.
 
-Run `muster why <text>` to find matching lines in instruction sources and native files, installed skills, and subagents. The search ignores case. Add `--regex` for a regular expression, `--agent <id>` to select an agent, or `--project <dir>` to search project scope. Use `--format json` for paths, line numbers, layers, agents, and managed status.
+With both Claude Code and Copilot enabled for a project, disabling a managed MCP server for either agent removes it from their shared `.mcp.json`. Muster writes a secret to that file only when both agents have a grant.
 
-## AI providers
+## What you get
 
-Declare endpoints once and sync their settings to your machines:
-
-```toml
-[providers.work]
-kind = "openai-compatible"
-base_url = "https://gateway.example/v1"
-default_model = "team-model"
-key = "native://app/gateway"
-
-[agents.providers]
-codex = "work"
-opencode = "work"
-
-[secrets."native://app/gateway"]
-allow = ["codex", "opencode"]
-```
-
-Use `muster provider add`, `provider list`, `provider rm`, and
-`provider use work --agent codex` (or add `--clear` to unset the selection).
-`provider add --key native://app/gateway --value-stdin --allow codex ...`
-stores a piped key in the vault; avoid `--value`, which exposes it in shell
-history and process arguments. The panel's **AI providers** view lists key
-references, receiving agents and endpoint settings, with add/remove actions.
-Profile overrides merge individual provider fields; `muster plan --explain`
-shows their sources. Explicit `[agents.models]` choices win over provider defaults.
-
-Claude Code, Codex and OpenCode receive native settings; unsupported adapters
-warn only when selected for a provider. Codex accepts OpenAI-compatible kinds;
-Anthropic and Google endpoints are skipped with a warning. The assumed Codex
-wire format is `chat` for `openai`, `openai-compatible` and `ollama`; verify
-compatibility with your installed Codex release. The installed CLI help does
-not document this mapping. Keys are protected in the repository, but resolved
-keys can live in the agent's configuration on each machine, like MCP secrets.
-Codex and OpenCode `env://` keys keep environment references in settings;
-export the variable in the agent's environment.
-
-Claude providers can use `api_key_helper = true` to resolve keys at runtime.
-Set `approval = "each"` and `approval_ttl = "15m"` on the secret to require a
-human lease for the helper or MCP. Review `muster secret requests`, approve
-from a terminal or the panel, and revoke with `muster secret revoke <id>`.
-`--yes` alone cannot approve without a terminal. Delivered keys may remain
-cached after revocation. See [runtime secret approvals](docs/agents/muster-for-agents.md#runtime-secret-approvals)
-for the commands and trust limits.
-
-**Subscription logins are one command per agent per machine**, not synced
-credentials: run `muster provider login claude` or `muster provider login codex`
-on each machine. Muster delegates to the native login; it never copies OAuth
-refresh tokens, `auth.json`, `.credentials.json` or Keychain entries. See the
-[agent guide](docs/agents/muster-for-agents.md#ai-providers) for commands and
-surface restrictions. `muster doctor --offline` checks local keys and required
-logins; network key checks require explicit `--check-keys`.
-
-## Team mode
-
-Team mode starts when `[members]` in `muster.toml` is nonempty. Until then you
-are the implicit owner — an implicit admin member holding your machines — and
-the first `muster member add` materializes it into an explicit member. Point
-every machine at a shared Git repository (`muster sync --remote <url>`) and add
-your team. Members join by invitation, hold
-`admin` or `member` roles, and own their machines. Secrets live in groups with
-their own recipient lists, so each person decrypts only what they need.
-Machine enrollments and member invitations can require several admins: set
-`[team] required_approvals` (default 1) to the quorum you want — it is separate
-configuration, independent of when team mode starts. Approvals are recorded in
-the repository, and revoking a member lists exactly which secrets to rotate.
-Only admins add, update or remove skills.
-
-## Security
-
-- **age vault.** Secrets are stored as age-encrypted files in your config repo, one ciphertext per secret group, with plaintext metadata sidecars that never hold values. Secret values are encrypted with age before they reach Git: the only data that leaves a machine is what you sync to your own Git remote.
-- **Per-machine keys.** Each machine has its own keypair; the private key never leaves it. Revoking a machine re-encrypts the groups it could read.
-- **Recovery key.** Generated once at `muster init`, a recipient of every group, never stored on any machine.
-- **Deny-by-default agent access.** A secret reaches an agent only if its `allow` list grants that agent; otherwise the reference is omitted from generated configs with a warning. The MCP server never reveals values unless a secret is explicitly allowed for the calling client.
-- **Localhost-only UI.** `muster ui` listens on `127.0.0.1` on a random free port and requires a one-time login token from your terminal.
-- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, asking a subscribed skill upstream for updates, and approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs.
+- [Importing what your agents already use](docs/reference/import.md). `muster import agents` brings existing instructions, MCP servers, models, subagents and skills into the config repo without overwriting anything.
+- [Agent Skills](docs/reference/skills.md). Vendor own or subscribed skills, pin them in `skills.lock`, import unmanaged skills, and enable opt-in auto-update.
+- [Subagents and Pi packages](docs/reference/subagents.md). Write canonical subagents once, translate them per adapter, and declare Pi extension packages.
+- [AI providers](docs/reference/providers.md). Sync named model endpoints, use Claude's `api_key_helper` with runtime leases, and run local subscription logins.
+- [Secrets and security](docs/reference/overview.md#security). Store secrets in a local `age` vault with per-machine keys, an offline recovery key, deny-by-default agent `allow` policies, and no telemetry. See [network use and API key checks](docs/security/network.md).
+- [Team mode](docs/guides/team-mode.md). Share one Git repository with `admin` and `member` roles, secret groups, and multi-admin approval quorums. See the [English summary](docs/reference/overview.md#team-mode).
+- [Toggles](docs/reference/toggles.md). Enable or disable skills, MCP servers, and subagents per layer or adapter without modifying `skills.lock`.
+- [Usage](docs/reference/usage.md). Scan local session transcripts offline to inspect counts and find unused items. See [session usage privacy](docs/security/session-usage.md).
+- [Effective configuration](docs/reference/effective.md). Inspect active layers, instruction overlays (`AGENTS.<agent-id>.md`), `skip_instructions`, and `muster why`.
+- [Muster Cloud](docs/guides/cloud.md). Muster Cloud is an optional hosted transport; the free CLI, team mode and your own Git remote continue to work without a Cloud account. CLI commands live under `muster cloud`.
 
 ## Why Muster? (FAQ & Comparisons)
 
 ### How do I sync Claude Code, Codex, and OpenCode skills, subagents, and MCP servers across machines?
 
-Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, and Pi.
+Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), join more machines with the `muster join` command that `muster trust show` prints, and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor, and GitHub Copilot.
 
 ### How is Muster different from dotfile managers (`chezmoi`, `stow`) and secret managers (`1Password CLI`, `Bitwarden`)?
 
@@ -306,11 +93,13 @@ Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/mus
 
 ## Documentation
 
-- [`docs/SPEC.md`](docs/SPEC.md) — the full product specification.
-- [`GLOSSARY.md`](GLOSSARY.md) — the project's vocabulary.
-- [`docs/adr/`](docs/adr) — architecture decision records.
-- [`docs/agents/muster-for-agents.md`](docs/agents/muster-for-agents.md) — operating Muster from the CLI or MCP.
-- [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt) — machine-readable documentation index and full context for AI tools.
+- [`docs/README.md`](docs/README.md). Full documentation index.
+- [`docs/reference/cli.md`](docs/reference/cli.md). Generated CLI reference for every registered command.
+- [`docs/SPEC.md`](docs/SPEC.md). Full product specification.
+- [`GLOSSARY.md`](GLOSSARY.md). Project vocabulary.
+- [`docs/adr/`](docs/adr). Architecture decision records.
+- [`docs/agents/muster-for-agents.md`](docs/agents/muster-for-agents.md). Operating Muster from the CLI or MCP.
+- [`llms.txt`](llms.txt) and [`llms-full.txt`](llms-full.txt). Machine-readable documentation index and full context for AI tools.
 
 ## Status
 
@@ -319,41 +108,3 @@ Pre-release (0.1.x): the intended v1 behavior is specified in [`docs/SPEC.md`](d
 ## License
 
 [Apache-2.0](LICENSE)
-
-Agent installs keep an installed CLI newer than its `muster.lock` pin and warn
-`agent_newer_than_pin`; bump the pin to match. Status reports `kept_newer` and a
-note, and treats that agent as converged when its platform artifact is available.
-
-## Toggles
-
-Use toggles to choose which skills, MCP servers, and subagents Muster installs.
-An item has the form `kind:name` or `kind:name@adapter`.
-
-```toml
-[agents.toggles]
-disable = ["skill:pdf", "mcp:figma@codex"]
-enable = ["skill:pdf@claude"]
-```
-
-Muster evaluates the team, group, member, machine, and project layers in that
-order. Within a layer, adapter-specific entries take precedence over entries
-without an adapter. `enable` wins over `disable` at the same specificity.
-
-Run `muster disable skill:pdf` or `muster enable skill:pdf@claude` to edit the
-team manifest. Use `--profile NAME` for a profile or `--project DIR` for a
-project. Run `muster plan --format json` to see disabled items and their layers.
-A toggle does not change `skills.lock`. Sync removes disabled managed copies;
-re-enabling a skill still requires a valid lock entry.
-
-## Usage
-
-`muster usage [--since 14d] [--agent ID] [--project DIR] [--max-file-bytes N]`
-scans local session transcripts on this machine without network access and
-reports per-item `uses`, `sessions`, `last_used`, per-agent breakdown,
-`sessions_scanned`, `sources` (with `malformed_lines` and `skipped` files by
-reason), and `unused` managed skills, MCP servers, and subagents with a
-`muster disable <kind>:<name>` suggestion. Claude Code transcripts are supported
-for skills, MCP servers, and subagents; Codex transcripts are partially
-supported (skills and MCP servers); OpenCode and Antigravity are reported as
-`unsupported`. Prompt, response, and tool argument text is never output or
-stored. Suggestions are advisory because transcript coverage can be incomplete.

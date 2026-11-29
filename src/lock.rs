@@ -69,6 +69,10 @@ pub fn acquire_for(state_dir: &Path, wait: Duration) -> Result<MutationLock, Mus
         if Instant::now() >= deadline {
             return Err(MusterError::Operational(
                 "another muster command is running; wait for it to finish and retry".into(),
+            )
+            .with_diagnostic(
+                "locked",
+                Some("Wait for the other command to finish, then retry.".into()),
             ));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -81,7 +85,7 @@ pub fn try_acquire(state_dir: &Path) -> Result<Option<MutationLock>, MusterError
     if held_by_this_thread() {
         return Ok(Some(MutationLock { file: None }));
     }
-    std::fs::create_dir_all(state_dir).map_err(|e| io_err(state_dir, e))?;
+    create_private_dir(state_dir)?;
     let path = state_dir.join(LOCK_FILE);
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
@@ -98,6 +102,27 @@ pub fn try_acquire(state_dir: &Path) -> Result<Option<MutationLock>, MusterError
     }
 }
 
+/// Create `dir` (and missing parents) when absent. On Unix `dir` itself is
+/// created 0700: it holds keys and locks, so Muster never leaves it readable
+/// by other users. Parents keep the default mode; an existing `dir` is left
+/// as it is (`muster doctor` reports and fixes a wrong mode).
+pub fn create_private_dir(dir: &Path) -> Result<(), MusterError> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(io_err(dir, e)),
+    }
+}
+
 fn io_err(path: &Path, e: std::io::Error) -> MusterError {
     MusterError::Operational(format!("{}: {e}", path.display()))
 }
@@ -107,6 +132,17 @@ mod tests {
     use super::*;
     use std::time::SystemTime;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_state_dir_is_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state").join("muster");
+        drop(try_acquire(&state).unwrap().expect("free"));
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
 
     #[test]
     fn a_second_holder_is_refused_until_release() {

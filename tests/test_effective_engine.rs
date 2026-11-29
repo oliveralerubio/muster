@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use muster::engine::effective::{self, Inputs, State, Verification};
-use muster::registry::Params;
 use serde_json::{json, Value};
 
 /// `compute` resolves adapter roots from `HOME`/`XDG_CONFIG_HOME`, so every
@@ -72,7 +71,7 @@ impl Drop for Sandbox {
 /// hands it to `compute`.
 fn skill_listing() -> Value {
     let mut ctx = muster::context::Context::new(Default::default()).unwrap();
-    (muster::commands::skill::LIST.handler)(&mut ctx, &Params::default()).unwrap()
+    muster::commands::skill::listing(&mut ctx).unwrap()
 }
 
 fn compute(
