@@ -221,6 +221,13 @@ fn tools_list_exposes_the_muster_tools() {
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
+    // Replacing Muster's own binary is never an agent tool (ADR 0006).
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("self") || n.contains("update")),
+        "tools/list must not expose a self-update tool; got {names:?}"
+    );
     for expected in EXPECTED_TOOLS {
         assert!(
             names.contains(&expected),

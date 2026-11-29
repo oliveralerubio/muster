@@ -20,6 +20,7 @@ pub mod revoke;
 pub mod schedule;
 pub mod schema;
 pub mod secret;
+pub mod self_update;
 pub mod skill;
 pub mod status;
 pub mod sync;

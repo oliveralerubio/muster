@@ -102,6 +102,7 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let result = json!({
         "convergence": convergence,
         "sync": sync,
+        "self_update": crate::commands::self_update::last(&ctx.state_dir),
         "config_path": ctx.config_dir,
         "machines": machines,
         "enrollment": enrollment,
@@ -403,6 +404,18 @@ fn format_text(result: &Value) -> String {
         ));
     } else {
         text.push_str("Last sync: never\n");
+    }
+    if let Some(update) = result["self_update"].as_object() {
+        let field = |key: &str| update.get(key).and_then(Value::as_str);
+        let detail = match field("result") {
+            Some("error") => format!("error: {}", field("error").unwrap_or("unknown")),
+            Some(outcome) => format!("{outcome}, {}", field("version").unwrap_or("?")),
+            None => "unknown".to_owned(),
+        };
+        text.push_str(&format!(
+            "Last self-update: {} ({detail})\n",
+            field("ts").unwrap_or("unknown")
+        ));
     }
     if let Some(enrollment) = result["enrollment"].as_object() {
         text.push_str(&format_enrollment_text(enrollment));

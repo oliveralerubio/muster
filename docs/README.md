@@ -4,6 +4,7 @@ Welcome to the Muster documentation directory. Below is the index of available d
 
 ## Guides
 
+- [Updating Muster](guides/updating.md). `muster self update`, the opt-in scheduled update, what is verified and how to go back to an older version.
 - [Connect a machine to Muster Cloud](guides/cloud.md). Account login, linking, verified sync, export and local cleanup (CLI side only).
 - [Guía del Modo Equipo (Team Mode)](guides/team-mode.md) — Guía paso a paso para configurar repositorios compartidos, flujos de invitación, enrolamiento de máquinas, quórum de administradores, revocación y rotación de secretos.
 
@@ -30,3 +31,4 @@ Welcome to the Muster documentation directory. Below is the index of available d
 
 - [ADR 0001: Single Command Registry](adr/0001-single-command-registry.md)
 - [ADR 0002: Skills Vendoring and Lockfile](adr/0002-skills-vendoring-and-lockfile.md)
+- [ADR 0006: Self-update](adr/0006-self-update.md)

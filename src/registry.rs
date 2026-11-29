@@ -47,8 +47,9 @@ pub struct CommandSpec {
     pub handler: fn(&mut Context, &Params) -> Result<Value, MusterError>,
 }
 
-/// Fleet access is the default; only explicitly listed local account operations
-/// may run without consulting or recovering fleet state.
+/// Fleet access is the default; only explicitly listed local operations (the
+/// Cloud account, this machine's own binary) may run without consulting or
+/// recovering fleet state.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CommandScope {
     Fleet,
@@ -65,7 +66,8 @@ impl CommandSpec {
             | "cloud.workspaces"
             | "cloud.export"
             | "cloud.proposals"
-            | "cloud.proposals.resolve" => CommandScope::LocalAccount,
+            | "cloud.proposals.resolve"
+            | "self.update" => CommandScope::LocalAccount,
             _ => CommandScope::Fleet,
         }
     }
@@ -220,6 +222,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::schedule::ENABLE,
     crate::commands::schedule::DISABLE,
     crate::commands::schedule::STATUS,
+    crate::commands::self_update::UPDATE,
     crate::commands::doctor::SPEC,
     crate::commands::import::BWS,
     crate::commands::import::CHEZMOI,

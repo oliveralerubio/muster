@@ -5,6 +5,11 @@
 //! The scheduled run never passes `--yes`: new hooks and MCP servers still
 //! need a person to approve them, so an unattended sync refuses (exit 2)
 //! instead of installing them.
+//!
+//! With `--self-update` (off by default, set on this machine only) each run
+//! first runs `muster self update` and then starts the sync as a new process,
+//! so the sync uses the new binary. A failed update never stops the sync; its
+//! outcome is recorded for `muster status` and `muster schedule status`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,6 +49,13 @@ pub const ENABLE: CommandSpec = CommandSpec {
             name: "backend",
             about: "auto (default), systemd, launchd or manual",
             kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "self-update",
+            about: "Before each sync, run `muster self update` on this machine (off by default)",
+            kind: ParamKind::Bool,
             required: false,
             positional: false,
         },
@@ -138,10 +150,29 @@ impl Units {
     }
 }
 
+fn current_exe() -> Result<PathBuf, MusterError> {
+    std::env::current_exe()
+        .map_err(|e| MusterError::Operational(format!("cannot locate the muster binary: {e}")))
+}
+
+/// The optional first step of a scheduled run: this binary, `self update`.
+fn self_update_command() -> Result<Vec<String>, MusterError> {
+    Ok(vec![
+        current_exe()?.display().to_string(),
+        "self".into(),
+        "update".into(),
+        "--quiet".into(),
+    ])
+}
+
+/// Whether an installed unit runs `muster self update` before the sync.
+fn runs_self_update(text: &str) -> bool {
+    text.contains("\"self\" \"update\"") || text.contains(" self update --quiet;")
+}
+
 /// The scheduled command line: this binary, this config repo, `sync`.
 fn sync_command(ctx: &Context, params: &Params) -> Result<Vec<String>, MusterError> {
-    let exe = std::env::current_exe()
-        .map_err(|e| MusterError::Operational(format!("cannot locate the muster binary: {e}")))?;
+    let exe = current_exe()?;
     let config = std::path::absolute(&ctx.config_dir)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", ctx.config_dir.display())))?;
     let mut command = vec![
@@ -168,13 +199,22 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     let backend = Backend::parse(params.get_string("backend"))?;
     let command = sync_command(ctx, params)?;
+    let update = if params.get_bool("self-update") {
+        Some(self_update_command()?)
+    } else {
+        None
+    };
+    let steps: Vec<&Vec<String>> = update.iter().chain(std::iter::once(&command)).collect();
     let units = Units::locate()?;
 
     // A dry run only previews the units; installing them needs `--yes`.
     if !ctx.dry_run {
-        ctx.confirm(&format!(
-            "Schedule `muster sync` every {minutes} minute(s)?"
-        ))?;
+        let what = if update.is_some() {
+            "`muster self update` and `muster sync`"
+        } else {
+            "`muster sync`"
+        };
+        ctx.confirm(&format!("Schedule {what} every {minutes} minute(s)?"))?;
     }
 
     let files: Vec<(PathBuf, String)> = match backend {
@@ -187,7 +227,7 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 )
                 .with_suggestion(format!(
                     "e.g. a cron entry: `0 * * * * {}`",
-                    shell_line(&command)
+                    scheduled_shell_line(update.as_deref(), &command)
                 )),
             );
             return Ok(json!({
@@ -195,18 +235,20 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 "enabled": false,
                 "interval_minutes": minutes,
                 "command": command,
+                "self_update": update.is_some(),
+                "steps": steps,
             }));
         }
         Backend::Systemd => {
             let [service, timer] = units.systemd_files();
             vec![
-                (service, systemd_service(&command)),
+                (service, systemd_service(update.as_deref(), &command)),
                 (timer, systemd_timer(minutes)),
             ]
         }
         Backend::Launchd => vec![(
             units.plist.clone(),
-            launchd_plist(&command, minutes, &ctx.state_dir),
+            launchd_plist(update.as_deref(), &command, minutes, &ctx.state_dir),
         )],
     };
     let paths: Vec<&PathBuf> = files.iter().map(|(p, _)| p).collect();
@@ -216,11 +258,18 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "enabled": enabled,
             "interval_minutes": minutes,
             "command": command,
+            "self_update": update.is_some(),
+            "steps": steps,
             "files": paths,
         })
     };
     if ctx.dry_run {
-        return Ok(result(false));
+        let mut preview = result(false);
+        preview["units"] = files
+            .iter()
+            .map(|(path, contents)| json!({ "path": path, "contents": contents }))
+            .collect();
+        return Ok(preview);
     }
 
     for (path, text) in &files {
@@ -249,13 +298,18 @@ fn disable(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     Ok(json!({ "enabled": false, "removed": removed, "dry_run": ctx.dry_run }))
 }
 
-fn status(_ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
+fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let installed = Units::locate()?.installed();
     let backend = installed.first().map(|(b, _)| b.as_str());
     let files: Vec<&PathBuf> = installed.iter().map(|(_, p)| p).collect();
     let pull = installed.iter().any(|(_, path)| {
         std::fs::read_to_string(path)
             .map(|s| s.contains("--pull"))
+            .unwrap_or(false)
+    });
+    let self_update = installed.iter().any(|(_, path)| {
+        std::fs::read_to_string(path)
+            .map(|s| runs_self_update(&s))
             .unwrap_or(false)
     });
     let interval_minutes = installed.iter().find_map(|(b, path)| {
@@ -267,6 +321,8 @@ fn status(_ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         "backend": backend,
         "files": files,
         "pull": pull,
+        "self_update": self_update,
+        "last_self_update": crate::commands::self_update::last(&ctx.state_dir),
         "interval_minutes": interval_minutes,
     }))
 }
@@ -360,18 +416,26 @@ fn write_file(path: &Path, text: &str) -> Result<(), MusterError> {
     std::fs::write(path, text).map_err(io)
 }
 
-/// systemd `ExecStart`: every argument double-quoted, `%` doubled.
-fn systemd_service(command: &[String]) -> String {
-    let exec: Vec<String> = command
-        .iter()
-        .map(|a| {
-            let escaped = a
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%");
-            format!("\"{escaped}\"")
-        })
-        .collect();
+/// systemd `ExecStart`: every argument double-quoted, `%` doubled. A oneshot
+/// service runs its `ExecStart` lines in order; the `-` prefix on the
+/// self-update line lets the sync run even when the update fails.
+fn systemd_service(update: Option<&[String]>, command: &[String]) -> String {
+    let exec = |command: &[String]| -> String {
+        command
+            .iter()
+            .map(|a| {
+                let escaped = a
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('%', "%%");
+                format!("\"{escaped}\"")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let first = update
+        .map(|update| format!("ExecStart=-{}\n", exec(update)))
+        .unwrap_or_default();
     format!(
         "# Managed by Muster (`muster schedule`). Removed by `muster schedule disable`.\n\
          [Unit]\n\
@@ -379,8 +443,9 @@ fn systemd_service(command: &[String]) -> String {
          \n\
          [Service]\n\
          Type=oneshot\n\
+         {first}\
          ExecStart={}\n",
-        exec.join(" ")
+        exec(command)
     )
 }
 
@@ -406,8 +471,23 @@ fn systemd_timer(minutes: i64) -> String {
     )
 }
 
-fn launchd_plist(command: &[String], minutes: i64, state_dir: &Path) -> String {
-    let args: String = command
+/// With `update`, launchd runs `/bin/sh -c "<update>; exec <sync>"`: the
+/// sync starts after the update whatever its outcome.
+fn launchd_plist(
+    update: Option<&[String]>,
+    command: &[String],
+    minutes: i64,
+    state_dir: &Path,
+) -> String {
+    let program: Vec<String> = match update {
+        Some(_) => vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            scheduled_shell_line(update, command),
+        ],
+        None => command.to_vec(),
+    };
+    let args: String = program
         .iter()
         .map(|a| format!("    <string>{}</string>\n", xml_escape(a)))
         .collect();
@@ -445,6 +525,14 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// One shell line for a scheduled run: the optional update, then the sync.
+fn scheduled_shell_line(update: Option<&[String]>, command: &[String]) -> String {
+    match update {
+        Some(update) => format!("{}; exec {}", shell_line(update), shell_line(command)),
+        None => shell_line(command),
+    }
+}
+
 /// POSIX-shell rendering of `command` for the manual instructions.
 fn shell_line(command: &[String]) -> String {
     command
@@ -476,12 +564,15 @@ mod tests {
 
     #[test]
     fn systemd_service_preserves_pull_flag() {
-        let service = systemd_service(&[
-            "muster".into(),
-            "sync".into(),
-            "--pull".into(),
-            "--quiet".into(),
-        ]);
+        let service = systemd_service(
+            None,
+            &[
+                "muster".into(),
+                "sync".into(),
+                "--pull".into(),
+                "--quiet".into(),
+            ],
+        );
         assert!(service.contains("ExecStart=\"muster\" \"sync\" \"--pull\" \"--quiet\""));
         assert!(systemd_timer(15).contains("Unit=muster-sync.service"));
     }
@@ -489,6 +580,7 @@ mod tests {
     #[test]
     fn launchd_runs_hourly_and_escapes_arguments() {
         let plist = launchd_plist(
+            None,
             &["/bin/muster&test".into(), "sync".into(), "--pull".into()],
             60,
             Path::new("/tmp/state"),
@@ -496,5 +588,40 @@ mod tests {
         assert!(plist.contains("<integer>3600</integer>"));
         assert!(plist.contains("/bin/muster&amp;test"));
         assert!(plist.contains("<string>--pull</string>"));
+    }
+
+    #[test]
+    fn self_update_runs_first_and_cannot_stop_the_sync() {
+        let update: Vec<String> = ["/bin/muster", "self", "update", "--quiet"]
+            .map(String::from)
+            .to_vec();
+        let sync: Vec<String> = ["/bin/muster", "sync", "--quiet"]
+            .map(String::from)
+            .to_vec();
+        let service = systemd_service(Some(&update), &sync);
+        let lines: Vec<&str> = service
+            .lines()
+            .filter(|l| l.starts_with("ExecStart="))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ExecStart=-\"/bin/muster\" \"self\" \"update\" \"--quiet\"",
+                "ExecStart=\"/bin/muster\" \"sync\" \"--quiet\"",
+            ]
+        );
+        assert!(runs_self_update(&service));
+        assert!(!runs_self_update(&systemd_service(None, &sync)));
+        let plist = launchd_plist(Some(&update), &sync, 60, Path::new("/tmp/state"));
+        assert!(plist.contains(
+            "<string>/bin/muster self update --quiet; exec /bin/muster sync --quiet</string>"
+        ));
+        assert!(runs_self_update(&plist));
+        assert!(!runs_self_update(&launchd_plist(
+            None,
+            &sync,
+            60,
+            Path::new("/tmp")
+        )));
     }
 }

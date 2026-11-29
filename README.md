@@ -140,6 +140,13 @@ Override defaults with optional environment variables:
 - `MUSTER_INSTALL_DIR`: directory where the executable will be placed (default: `~/.local/bin`).
 - `MUSTER_REPO`: GitHub repository to download from (default: `oliveralerubio/muster`).
 
+**Updating.** `muster self update` installs the latest release after checking
+its SHA-256 against the release's `SHA256SUMS`, and works while `muster` is
+running; `--check` only reports and `--version <tag>` installs an exact (also
+older) release. `muster schedule enable --self-update` updates this machine
+before each scheduled sync. Muster never checks for updates on its own. See
+[Updating Muster](docs/guides/updating.md).
+
 **Option 2 — from source with Cargo:**
 
 ```sh
@@ -286,7 +293,7 @@ Only admins add, update or remove skills.
 - **Recovery key.** Generated once at `muster init`, a recipient of every group, never stored on any machine.
 - **Deny-by-default agent access.** A secret reaches an agent only if its `allow` list grants that agent; otherwise the reference is omitted from generated configs with a warning. The MCP server never reveals values unless a secret is explicitly allowed for the calling client.
 - **Localhost-only UI.** `muster ui` listens on `127.0.0.1` on a random free port and requires a one-time login token from your terminal.
-- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, asking a subscribed skill upstream for updates, and approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs.
+- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, asking a subscribed skill upstream for updates, approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs, and `muster self update` (run by you, or by a schedule you enabled on that machine with `--self-update`) downloading a Muster release.
 
 ## Why Muster? (FAQ & Comparisons)
 
