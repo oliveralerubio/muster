@@ -6,6 +6,44 @@ use std::path::PathBuf;
 use std::process::Output;
 use tempfile::TempDir;
 
+/// The test runner's `PATH` without the directories that hold a real agent CLI
+/// or a mise shim. Muster runs `<agent> --version` to detect agents; with the
+/// fake HOME, a developer's mise-managed agent wrappers would otherwise
+/// bootstrap a fresh mise data dir under the temp HOME on every run (hundreds
+/// of MB each, often outliving the `TempDir`), and the tests would depend on
+/// which agents the developer has installed. System directories stay so `git`
+/// and `sh` keep working. Tests that need an agent put a fake one in the bin
+/// dir.
+pub fn host_path() -> String {
+    const SYSTEM: &[&str] = &[
+        "/bin",
+        "/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ];
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<PathBuf> = std::env::split_paths(&inherited)
+        .filter(|dir| {
+            if SYSTEM.iter().any(|s| dir == std::path::Path::new(s)) {
+                return true;
+            }
+            let text = dir.to_string_lossy();
+            if text.contains("/mise/shims") || text.contains("/mise/command-wrappers") {
+                return false;
+            }
+            !muster::adapters::ADAPTERS
+                .iter()
+                .any(|adapter| dir.join(adapter.binary).exists())
+        })
+        .collect();
+    std::env::join_paths(kept)
+        .expect("PATH entries stay joinable")
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Isolated, simulated machine: fake HOME, XDG dirs, PATH with a bin dir.
 pub struct MusterEnv {
     pub home: TempDir,
@@ -25,6 +63,11 @@ impl MusterEnv {
 
     pub fn path(&self) -> PathBuf {
         self.home.path().to_path_buf()
+    }
+
+    /// `PATH` for a simulated machine: the temp bin dir, then [`host_path`].
+    pub fn path_var(&self) -> String {
+        format!("{}:{}", self.bin.display(), host_path())
     }
 
     /// Default config repo path: `$XDG_CONFIG_HOME/muster`.
@@ -60,11 +103,7 @@ impl MusterEnv {
     /// Like [`MusterEnv::run`] but never names a signer on its own.
     pub fn run_strict(&self, args: &[&str]) -> Command {
         let mut cmd = Command::cargo_bin("muster").expect("muster binary");
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path = self.path_var();
         cmd.args(args)
             .env("HOME", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path().join(".config"))

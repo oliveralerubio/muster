@@ -961,10 +961,7 @@ allow = ["claude"]
     .unwrap();
     let output = std::process::Command::new("sh")
         .args(["-c", helper])
-        .env(
-            "PATH",
-            format!("{}:{}", env.bin.display(), std::env::var("PATH").unwrap()),
-        )
+        .env("PATH", env.path_var())
         .env("HOME", env.path())
         .env("XDG_STATE_HOME", env.path().join(".local/state"))
         .env("MUSTER_CONFIG", env.config_dir())

@@ -42,11 +42,7 @@ impl McpServer {
     }
 
     fn spawn_with(env: &MusterEnv, extra: &[&str]) -> Self {
-        let path = format!(
-            "{}:{}",
-            env.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path = env.path_var();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_muster"));
         cmd.arg("mcp")
             .args(extra)
@@ -1083,11 +1079,7 @@ fn pinned_agent_ignores_the_client_supplied_name() {
 fn unknown_agent_is_a_usage_error() {
     let env = MusterEnv::new();
     init_machine(&env);
-    let path = format!(
-        "{}:{}",
-        env.bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = env.path_var();
     let out = Command::new(env!("CARGO_BIN_EXE_muster"))
         .args(["mcp", "--agent", "not-a-real-agent"])
         .env("HOME", env.path())

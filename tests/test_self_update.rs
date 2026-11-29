@@ -96,14 +96,7 @@ fn command(env: &MusterEnv, exe: &Path) -> Command {
         .env("XDG_STATE_HOME", env.path().join(".local/state"))
         .env("XDG_DATA_HOME", env.path().join(".local/share"))
         .env("XDG_CACHE_HOME", env.path().join(".cache"))
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                env.bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
+        .env("PATH", env.path_var())
         .stdin(Stdio::null());
     for (k, _) in std::env::vars() {
         if k.starts_with("MUSTER_") {
