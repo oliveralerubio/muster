@@ -529,7 +529,7 @@ fn http_server_requires_a_bearer_token_and_serves_both_protocol_eras() {
         .unwrap();
     assert!(versions.contains(&json!(MODERN)), "{versions:?}");
     assert!(versions.contains(&json!(LEGACY)), "{versions:?}");
-    assert!(discover.headers.get("mcp-session-id").is_none());
+    assert!(!discover.headers.contains_key("mcp-session-id"));
     let list = modern.call(2, "tools/list", json!({}));
     assert_eq!(list.status, 200, "{}", list.raw);
     let names: Vec<&str> = list.body["result"]["tools"]
