@@ -10,8 +10,8 @@ after the release has been installed and run on Linux and macOS.
 
 1. **plan.** CI passed on a push to `main`, so the release workflow starts.
    `scripts/release/next-version.sh` picks the version. It skips the release
-   when nothing under `src/`, `Cargo.toml`, `Cargo.lock`, `build.rs` or
-   `install.sh` changed since the latest release, so a docs-only merge
+   when nothing under `src/`, `assets/` (embedded in the binary),
+   `Cargo.toml`, `Cargo.lock`, `build.rs` or `install.sh` changed since the latest release, so a docs-only merge
    publishes nothing. "Latest release" means the last one that passed verify
    (see [the prerelease gate](#the-prerelease-gate)).
 2. **build.** Each target is built with that version. Before building,
@@ -31,8 +31,10 @@ after the release has been installed and run on Linux and macOS.
    `install.sh` without `MUSTER_VERSION` installs it.
 
 Two releases never run at the same time, and a running release is never
-cancelled. If several merges land while a release runs, the next run releases
-the newest commit.
+cancelled. Only the newest commit on `main` is released: when several merges
+land close together, or CI is rerun on an older commit, the older runs skip
+and the newest commit's run releases everything up to it. If CI fails on the
+newest commit, nothing is released until a later merge passes CI.
 
 ### Version numbers
 
@@ -95,10 +97,11 @@ issue titled **Release pipeline failed** with the run link and the failed
 jobs. Later failures add a comment to the same issue instead of opening new
 ones. The next successful release comments on the issue and closes it.
 
-Pull requests that touch release files (`release.yml`, `install.sh`,
+Pull requests from branches of this repository that touch release files (`release.yml`, `install.sh`,
 `scripts/release/`, their tests, `Cargo.toml`, `Cargo.lock`) run plan, build
 and smoke as a dry run. A dry run never publishes and never opens an issue;
-its result shows up only in the pull request checks.
+its result shows up only in the pull request checks. Pull requests from forks
+get no dry run, the same as CI.
 
 ## Check the latest release
 

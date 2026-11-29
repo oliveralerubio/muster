@@ -52,7 +52,7 @@ check_version() {
     err="$(cat "$work/err")"
     [ "$status" -eq 0 ] || die "$label: exit $status (stderr: $err)"
     [ "$out" = "$expected" ] || die "$label: printed '$out', expected '$expected'"
-    [ -z "$err" ] || die "$label: stderr is not empty: $err"
+    [ ! -s "$work/err" ] || die "$label: stderr is not empty: $err"
     printf 'ok   - %s: %s\n' "$label" "$out"
 }
 

@@ -74,6 +74,7 @@ new_repo() {
 }
 
 commit_change() { # repo path
+    mkdir -p "$(dirname "$1/$2")"
     printf 'change %s\n' "$RANDOM" >>"$1/$2"
     git -C "$1" add -A
     git -C "$1" commit -q -m "change $2"
@@ -147,6 +148,19 @@ if [ "$(cat "$WORK/since")" -ne 0 ]; then
 else
     ko "an unknown NEXT_VERSION_SINCE tag was accepted"
 fi
+
+# No release was ever promoted (v0.2.1 is a failed prerelease): never skip.
+repo="$(new_repo never-promoted 0.2.0)"
+git -C "$repo" tag v0.2.1
+commit_change "$repo" .github-release.yml
+(export NEXT_VERSION_SINCE=; next_version_in "$repo"; printf '%s\n' "$out") >"$WORK/since"
+assert_eq "NEXT_VERSION_SINCE empty (nothing promoted yet) does not skip" "$(cat "$WORK/since")" "0.2.2"
+
+repo="$(new_repo embedded-asset 0.2.0)"
+git -C "$repo" tag v0.2.0
+commit_change "$repo" assets/skills/muster/SKILL.md
+next_version_in "$repo"
+assert_eq "a change to assets/ (embedded in the binary) is releasable" "$out" "0.2.1"
 
 repo="$(new_repo installer-change 0.2.0)"
 git -C "$repo" tag v0.2.0

@@ -84,8 +84,10 @@ jobs:
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           # Compare against the latest promoted release, not the newest tag:
-          # a release that failed verify must not block the next one.
-          NEXT_VERSION_SINCE="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          # a release that failed verify must not block the next one. Empty
+          # means none was ever promoted. An API error fails this step.
+          NEXT_VERSION_SINCE="$(gh release list --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // ""')"
           export NEXT_VERSION_SINCE
           echo "Latest promoted release: ${NEXT_VERSION_SINCE:-none}"
           release=true
@@ -108,13 +110,22 @@ jobs:
               ;;
             *)
               version="$(scripts/release/next-version.sh)"
+              # Only the newest commit on main is released. A rerun of CI on
+              # an older commit, or a run that a newer merge overtook, skips:
+              # the newer commit's own run releases everything up to it.
+              main_tip="$(git ls-remote origin refs/heads/main | cut -f1)"
               if [ -z "$version" ]; then
-                echo "::notice::No release: nothing that ships changed since the last tag."
+                echo "::notice::No release: nothing that ships changed since the last release."
                 release=false
-              elif [ "$EVENT" = workflow_dispatch ] && [ "$REF" != refs/heads/main ]; then
-                echo "::notice::Dispatched from $REF, not main: dry run only."
+              elif [ "$REF" = refs/heads/main ] || [ "$EVENT" = workflow_run ]; then
+                if [ "$sha" != "$main_tip" ]; then
+                  echo "::notice::No release: $sha is not the newest commit on main ($main_tip)."
+                  release=false
+                else
+                  publish=true
+                fi
               else
-                publish=true
+                echo "::notice::Dispatched from $REF, not main: dry run only."
               fi
               ;;
           esac

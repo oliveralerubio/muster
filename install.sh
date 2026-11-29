@@ -212,9 +212,10 @@ main() {
     # old one. A rename works even while the old binary is running, where
     # copying over it fails with "Text file busy".
     mkdir -p "$MUSTER_INSTALL_DIR"
-    staged="$MUSTER_INSTALL_DIR/.muster.install.$$"
+    staged="$(mktemp "$MUSTER_INSTALL_DIR/.muster.install.XXXXXX" 2>/dev/null)" ||
+        die "cannot write to $MUSTER_INSTALL_DIR"
     cp "$tmpdir/extract/muster" "$staged" || die "cannot write to $MUSTER_INSTALL_DIR"
-    chmod +x "$staged"
+    chmod 755 "$staged"
     mv -f "$staged" "$MUSTER_INSTALL_DIR/muster" || die "cannot replace $MUSTER_INSTALL_DIR/muster"
     staged=""
 

@@ -16,15 +16,17 @@
 #     stdout and exits 0.
 #   - Skip signal: prints NOTHING on stdout, prints a line starting with
 #     "skip:" on stderr and exits 0. This happens when no file that ends up in
-#     the binary or the installer (src/, Cargo.toml, Cargo.lock, build.rs,
-#     install.sh) changed since the last release.
+#     the binary or the installer (src/, assets/ which the binary embeds,
+#     Cargo.toml, Cargo.lock, build.rs, install.sh) changed since the last
+#     release.
 #   - Any error (no Cargo.toml version, a tag newer than the computed version)
 #     exits non-zero with a message on stderr.
 #
 # "The last release" is the tag in NEXT_VERSION_SINCE when set (the workflow
 # passes the latest promoted release, so a release that failed its checks and
-# stayed a prerelease does not block the next one), else the newest tag
-# reachable from HEAD.
+# stayed a prerelease does not block the next one). NEXT_VERSION_SINCE set to
+# an empty string means no release was ever promoted, so nothing is skipped.
+# When NEXT_VERSION_SINCE is unset, it is the newest tag reachable from HEAD.
 set -euo pipefail
 
 die() {
@@ -47,16 +49,19 @@ base="$(awk '
 major="${BASH_REMATCH[1]}"
 minor="${BASH_REMATCH[2]}"
 
-# Skip when nothing that ships changed since the latest release tag.
-last_tag="${NEXT_VERSION_SINCE:-}"
-if [ -n "$last_tag" ] && ! git rev-parse -q --verify "refs/tags/$last_tag" >/dev/null; then
-    die "NEXT_VERSION_SINCE=$last_tag is not a tag in this clone"
-fi
-if [ -n "$last_tag" ] || last_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null)"; then
-    if [ -z "$(git diff --name-only "$last_tag" HEAD -- src Cargo.toml Cargo.lock build.rs install.sh)" ]; then
-        printf 'skip: nothing under src/, Cargo.toml, Cargo.lock, build.rs or install.sh changed since %s\n' "$last_tag" >&2
-        exit 0
+# Skip when nothing that ships changed since the last release.
+shipped=(src assets Cargo.toml Cargo.lock build.rs install.sh)
+if [ -n "${NEXT_VERSION_SINCE+set}" ]; then
+    last_tag="$NEXT_VERSION_SINCE"
+    if [ -n "$last_tag" ] && ! git rev-parse -q --verify "refs/tags/$last_tag" >/dev/null; then
+        die "NEXT_VERSION_SINCE=$last_tag is not a tag in this clone"
     fi
+else
+    last_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)"
+fi
+if [ -n "$last_tag" ] && [ -z "$(git diff --name-only "$last_tag" HEAD -- "${shipped[@]}")" ]; then
+    printf 'skip: nothing under src/, assets/, Cargo.toml, Cargo.lock, build.rs or install.sh changed since %s\n' "$last_tag" >&2
+    exit 0
 fi
 
 # Highest patch among tags vMAJOR.MINOR.N (exact numeric form only).
