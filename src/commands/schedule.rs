@@ -261,7 +261,6 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         )],
     };
     let paths: Vec<&PathBuf> = files.iter().map(|(p, _)| p).collect();
-    let reload = backend == Backend::Launchd && units.plist.is_file();
     let result = |enabled: bool| {
         json!({
             "backend": backend.as_str(),
@@ -296,17 +295,16 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         ),
         Backend::Launchd => {
             let plist = units.plist.display().to_string();
-            // `load` keeps an already loaded job as it was: unload it first so
-            // the rewritten plist (for example without self-update) applies.
-            if reload {
-                if let Some(exe) = machine::find_executable("launchctl") {
-                    let _ = Command::new(exe)
-                        .args(["unload", &plist])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
+            // `load` keeps an already loaded job as it was: unload the label
+            // first (also when its old plist is gone) so the rewritten plist,
+            // for example without self-update, applies. Not loaded is fine.
+            if let Some(exe) = machine::find_executable("launchctl") {
+                let _ = Command::new(exe)
+                    .args(["unload", &plist])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
             }
             activate(ctx, "launchctl", &[&["load", "-w", &plist]]);
         }
@@ -450,6 +448,11 @@ fn with_state_env(backend: Backend, unit: String) -> Result<String, MusterError>
         .map_err(|e| MusterError::Operational(format!("XDG_STATE_HOME: {e}")))?
         .display()
         .to_string();
+    if state.chars().any(char::is_control) {
+        return Err(MusterError::Usage(
+            "XDG_STATE_HOME contains a control character; a scheduler unit cannot carry it".into(),
+        ));
+    }
     Ok(match backend {
         Backend::Systemd => {
             let escaped = format!("XDG_STATE_HOME={state}")

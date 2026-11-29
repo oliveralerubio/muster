@@ -516,7 +516,8 @@ fn record(state_dir: &Path, result: &Result<Value, MusterError>) {
         }),
     };
     let _ = std::fs::create_dir_all(state_dir);
-    let pending = state_dir.join(format!("{STATUS_FILE}.partial"));
+    // A per-process name: two updates writing at once never share the file.
+    let pending = state_dir.join(format!("{STATUS_FILE}.{}.partial", std::process::id()));
     if std::fs::write(&pending, status.to_string()).is_ok() {
         let _ = std::fs::rename(&pending, state_dir.join(STATUS_FILE));
     }

@@ -75,6 +75,16 @@ fn installed(env: &MusterEnv) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("muster");
     std::fs::copy(env!("CARGO_BIN_EXE_muster"), &exe).unwrap();
+    // A process another test thread forks while the copy is open for writing
+    // briefly holds it, and exec then fails with "Text file busy".
+    for _ in 0..100 {
+        match Command::new(&exe).arg("--version").output() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => break,
+        }
+    }
     exe
 }
 
@@ -434,10 +444,14 @@ fn schedule_self_update_runs_before_sync_on_both_backends() {
         let unit = result["units"][0]["contents"].as_str().unwrap();
         // The scheduler gets the state directory this shell uses.
         let state = env.path().join(".local/state").display().to_string();
-        assert!(
-            unit.contains(&format!("XDG_STATE_HOME={state}")) || unit.contains(&state),
-            "{unit}"
-        );
+        let carried = if backend == "systemd" {
+            unit.contains(&format!("Environment=\"XDG_STATE_HOME={state}\""))
+        } else {
+            unit.contains(&format!(
+                "<key>EnvironmentVariables</key>\n  <dict>\n    <key>XDG_STATE_HOME</key>\n    <string>{state}</string>"
+            ))
+        };
+        assert!(carried, "{unit}");
         let update = unit.find("update").expect("unit runs the update");
         let sync = unit.find("sync --quiet").or_else(|| unit.find("\"sync\""));
         assert!(update < sync.expect("unit runs the sync"), "{unit}");
@@ -683,7 +697,7 @@ fn reenabling_launchd_reloads_the_job() {
         .lines()
         .map(|l| l.split_whitespace().next().unwrap_or("").to_owned())
         .collect();
-    assert_eq!(calls, ["load", "unload", "load"]);
+    assert_eq!(calls, ["unload", "load", "unload", "load"]);
     let (_, status) = run(&env, &exe, "", &["schedule", "status"]);
     assert_eq!(status["result"]["self_update"], false);
 }
@@ -727,4 +741,28 @@ fn check_takes_no_lock_and_writes_no_state() {
     let (out, envelope) = run(&env, &exe, &origin, &["self", "update", "--check"]);
     assert!(out.status.success(), "{envelope}");
     assert!(!env.path().join(".local/state/muster").exists());
+}
+
+#[test]
+fn a_state_directory_with_a_newline_is_refused_for_the_schedule() {
+    let env = MusterEnv::new();
+    let exe = installed(&env);
+    let output = command(&env, &exe)
+        .env(
+            "XDG_STATE_HOME",
+            env.path().join("state\nExecStart=/bin/false"),
+        )
+        .args([
+            "--format",
+            "json",
+            "--dry-run",
+            "schedule",
+            "enable",
+            "--backend",
+            "systemd",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("control character"));
 }
