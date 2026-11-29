@@ -205,6 +205,7 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     } else {
         None
     };
+    engine::recover(ctx)?;
     let plan = engine::plan(
         ctx,
         &Options {
