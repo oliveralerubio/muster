@@ -344,10 +344,64 @@ fn list_previews_skills_in_json_and_text_without_mutating_repo() {
     assert!(stdout.contains("Work with PDF files"), "{stdout}");
     assert!(stdout.contains("deprecated: use pdf"), "{stdout}");
 
-    // Nothing mutated
+    // Nothing mutated (including the shared skill-sources cache)
     assert_eq!(read(&env.config_dir().join("muster.toml")), manifest_before);
     assert!(!lock_path.exists());
     assert!(!env.config_dir().join("skills").exists());
+    assert!(!env.path().join(".cache/muster/skill-sources").exists());
+}
+
+#[test]
+fn named_skill_in_lower_priority_root_is_discovered_when_requested() {
+    let base = tempfile::TempDir::new().unwrap();
+    let repo = base.path().join("acme/multi-layout");
+    init_repo(
+        &repo,
+        &[
+            ("skills/pdf/SKILL.md", PDF_V1),
+            (".claude/skills/tdd/SKILL.md", TDD_V1),
+        ],
+    );
+
+    let env = initialized();
+    let res = ok(
+        &env,
+        &[
+            "skill",
+            "add",
+            "--url",
+            &file_url(&repo),
+            "--include",
+            "tdd",
+        ],
+    );
+    assert_eq!(res["path"], ".claude/skills", "{res}");
+    assert_eq!(res["skills"][0]["name"], "tdd", "{res}");
+    assert!(env.config_dir().join("skills/tdd/SKILL.md").is_file());
+    assert!(!env.config_dir().join("skills/pdf").exists());
+    let manifest = read(&env.config_dir().join("muster.toml"));
+    assert!(manifest.contains("path = \".claude/skills\""), "{manifest}");
+}
+
+#[test]
+fn list_does_not_trigger_cloud_pull_recovery() {
+    let base = tempfile::TempDir::new().unwrap();
+    let repo = base.path().join("anthropics/skills");
+    init_repo(&repo, &[("skills/pdf/SKILL.md", PDF_V1)]);
+
+    let env = initialized();
+    let manifest_before = read(&env.config_dir().join("muster.toml"));
+    let journal = env
+        .path()
+        .join(".local/state/muster/cloud/pull-journal.json");
+    std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    std::fs::write(&journal, r#"{"corrupt_sentinel": true}"#).unwrap();
+
+    let listed = ok(&env, &["skill", "add", "--url", &file_url(&repo), "--list"]);
+    assert_eq!(listed["skills"][0]["name"], "pdf");
+    // The interrupted Cloud pull journal and config repo are untouched.
+    assert!(journal.is_file());
+    assert_eq!(read(&env.config_dir().join("muster.toml")), manifest_before);
 }
 
 #[test]

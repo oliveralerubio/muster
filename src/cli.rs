@@ -130,11 +130,15 @@ pub(crate) fn execute_with(
                 }
                 Err(e) => Err(e),
                 Ok(_held) => {
-                    let guard = match spec.scope() {
-                        registry::CommandScope::Fleet => {
-                            crate::trust::guard(&mut ctx, spec.name, mutating)
+                    let guard = if read_only_override {
+                        Ok(())
+                    } else {
+                        match spec.scope() {
+                            registry::CommandScope::Fleet => {
+                                crate::trust::guard(&mut ctx, spec.name, mutating)
+                            }
+                            registry::CommandScope::LocalAccount => Ok(()),
                         }
-                        registry::CommandScope::LocalAccount => Ok(()),
                     };
                     guard.and_then(|()| handler(&mut ctx))
                 }

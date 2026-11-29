@@ -924,7 +924,53 @@ fn resolve_add_target(params: &Params) -> Result<AddTarget, MusterError> {
     }
 }
 
+struct PreviewTempDir(PathBuf);
+
+impl PreviewTempDir {
+    fn new() -> Result<Self, MusterError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = base.join(format!("muster-skill-preview-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(MusterError::Operational(format!(
+                        "cannot create preview dir {}: {e}",
+                        dir.display()
+                    )));
+                }
+            }
+        }
+        Err(MusterError::Operational(
+            "cannot create unique temporary preview directory".into(),
+        ))
+    }
+}
+
+impl Drop for PreviewTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    if params.get_bool("list") {
+        // Preview uses an isolated temporary checkout so it never mutates or
+        // races with the shared skill-sources cache used by installs/updates.
+        let tmp = PreviewTempDir::new()?;
+        let fetcher = GitFetcher {
+            cache_dir: tmp.0.clone(),
+        };
+        return add_with(ctx, params, &fetcher);
+    }
     let fetcher = GitFetcher::from_env()?;
     add_with(ctx, params, &fetcher)
 }
@@ -1723,9 +1769,25 @@ fn import(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     Ok(result_for(imported, skipped, false))
 }
 
-/// Default source id from a git URL or shorthand: `<owner>-<repo>` when two
-/// meaningful path segments exist (preventing collisions like `anthropics/skills`
-/// vs `mattpocock/skills`), falling back to the final segment or `upstream`.
+fn strip_git_suffix(s: &str) -> &str {
+    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+fn is_generic_fs_root(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "tmp" | "var" | "home" | "root" | "users" | "mnt" | "opt" | "srv" | "private"
+    )
+}
+
+/// Default source id from a git URL or shorthand: `<owner>-<repo>` (or full
+/// namespace path for multi-level git hosts like GitLab subgroups) normalized
+/// to a valid source name, preventing collisions like `anthropics/skills` vs
+/// `mattpocock/skills`.
 fn source_name_from_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -1750,16 +1812,28 @@ fn source_name_from_url(url: &str) -> String {
         return "upstream".into();
     }
     let last_raw = segments.pop().unwrap_or("");
-    let repo = slugify(last_raw.strip_suffix(".git").unwrap_or(last_raw));
+    let repo = slugify(strip_git_suffix(last_raw));
+
+    if !is_file {
+        let mut parts: Vec<String> = segments
+            .into_iter()
+            .map(slugify)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !repo.is_empty() {
+            parts.push(repo);
+        }
+        return if parts.is_empty() {
+            "upstream".into()
+        } else {
+            parts.join("-")
+        };
+    }
 
     let owner = segments.pop().and_then(|parent| {
-        let generic_fs_root = is_file
-            && segments.is_empty()
-            && matches!(
-                parent.to_ascii_lowercase().as_str(),
-                "tmp" | "var" | "home" | "root" | "users" | "mnt" | "opt" | "srv" | "private"
-            );
-        if generic_fs_root {
+        let only_generic_roots =
+            is_generic_fs_root(parent) && segments.iter().all(|s| is_generic_fs_root(s));
+        if only_generic_roots {
             None
         } else {
             let s = slugify(parent);
@@ -2633,6 +2707,14 @@ mod tests {
         assert_eq!(
             source_name_from_url("ssh://git@github.com/vercel-labs/agent-skills.git"),
             "vercel-labs-agent-skills"
+        );
+        assert_eq!(
+            source_name_from_url("https://gitlab.com/org-a/team/skills.git"),
+            "org-a-team-skills"
+        );
+        assert_eq!(
+            source_name_from_url("https://gitlab.com/org-b/team/skills.git"),
+            "org-b-team-skills"
         );
         assert_eq!(
             source_name_from_url("anthropics/skills"),

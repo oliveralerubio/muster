@@ -193,13 +193,12 @@ impl Checkout {
         }
 
         let base = self.contained_path(&remote.name, None)?;
-        let mut selected: Option<(Option<String>, bool, Vec<String>)> = None;
-        let mut alternatives: Vec<String> = Vec::new();
+        let mut candidates: Vec<(Option<String>, bool, Vec<String>, String)> = Vec::new();
 
         // 1. Repo root subdirectories (`./<skill>/SKILL.md`)
         let root_names = scan_skill_subdirs(&base, &remote.name, None)?;
         if !root_names.is_empty() {
-            selected = Some((None, false, root_names));
+            candidates.push((None, false, root_names, ".".to_string()));
         }
 
         // 2-4. Standard subdirectories (`skills`, `.agents/skills`, `.claude/skills`)
@@ -221,11 +220,12 @@ impl Checkout {
             }
             let names = scan_skill_subdirs(&canonical, &remote.name, Some(candidate))?;
             if !names.is_empty() {
-                if selected.is_none() {
-                    selected = Some((Some(candidate.to_string()), false, names));
-                } else {
-                    alternatives.push(candidate.to_string());
-                }
+                candidates.push((
+                    Some(candidate.to_string()),
+                    false,
+                    names,
+                    candidate.to_string(),
+                ));
             }
         }
 
@@ -233,31 +233,50 @@ impl Checkout {
         if let Some(single) = read_single_skill_name(&base, &remote.name, ".")? {
             match single {
                 Ok(name) => {
-                    if selected.is_none() {
-                        selected = Some((Some(".".to_string()), true, vec![name]));
-                    } else {
-                        alternatives.push("SKILL.md".to_string());
-                    }
+                    candidates.push((
+                        Some(".".to_string()),
+                        true,
+                        vec![name],
+                        "SKILL.md".to_string(),
+                    ));
                 }
-                Err(err) if selected.is_none() => return Err(err),
+                Err(err) if candidates.is_empty() => return Err(err),
                 Err(_) => {}
             }
         }
 
-        match selected {
-            Some((path, single_skill, names)) => Ok(DiscoveredSkills {
-                path,
-                single_skill,
-                names,
-                alternatives,
-            }),
-            None => Ok(DiscoveredSkills {
+        if candidates.is_empty() {
+            return Ok(DiscoveredSkills {
                 path: None,
                 single_skill: false,
                 names: Vec::new(),
                 alternatives: Vec::new(),
-            }),
+            });
         }
+
+        // When specific skills were requested (`@skill` or `--include`), prefer
+        // the highest-priority standard root that contains all of them so a
+        // requested skill in another standard layout is not hidden.
+        let chosen_idx = if !remote.include.is_empty() {
+            candidates
+                .iter()
+                .position(|(_, _, names, _)| remote.include.iter().all(|req| names.contains(req)))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let (path, single_skill, names, _) = candidates.remove(chosen_idx);
+        let alternatives = candidates
+            .into_iter()
+            .map(|(_, _, _, label)| label)
+            .collect();
+        Ok(DiscoveredSkills {
+            path,
+            single_skill,
+            names,
+            alternatives,
+        })
     }
 }
 
