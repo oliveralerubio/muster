@@ -206,6 +206,11 @@ fn fetch(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let audit = LocalAudit {
         state_dir: ctx.state_dir.clone(),
     };
+    // Connections answer first: the vault's provider refuses to reveal a token.
+    let connections = crate::connections::LocalCredentials {
+        config_dir: ctx.config_dir.clone(),
+        state_dir: ctx.state_dir.clone(),
+    };
     let vault = ProviderCredentials::new(&ctx.config_dir, &ctx.state_dir);
     let transport = broker::net::HttpTransport;
     let broker = Broker {
@@ -213,7 +218,7 @@ fn fetch(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         identities: &identities,
         approvals: &approvals,
         audit: &audit,
-        credentials: &[&vault],
+        credentials: &[&connections, &vault],
         transport: &transport,
         limits,
     };

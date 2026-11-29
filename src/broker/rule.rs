@@ -53,8 +53,9 @@ pub struct Rule {
 
 /// The rule of a policy: its catalog service, else its `fetch` table.
 pub fn resolve(policy: &SecretPolicy) -> Option<Rule> {
-    if let Some(id) = &policy.service {
-        let service = services::find(id)?;
+    // A connection's `service` may name an OAuth provider outside this
+    // catalog; its `fetch` table is the rule then (see `validate_policy`).
+    if let Some(service) = policy.service.as_deref().and_then(services::find) {
         let injection = match service.inject {
             Inject::Bearer => Injection::Header {
                 name: "Authorization".into(),

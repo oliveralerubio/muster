@@ -22,7 +22,7 @@ pub mod store;
 use std::path::{Path, PathBuf};
 
 use crate::errors::MusterError;
-use crate::secrets::SecretValue;
+use crate::secrets::{SecretRef, SecretValue};
 
 pub use oauth::{OAuthApp, OAuthError, TokenResponse};
 pub use providers::{Catalog, ProviderSpec};
@@ -312,6 +312,30 @@ fn usable(record: &TokenRecord, now: i64) -> Result<Option<SecretValue>, MusterE
         };
     }
     Ok(None)
+}
+
+/// `credential_for` as a link of the `secret_fetch` credential chain.
+impl crate::broker::CredentialResolver for Connections<'_> {
+    fn resolve(&self, reference: &SecretRef) -> Result<Option<SecretValue>, MusterError> {
+        credential_for(self, reference.as_str())
+    }
+}
+
+/// The self-hosted link of the chain: opens this machine's connections only
+/// for an `oauth://` reference, so a broken catalog never blocks other secrets.
+pub struct LocalCredentials {
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+}
+
+impl crate::broker::CredentialResolver for LocalCredentials {
+    fn resolve(&self, reference: &SecretRef) -> Result<Option<SecretValue>, MusterError> {
+        if connection_id(reference.as_str()).is_none() {
+            return Ok(None);
+        }
+        let local = Local::open(&self.config_dir, &self.state_dir)?;
+        credential_for(&local.connections(), reference.as_str())
+    }
 }
 
 /// A valid access token for `reference`, refreshed first when it is about to

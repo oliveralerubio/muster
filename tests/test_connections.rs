@@ -738,6 +738,78 @@ fn connection_obeys_allow_and_approval_like_any_secret() {
     s.assert_never_printed(&access);
 }
 
+// 9. `secret_fetch` with a connection reference calls the API with the
+//    current access token (renewed first when it expired), and neither the
+//    access token nor the refresh token reaches the agent.
+#[test]
+fn secret_fetch_uses_the_current_connection_token_without_showing_it() {
+    let s = Setup::new(true);
+    s.fake.state().expires_in = Some(1);
+    assert!(s.connect(&["--allow", "claude"]).ok());
+    // The fake provider is not in the broker's service catalog: it needs a
+    // usage rule, like any API outside the catalog.
+    let path = s.env.config_dir().join("muster.toml");
+    let mut manifest = std::fs::read_to_string(&path).unwrap();
+    let port = s.fake.port;
+    manifest.push_str(&format!(
+        "\n[secrets.\"oauth://fake\".fetch]\nhosts = [\"127.0.0.1:{port}\"]\nmethods = [\"GET\"]\npaths = [\"/api/**\"]\nprivate_network = true\n"
+    ));
+    std::fs::write(&path, manifest).unwrap();
+    s.ok(&["trust", "resign", "--yes"]);
+    std::thread::sleep(PAST_EXPIRY);
+
+    let url = format!("{}/api/user", s.fake.base());
+    let result = s.ok(&[
+        "secret",
+        "fetch",
+        "oauth://fake",
+        "--agent",
+        "claude",
+        "--url",
+        &url,
+    ]);
+    assert_eq!(result["status"], 200, "{result}");
+    assert!(result.to_string().contains("octo-fake"), "{result}");
+    let state = s.fake.state();
+    assert_eq!(
+        state.refresh_requests, 1,
+        "the expired token was renewed once"
+    );
+    assert_eq!(state.api_bearers.last(), state.issued_access.last());
+    let (access, refresh) = (state.issued_access.clone(), state.issued_refresh.clone());
+    drop(state);
+    for token in access.iter().chain(&refresh) {
+        s.assert_never_printed(token);
+    }
+    // Outside the rule nothing is sent, and other agents are refused.
+    let other = format!("{}/token", s.fake.base());
+    let (_, envelope) = s.json(&[
+        "secret",
+        "fetch",
+        "oauth://fake",
+        "--agent",
+        "claude",
+        "--url",
+        &other,
+    ]);
+    assert_eq!(envelope["ok"], false, "{envelope}");
+    let (_, envelope) = s.json(&[
+        "secret",
+        "fetch",
+        "oauth://fake",
+        "--agent",
+        "codex",
+        "--url",
+        &url,
+    ]);
+    assert_eq!(
+        diag_code(&envelope),
+        "secret_not_allowed_for_agent",
+        "{envelope}"
+    );
+    assert_eq!(s.fake.state().api_bearers.len(), 1);
+}
+
 // 12. A provider that echoes what it received in its error text (the refresh
 //     token, the PKCE verifier, the client secret) never gets those values
 //     printed or stored in a readable message.

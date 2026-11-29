@@ -24,6 +24,9 @@ each provider. It takes a few minutes per provider and you do it once.
    `muster secret allow oauth://github --entry claude`. Add
    `approval = "each"` in `muster.toml`, or pass `--approval each` to
    `connection add`, to approve every use.
+5. The agent calls `secret_fetch` with `oauth://<id>`. Muster renews the
+   token if needed, attaches it to the request and removes it from the
+   answer.
 
 The tokens live only on the machine that connected the account. Connect on
 the machine that runs the agents' MCP server.
@@ -142,3 +145,13 @@ refresh = true
 
 Custom ids cannot reuse a built-in id, and endpoints must use HTTPS unless
 they run on 127.0.0.1.
+
+`secret_fetch` knows where to send the token of a built-in provider (the
+`service` catalog, `muster secret services`). A custom provider needs a usage
+rule next to its declaration in `muster.toml`:
+
+```toml
+[secrets."oauth://gitlab-corp".fetch]
+hosts = ["gitlab.corp.example"]
+paths = ["/api/v4/**"]
+```
