@@ -126,6 +126,10 @@ pub(crate) fn init(r: &Value) -> String {
             "\nRecovery key. Muster shows it this once and never stores it. Keep it offline:\n",
         );
         t.push_str(&format!("  {key}\n"));
+    } else if let Some(path) = r["recovery_key_file"].as_str() {
+        t.push_str(&format!(
+            "\nRecovery key written to {path}. Move it offline and delete the local file.\n"
+        ));
     }
     t.push_str("\nNext steps:\n");
     t.push_str("  muster agents apply              write the shared config into each agent\n");

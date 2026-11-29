@@ -437,7 +437,11 @@ fn with_governance_of(m: &Manifest, from: &Manifest) -> Manifest {
     m.members = from.members.clone();
     m.groups = from.groups.clone();
     m.ai_providers = from.ai_providers.clone();
+    let register = m.mcp_server.and_then(|server| server.register);
     m.mcp_server = from.mcp_server.clone();
+    if m.mcp_server.is_some() || register.is_some() {
+        m.mcp_server.get_or_insert_with(Default::default).register = register;
+    }
     m.team = from.team.clone();
     for (name, profile) in m.profiles.iter_mut() {
         profile.ai_providers = from
@@ -980,4 +984,71 @@ pub(crate) fn without_path(
     })();
     let _ = std::fs::remove_file(&index);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_builtin_registration_conflict_with_an_accepted_reveal() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        git_lines(&dir, &["init", "--quiet"]).unwrap();
+        let commit_manifest = |text: &str| {
+            std::fs::write(dir.join(manifest::FILE_NAME), text).unwrap();
+            crate::git::commit_if_configured(&dir, "Edit manifest").unwrap();
+            git_lines(&dir, &["rev-parse", "HEAD"]).unwrap().remove(0)
+        };
+        let base = commit_manifest("version = 1\n[mcp_server]\nregister = true\n");
+        let local = commit_manifest("version = 1\n[mcp_server]\nregister = false\n");
+        git_lines(&dir, &["reset", "--hard", &base]).unwrap();
+        let accepted = commit_manifest(
+            "version = 1\n[mcp_server]\nregister = true\nreveal = ['native://ci/token']\n",
+        );
+
+        let mut ctx = Context::new(crate::context::Globals {
+            config: Some(dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        ctx.state_dir = temp.path().join("state");
+        let mut report = Replay::default();
+        replay_manifest(
+            &ctx,
+            &Fork {
+                base,
+                local,
+                accepted,
+            },
+            Scope::UnsignedOnly,
+            &mut report,
+        )
+        .unwrap();
+
+        let manifest = Manifest::load(&dir).unwrap();
+        let server = manifest.mcp_server.unwrap();
+        assert_eq!(server.register, Some(true));
+        assert_eq!(server.reveal, ["native://ci/token"]);
+        assert_eq!(
+            report
+                .collisions
+                .iter()
+                .map(|item| item.subject.as_str())
+                .collect::<Vec<_>>(),
+            ["muster.toml"]
+        );
+    }
+
+    #[test]
+    fn ignores_a_reveal_only_edit_when_the_base_has_no_mcp_server_table() {
+        let base = Manifest::parse("version = 1\n", "base").unwrap();
+        let edited = Manifest::parse(
+            "version = 1\n[mcp_server]\nreveal = ['native://ci/token']\n",
+            "local",
+        )
+        .unwrap();
+        assert!(with_governance_of(&edited, &base).mcp_server.is_none());
+    }
 }

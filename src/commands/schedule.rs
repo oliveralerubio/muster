@@ -249,6 +249,11 @@ fn disable(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     Ok(json!({ "enabled": false, "removed": removed, "dry_run": ctx.dry_run }))
 }
 
+/// Whether any periodic sync scheduler unit is currently installed.
+pub(crate) fn is_enabled() -> bool {
+    Units::locate().is_ok_and(|units| !units.installed().is_empty())
+}
+
 fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let installed = Units::locate()?.installed();
     let backend = installed.first().map(|(b, _)| b.as_str());

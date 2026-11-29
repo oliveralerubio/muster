@@ -218,6 +218,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::mcp_server::LIST,
     crate::commands::mcp_server::ADD,
     crate::commands::mcp_server::RM,
+    crate::commands::mcp_server::BUILTIN,
+    crate::commands::mcp_server::REVEAL,
     crate::commands::schedule::ENABLE,
     crate::commands::schedule::DISABLE,
     crate::commands::schedule::STATUS,
