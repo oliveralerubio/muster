@@ -5,6 +5,7 @@ Index of documentation, references, guides, security notes, and architectural de
 ## Guides
 
 - [Connect a machine to Muster Cloud](guides/cloud.md). Account login, linking, verified sync, export, and local cleanup on the CLI side.
+- [Releasing Muster](guides/releasing.md). How a merge to `main` becomes a tested release, and the prerelease gate before the installer serves it.
 - [Guía del Modo Equipo (Team Mode)](guides/team-mode.md). Guía paso a paso para configurar repositorios compartidos, flujos de invitación, enrolamiento de máquinas, quórum de administradores, revocación y rotación de secretos.
 
 ## Reference

@@ -2,7 +2,9 @@
 
 ## Install script options
 
-The POSIX shell installer ([`install.sh`](../../install.sh)) is tested in CI. It detects your OS and architecture (Linux and macOS, `x86_64` and `aarch64`), downloads the release tarball, verifies the tarball's SHA-256 checksum against `SHA256SUMS`, and installs the binary to `~/.local/bin`, telling you how to extend your `PATH` if the directory is not on it.
+The POSIX shell installer ([`install.sh`](../../install.sh)) is tested in CI, and every release is installed with it on Linux and macOS before it becomes the latest one. It detects your OS and architecture (Linux and macOS, `x86_64` and `aarch64`), downloads `SHA256SUMS` and the release tarball, verifies the tarball's SHA-256 checksum, and installs the binary to `~/.local/bin`, telling you how to extend your `PATH` if the directory is not on it. On Linux it installs the static build, which has no glibc requirement; for releases that have no static build (v0.1.0) it installs the glibc build. It renames the new binary over the old one, so running the same command again upgrades Muster even while `muster` is running.
+
+See [releasing](../guides/releasing.md) for how releases are built and published.
 
 Override defaults with optional environment variables:
 

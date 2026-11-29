@@ -34,6 +34,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 ## Guides and reference
 
 - [Connect a machine to Muster Cloud](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/cloud.md): Optional hosted transport (`muster cloud` login, workspaces, link, verified sync, export, and local cleanup).
+- [Releasing Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/releasing.md): Automatic releases after CI on `main`, static Linux builds, and the prerelease install gate.
 - [Team mode guide](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/team-mode.md): Multi-user GitOps setup, roles (`admin`/`member`), secret groups, and quorum approvals.
 - [Installation and pinned agent CLIs](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/installation.md): Installer environment variables, Cargo builds, and `muster.lock` binary pins.
 - [Importing what your agents already use](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/import.md): `muster import agents` for existing instructions, MCP servers, models, subagents and skills.

@@ -19,7 +19,9 @@ The installer verifies the release tarball against `SHA256SUMS` and places `must
 
 ## Platforms
 
-Linux, WSL2 and macOS. Native Windows is not supported.
+Linux, WSL2 and macOS, on x86_64 and aarch64. Native Windows is not supported.
+The Linux release binary is statically linked against musl, so it has no glibc
+requirement: it runs on any distribution, including Alpine and Debian 11.
 
 ## Quick start
 

@@ -58,30 +58,38 @@ hash_of() { # sha-256 of $1, portable
 
 # ---------------------------------------------------------------- fixtures --
 
-TARGETS=(
-    x86_64-unknown-linux-gnu
-    aarch64-unknown-linux-gnu
-    x86_64-apple-darwin
-    aarch64-apple-darwin
-)
-
-for target in "${TARGETS[@]}"; do
-    staging="$WORK/staging-$target"
-    mkdir -p "$staging"
-    # Fake but executable "binary" that identifies its target when run.
-    printf '#!/bin/sh\necho muster-fixture-%s\n' "$target" >"$staging/muster"
-    chmod +x "$staging/muster"
-    cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$staging/"
-    tar -czf "$FIXTURE/muster-v0.1.0-$target.tar.gz" -C "$staging" muster LICENSE README.md
-done
-
-# SHA256SUMS with the hashes of the *good* tarballs.
-(
-    cd "$FIXTURE"
-    for f in ./*.tar.gz; do
-        echo "$(hash_of "$f")  $(basename "$f")"
+# Release fixtures, one directory per tag, like GitHub's download URLs:
+#   v0.1.0: gnu and darwin builds only (the real v0.1.0 has no musl build)
+#   v0.2.0: gnu, musl and darwin builds
+make_release() { # tag target...
+    local tag="$1" target staging
+    shift
+    mkdir -p "$FIXTURE/$tag"
+    for target in "$@"; do
+        staging="$WORK/staging-$tag-$target"
+        mkdir -p "$staging"
+        # Fake but executable "binary" that identifies its release when run.
+        printf '#!/bin/sh\necho muster-fixture-%s-%s\n' "$tag" "$target" >"$staging/muster"
+        chmod +x "$staging/muster"
+        cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$staging/"
+        tar -czf "$FIXTURE/$tag/muster-$tag-$target.tar.gz" -C "$staging" muster LICENSE README.md
     done
-) >"$FIXTURE/SHA256SUMS"
+    # SHA256SUMS with the hashes of the *good* tarballs.
+    (
+        cd "$FIXTURE/$tag"
+        for f in ./*.tar.gz; do
+            echo "$(hash_of "$f")  $(basename "$f")"
+        done
+    ) >"$FIXTURE/$tag/SHA256SUMS"
+}
+
+make_release v0.1.0 \
+    x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+    x86_64-apple-darwin aarch64-apple-darwin
+make_release v0.2.0 \
+    x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+    x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+    x86_64-apple-darwin aarch64-apple-darwin
 
 # ------------------------------------------------------------------- mocks --
 
@@ -105,17 +113,16 @@ echo "$url" >>"$MOCK_LOG"
 case "$url" in
     */releases/latest)
         if [ "$mode" = "effective-url" ]; then
-            printf '%s' "https://github.com/oliveralerubio/muster/releases/tag/v0.1.0"
+            printf '%s' "https://github.com/oliveralerubio/muster/releases/tag/${MOCK_LATEST:-v0.1.0}"
         fi
         ;;
-    */SHA256SUMS)
-        cp "$MOCK_FIXTURE/SHA256SUMS" "$out"
-        ;;
-    *muster-*.tar.gz)
-        if [ "${MOCK_CORRUPT:-0}" = "1" ]; then
-            { cat "$MOCK_FIXTURE/$(basename "$url")"; printf 'CORRUPTION'; } >"$out"
+    */releases/download/*)
+        file="$MOCK_FIXTURE/${url#*/releases/download/}"
+        [ -f "$file" ] || { printf 'curl: (22) 404 Not Found: %s\n' "$url" >&2; exit 22; }
+        if [ "${MOCK_CORRUPT:-0}" = "1" ] && [[ "$file" == *.tar.gz ]]; then
+            { cat "$file"; printf 'CORRUPTION'; } >"$out"
         else
-            cp "$MOCK_FIXTURE/$(basename "$url")" "$out"
+            cp "$file" "$out"
         fi
         ;;
     *)
@@ -145,16 +152,15 @@ echo "$url" >>"$MOCK_LOG"
 case "$url" in
     */releases/latest)
         printf '  HTTP/1.1 302 Found\n' >&2
-        printf '  Location: https://github.com/oliveralerubio/muster/releases/tag/v0.1.0\n' >&2
+        printf '  Location: https://github.com/oliveralerubio/muster/releases/tag/%s\n' "${MOCK_LATEST:-v0.1.0}" >&2
         ;;
-    */SHA256SUMS)
-        cp "$MOCK_FIXTURE/SHA256SUMS" "$out"
-        ;;
-    *muster-*.tar.gz)
-        if [ "${MOCK_CORRUPT:-0}" = "1" ]; then
-            { cat "$MOCK_FIXTURE/$(basename "$url")"; printf 'CORRUPTION'; } >"$out"
+    */releases/download/*)
+        file="$MOCK_FIXTURE/${url#*/releases/download/}"
+        [ -f "$file" ] || { printf 'wget: server returned error: HTTP/1.1 404 Not Found\n' >&2; exit 8; }
+        if [ "${MOCK_CORRUPT:-0}" = "1" ] && [[ "$file" == *.tar.gz ]]; then
+            { cat "$file"; printf 'CORRUPTION'; } >"$out"
         else
-            cp "$MOCK_FIXTURE/$(basename "$url")" "$out"
+            cp "$file" "$out"
         fi
         ;;
     *)
@@ -254,14 +260,14 @@ assert_contains "install normalizes version without v prefix" "$(cat "$requests"
 assert_contains "install downloads SHA256SUMS" "$(cat "$requests")" "SHA256SUMS"
 installed_marker="$("$dest/muster" 2>/dev/null || true)"
 assert_eq "installed binary is the fixture binary and is executable" \
-    "$installed_marker" "muster-fixture-aarch64-apple-darwin"
+    "$installed_marker" "muster-fixture-v0.1.0-aarch64-apple-darwin"
 
 dest="$WORK/dest2"
 run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
     MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest"
 assert_eq "install (Linux, explicit v-tag) exits 0" "$status" "0"
 installed_marker="$("$dest/muster" 2>/dev/null || true)"
-assert_eq "installed Linux binary works" "$installed_marker" "muster-fixture-x86_64-unknown-linux-gnu"
+assert_eq "installed Linux binary works" "$installed_marker" "muster-fixture-v0.1.0-x86_64-unknown-linux-gnu"
 
 echo "# latest version resolution"
 
@@ -295,7 +301,7 @@ echo "# wget fallback"
 wget_only="$WORK/bin-wget-only"
 mkdir -p "$wget_only"
 cp "$FAKE_BIN/wget" "$FAKE_BIN/uname" "$wget_only/"
-for tool in sh bash mktemp tar gzip gunzip mkdir cp chmod rm sed awk cut tail sha256sum shasum basename cat; do
+for tool in sh bash mktemp tar gzip gunzip mkdir cp mv chmod rm sed awk cut tail sha256sum shasum basename cat; do
     src="$(command -v "$tool" 2>/dev/null || true)"
     if [ -n "$src" ]; then
         ln -s "$src" "$wget_only/$tool"
@@ -309,7 +315,7 @@ assert_eq "install via wget exits 0" "$status" "0"
 assert_contains "wget resolves the latest tag via Location header" "$(cat "$requests")" \
     "releases/download/v0.1.0/muster-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
 installed_marker="$("$dest/muster" 2>/dev/null || true)"
-assert_eq "wget-installed binary works" "$installed_marker" "muster-fixture-x86_64-unknown-linux-gnu"
+assert_eq "wget-installed binary works" "$installed_marker" "muster-fixture-v0.1.0-x86_64-unknown-linux-gnu"
 
 echo "# wget latest version resolution"
 
@@ -324,7 +330,117 @@ assert_contains "wget without MUSTER_VERSION requests /releases/latest" "$(cat "
 assert_contains "wget latest resolution downloads the v0.1.0 asset" "$(cat "$requests")" \
     "releases/download/v0.1.0/muster-v0.1.0-x86_64-unknown-linux-gnu.tar.gz"
 installed_marker="$([[ -e "$dest/muster" ]] && "$dest/muster" 2>/dev/null || true)"
-assert_eq "wget latest-installed binary works" "$installed_marker" "muster-fixture-x86_64-unknown-linux-gnu"
+assert_eq "wget latest-installed binary works" "$installed_marker" "muster-fixture-v0.1.0-x86_64-unknown-linux-gnu"
+
+echo "# musl preferred when listed"
+
+dest="$WORK/dest-musl"
+run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest"
+assert_eq "install of a release with musl builds exits 0" "$status" "0"
+installed_marker="$("$dest/muster" 2>/dev/null || true)"
+assert_eq "musl preferred when listed (x86_64)" "$installed_marker" "muster-fixture-v0.2.0-x86_64-unknown-linux-musl"
+assert_contains "output names the musl target" "$output" "x86_64-unknown-linux-musl"
+if grep -q 'linux-gnu' "$requests"; then
+    ko "the gnu tarball was downloaded although a musl one is listed"
+else
+    ok "the gnu tarball is not downloaded when a musl one is listed"
+fi
+assert_eq "SHA256SUMS is downloaded before the tarball" \
+    "$(grep -n 'releases/download' "$requests" | head -n 1 | sed 's/.*\///')" "SHA256SUMS"
+
+dest="$WORK/dest-musl-arm"
+run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=aarch64 \
+    MUSTER_VERSION=0.2.0 MUSTER_INSTALL_DIR="$dest"
+installed_marker="$("$dest/muster" 2>/dev/null || true)"
+assert_eq "musl preferred when listed (aarch64)" "$installed_marker" "muster-fixture-v0.2.0-aarch64-unknown-linux-musl"
+
+dest="$WORK/dest-musl-wget"
+RUN_INSTALL_PATH="$wget_only" run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest"
+installed_marker="$("$dest/muster" 2>/dev/null || true)"
+assert_eq "musl preferred when listed (wget)" "$installed_marker" "muster-fixture-v0.2.0-x86_64-unknown-linux-musl"
+
+dest="$WORK/dest-darwin-v2"
+run_install sh MOCK_UNAME_S=Darwin MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest"
+installed_marker="$("$dest/muster" 2>/dev/null || true)"
+assert_eq "macOS ignores Linux builds" "$installed_marker" "muster-fixture-v0.2.0-x86_64-apple-darwin"
+
+echo "# gnu fallback when musl is not listed"
+
+dest="$WORK/dest-gnu"
+run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=aarch64 \
+    MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest"
+assert_eq "install of a release without musl builds exits 0" "$status" "0"
+installed_marker="$("$dest/muster" 2>/dev/null || true)"
+assert_eq "gnu fallback when musl is not listed" "$installed_marker" "muster-fixture-v0.1.0-aarch64-unknown-linux-gnu"
+if grep -q 'linux-musl' "$requests"; then
+    ko "a musl tarball was requested although SHA256SUMS does not list it"
+else
+    ok "no musl tarball is requested when SHA256SUMS does not list it"
+fi
+
+echo "# reinstall over an existing binary"
+
+dest="$WORK/dest-reinstall"
+run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest"
+run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest"
+assert_eq "reinstall over an existing binary exits 0" "$status" "0"
+installed_marker="$("$dest/muster" 2>/dev/null || true)"
+assert_eq "reinstall replaces the existing binary" "$installed_marker" "muster-fixture-v0.2.0-x86_64-unknown-linux-musl"
+assert_eq "reinstall leaves no temporary file behind" "$(ls -A "$dest")" "muster"
+
+# A real executable that keeps running: a copy of `sleep`, published as a
+# release. Copying over a running binary fails on Linux with "Text file busy";
+# install.sh must rename the new binary into place instead.
+sleep_bin="$(command -v sleep)"
+busy_staging="$WORK/staging-busy"
+mkdir -p "$busy_staging" "$FIXTURE/v0.1.9"
+cp "$sleep_bin" "$busy_staging/muster"
+chmod +x "$busy_staging/muster"
+for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+    tar -czf "$FIXTURE/v0.1.9/muster-v0.1.9-$target.tar.gz" -C "$busy_staging" muster
+done
+(
+    cd "$FIXTURE/v0.1.9"
+    for f in ./*.tar.gz; do
+        echo "$(hash_of "$f")  $(basename "$f")"
+    done
+) >"$FIXTURE/v0.1.9/SHA256SUMS"
+
+dest="$WORK/dest-busy"
+run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.1.9 MUSTER_INSTALL_DIR="$dest"
+assert_eq "install of the long-running binary exits 0" "$status" "0"
+"$dest/muster" 30 &
+busy_pid=$!
+# Wait until the kernel runs the binary, so it is really busy.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ "$(readlink "/proc/$busy_pid/exe" 2>/dev/null || true)" = "$dest/muster" ] && break
+    sleep 0.2
+done
+if [ "$(uname -s)" = Linux ]; then
+    if cp "$sleep_bin" "$dest/muster" 2>/dev/null; then
+        ko "precondition: copying over the running binary should fail on Linux"
+    else
+        ok "precondition: copying over the running binary fails (Text file busy)"
+    fi
+fi
+run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest"
+assert_eq "reinstall while the old binary runs exits 0" "$status" "0"
+installed_marker="$("$dest/muster" 2>/dev/null || true)"
+assert_eq "reinstall while running installs the new binary" "$installed_marker" "muster-fixture-v0.2.0-x86_64-unknown-linux-musl"
+if kill -0 "$busy_pid" 2>/dev/null; then
+    ok "the running old binary keeps running"
+else
+    ko "the running old binary died during reinstall"
+fi
+kill "$busy_pid" 2>/dev/null || true
+wait "$busy_pid" 2>/dev/null || true
 
 echo "# PATH advice"
 
