@@ -179,7 +179,7 @@ contract! {
         init(&env);
         run(&env, &["secret", "get", "native://ci/token", "--agent", "unknown"])
     }, |diag| {
-        assert!(suggestion(&diag).contains("claude, codex, opencode, antigravity, pi, hermes"), "{diag}");
+        assert!(suggestion(&diag).contains("claude, codex, opencode, antigravity, pi, cursor, copilot, hermes"), "{diag}");
     };
 
     governance_mismatch: 5, |env| {
@@ -283,7 +283,8 @@ fn why_names_valid_agent_ids() {
     init(&env);
     let (out, envelope) = run(&env, &["why", "--agent", "nope", "muster"]);
     let diag = failure(out, &envelope, 2, "unknown_agent_id");
-    assert!(suggestion(&diag).contains("claude, codex, opencode, antigravity, pi, hermes"));
+    assert!(suggestion(&diag)
+        .contains("claude, codex, opencode, antigravity, pi, cursor, copilot, hermes"));
 }
 
 #[test]
