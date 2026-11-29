@@ -24,8 +24,8 @@ use crate::manifest::{self, Manifest, SkillRemote};
 use crate::output::{Diagnostic, Severity};
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
 use crate::skills::lifecycle::{
-    self, read_upstream, CheckFinding, CheckReport, CheckTarget, UpdateDiagnostic, UpdatePlan,
-    UpdateSelection, UpstreamSkill,
+    self, read_upstream, read_upstream_metadata, CheckFinding, CheckReport, CheckTarget,
+    UpdateDiagnostic, UpdatePlan, UpdateSelection, UpstreamSkill,
 };
 use crate::skills::lock::{self, LockEntry, SkillsLock};
 use crate::skills::upstream::{
@@ -878,8 +878,8 @@ fn parse_github_shorthand(raw: &str) -> Result<RemoteTarget, MusterError> {
 }
 
 /// Normalize `--url`: keep full git URLs (`https://`, `http://`, `ssh://`,
-/// `file://`, `git@host:owner/repo`) untouched and expand `owner/repo[@skill]`
-/// shorthand.
+/// `file://`, `git@host:owner/repo`) and absolute local paths untouched, and
+/// expand `owner/repo[@skill]` shorthand.
 fn resolve_url_param(raw: &str) -> Result<RemoteTarget, MusterError> {
     if raw.is_empty() {
         return Err(MusterError::Usage("url must not be empty".into()));
@@ -894,7 +894,7 @@ fn resolve_url_param(raw: &str) -> Result<RemoteTarget, MusterError> {
             "url must not contain control characters".into(),
         ));
     }
-    if raw.contains("://") || raw.contains(':') {
+    if raw.contains("://") || raw.contains(':') || raw.starts_with('/') {
         return Ok(RemoteTarget {
             url: raw.to_string(),
             inline_skill: None,
@@ -938,7 +938,13 @@ impl PreviewTempDir {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             let dir = base.join(format!("muster-skill-preview-{pid}-{nanos}-{seq}"));
-            match std::fs::create_dir(&dir) {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
@@ -1770,8 +1776,9 @@ fn import(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 }
 
 fn strip_git_suffix(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
-        &s[..s.len() - 4]
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".git") {
+        &s[..bytes.len() - 4]
     } else {
         s
     }
@@ -1793,7 +1800,7 @@ fn source_name_from_url(url: &str) -> String {
     if trimmed.is_empty() {
         return "upstream".into();
     }
-    let is_file = trimmed.starts_with("file://");
+    let is_local_path = trimmed.starts_with("file://") || trimmed.starts_with('/');
     let path = if let Some(rest) = trimmed.strip_prefix("file://") {
         rest.strip_prefix("localhost/").unwrap_or(rest)
     } else if let Some((_, rest)) = trimmed.split_once("://") {
@@ -1814,7 +1821,7 @@ fn source_name_from_url(url: &str) -> String {
     let last_raw = segments.pop().unwrap_or("");
     let repo = slugify(strip_git_suffix(last_raw));
 
-    if !is_file {
+    if !is_local_path {
         let mut parts: Vec<String> = segments
             .into_iter()
             .map(slugify)
@@ -1964,14 +1971,14 @@ fn list_remote(
             ));
             continue;
         }
-        let skill = read_upstream(&checkout, &remote, name)?.ok_or_else(|| {
+        let meta = read_upstream_metadata(&checkout, &remote, name)?.ok_or_else(|| {
             MusterError::Operational(format!("cannot read upstream skill '{name}'"))
         })?;
         listed.push(json!({
             "name": name,
-            "description": skill.description,
-            "version": skill.version,
-            "deprecated": skill.deprecated,
+            "description": meta.description,
+            "version": meta.version,
+            "deprecated": meta.deprecated,
         }));
     }
     if listed.is_empty() {
@@ -2729,6 +2736,12 @@ mod tests {
             "org-b-skills"
         );
         assert_eq!(source_name_from_url("file:///tmp/.tmpAbC"), "tmpabc");
+        assert_eq!(source_name_from_url("file:///tmp/caféabc"), "caf-abc");
+        assert_eq!(source_name_from_url("file:///tmp/café.GIT"), "caf");
+        assert_eq!(
+            source_name_from_url("/tmp/upstream/local-skill-repo"),
+            "upstream-local-skill-repo"
+        );
         assert_eq!(
             source_name_from_url("https://example.com/skills.git"),
             "skills"
@@ -2816,6 +2829,7 @@ mod tests {
             "ssh://git@github.com/anthropics/skills.git",
             "git@github.com:anthropics/skills.git",
             "file:///tmp/my-repo",
+            "/tmp/upstream/local-skill-repo",
         ] {
             assert_eq!(
                 resolve_url_param(full).unwrap(),
@@ -2902,6 +2916,18 @@ mod tests {
         conflict.set("include", json!(["other"]));
         let err = add_with(&mut ctx, &conflict, &fetcher).unwrap_err();
         assert!(matches!(err, MusterError::Usage(_)), "{err:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_temp_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PreviewTempDir::new().unwrap();
+        let mode = std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "preview temp dir must be 0700, got {mode:o}");
+        let path = dir.0.clone();
+        drop(dir);
+        assert!(!path.exists());
     }
 
     #[test]

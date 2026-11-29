@@ -84,12 +84,24 @@ pub fn classify(is_local: bool, locked_hash: &str, upstream: &Upstream) -> Skill
 /// `SkillRemote.path` is omitted.
 pub const STANDARD_SKILL_PATHS: &[&str] = &["skills", ".agents/skills", ".claude/skills"];
 
+/// If `rel_path` explicitly targets a single skill via its `SKILL.md` file
+/// (`"SKILL.md"` or `"<dir>/SKILL.md"`), returns `Some(parent_dir)` (`""` for
+/// the repository root).
+pub fn single_skill_parent(rel_path: Option<&str>) -> Option<&str> {
+    let p = rel_path?.trim_end_matches('/');
+    if p == "SKILL.md" {
+        Some("")
+    } else {
+        p.strip_suffix("/SKILL.md")
+    }
+}
+
 /// Result of discovering skills in a fetched checkout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredSkills {
     /// Resolved relative path inside the checkout (`None` for root multi-skill,
-    /// `Some("skills")` etc. for standard subdirectories, `Some(".")` for a
-    /// single-skill root repo, or the explicit `remote.path`).
+    /// `Some("skills")` etc. for standard subdirectories, `Some("SKILL.md")` for
+    /// a single-skill root repo, or the explicit `remote.path`).
     pub path: Option<String>,
     /// True when the resolved path itself holds a single `SKILL.md` directly.
     pub single_skill: bool,
@@ -107,12 +119,20 @@ pub struct Checkout {
 }
 
 impl Checkout {
-    /// Directory holding one subdirectory per skill (`path` of the remote).
+    /// Directory holding one subdirectory per skill (`path` of the remote), or
+    /// the skill directory itself when `path` ends with `SKILL.md`.
     pub fn skills_root(&self, remote: &SkillRemote) -> Result<PathBuf, MusterError> {
         self.root_for_path(remote.path.as_deref())
     }
 
     fn root_for_path(&self, rel_path: Option<&str>) -> Result<PathBuf, MusterError> {
+        if let Some(parent) = single_skill_parent(rel_path) {
+            return if parent.is_empty() || parent == "." {
+                Ok(self.dir.clone())
+            } else {
+                Ok(self.dir.join(relative(parent, "path")?))
+            };
+        }
         match rel_path.filter(|p| !p.is_empty() && *p != ".") {
             Some(p) => Ok(self.dir.join(relative(p, "path")?)),
             None => Ok(self.dir.clone()),
@@ -167,6 +187,22 @@ impl Checkout {
     pub fn discover_skills(&self, remote: &SkillRemote) -> Result<DiscoveredSkills, MusterError> {
         if let Some(explicit) = remote.path.as_deref() {
             let root = self.contained_skills_root(remote)?;
+            if single_skill_parent(Some(explicit)).is_some() {
+                if let Some(single) = read_single_skill_name(&root, &remote.name, explicit)? {
+                    return Ok(DiscoveredSkills {
+                        path: Some(explicit.to_string()),
+                        single_skill: true,
+                        names: vec![single?],
+                        alternatives: Vec::new(),
+                    });
+                }
+                return Ok(DiscoveredSkills {
+                    path: Some(explicit.to_string()),
+                    single_skill: true,
+                    names: Vec::new(),
+                    alternatives: Vec::new(),
+                });
+            }
             let names = scan_skill_subdirs(&root, &remote.name, Some(explicit))?;
             if !names.is_empty() {
                 return Ok(DiscoveredSkills {
@@ -177,8 +213,14 @@ impl Checkout {
                 });
             }
             if let Some(single) = read_single_skill_name(&root, &remote.name, explicit)? {
+                let trimmed = explicit.trim_end_matches('/');
+                let marker = if trimmed.is_empty() || trimmed == "." {
+                    "SKILL.md".to_string()
+                } else {
+                    format!("{trimmed}/SKILL.md")
+                };
                 return Ok(DiscoveredSkills {
-                    path: Some(explicit.to_string()),
+                    path: Some(marker),
                     single_skill: true,
                     names: vec![single?],
                     alternatives: Vec::new(),
@@ -234,7 +276,7 @@ impl Checkout {
             match single {
                 Ok(name) => {
                     candidates.push((
-                        Some(".".to_string()),
+                        Some("SKILL.md".to_string()),
                         true,
                         vec![name],
                         "SKILL.md".to_string(),
@@ -616,7 +658,7 @@ mod tests {
             commit: "abc".into(),
         };
         let found = checkout.discover_skills(&remote_with_path(None)).unwrap();
-        assert_eq!(found.path.as_deref(), Some("."));
+        assert_eq!(found.path.as_deref(), Some("SKILL.md"));
         assert!(found.single_skill);
         assert_eq!(found.names, vec!["solo-skill"]);
         assert!(found.alternatives.is_empty());

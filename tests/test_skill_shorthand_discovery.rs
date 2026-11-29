@@ -219,7 +219,7 @@ fn single_skill_root_repo_full_lifecycle() {
     let env = initialized();
     let added = ok(&env, &["skill", "add", "--url", &file_url(&solo)]);
     assert_eq!(added["source"], "acme-single-skill-repo", "{added}");
-    assert_eq!(added["path"], ".", "{added}");
+    assert_eq!(added["path"], "SKILL.md", "{added}");
     assert_eq!(added["commit"], head1, "{added}");
     assert_eq!(added["skills"][0]["name"], "solo-helper", "{added}");
 
@@ -234,6 +234,24 @@ fn single_skill_root_repo_full_lifecycle() {
 
     let check1 = ok(&env, &["skill", "check", "solo-helper"]);
     assert_eq!(check1["skills"][0]["status"], "up_to_date", "{check1}");
+
+    // Adding a `<name>/SKILL.md` subdirectory upstream must NOT hijack the
+    // root `SKILL.md` subscription or delete `notes.md`.
+    commit_file(
+        &solo,
+        "solo-helper/SKILL.md",
+        "---\nname: solo-helper\ndescription: Decoy child\nversion: 9.9.9\n---\nDecoy.\n",
+        "add child dir with same name",
+    );
+    ok(&env, &["skill", "update", "solo-helper", "--yes"]);
+    assert_eq!(
+        read(&env.config_dir().join("skills/solo-helper/SKILL.md")),
+        SOLO_V1
+    );
+    assert_eq!(
+        read(&env.config_dir().join("skills/solo-helper/notes.md")),
+        "Helper notes v1.\n"
+    );
 
     // Edit upstream root SKILL.md and companion file, verify check + update + apply.
     commit_file(&solo, "SKILL.md", SOLO_V2, "solo v2");
@@ -402,6 +420,35 @@ fn list_does_not_trigger_cloud_pull_recovery() {
     // The interrupted Cloud pull journal and config repo are untouched.
     assert!(journal.is_file());
     assert_eq!(read(&env.config_dir().join("muster.toml")), manifest_before);
+}
+
+#[test]
+fn list_handles_binary_attachments_utf8_paths_and_absolute_local_paths() {
+    let base = tempfile::TempDir::new().unwrap();
+    let repo = base.path().join("caféabc");
+    init_repo(&repo, &[("skills/pdf/SKILL.md", PDF_V1)]);
+    // Add a non-UTF-8 binary attachment inside the skill directory.
+    std::fs::write(
+        repo.join("skills/pdf/diagram.png"),
+        [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00],
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "--quiet", "-m", "add binary"]);
+
+    let env = initialized();
+    // 1. UTF-8 URL + binary attachment in `--list` succeeds without panicking.
+    let listed = ok(&env, &["skill", "add", "--url", &file_url(&repo), "--list"]);
+    assert_eq!(listed["skills"][0]["name"], "pdf", "{listed}");
+    assert_eq!(
+        listed["skills"][0]["description"], "Work with PDF files",
+        "{listed}"
+    );
+
+    // 2. Absolute local filesystem path works in `--url`.
+    let abs_path = repo.to_str().unwrap();
+    let listed_abs = ok(&env, &["skill", "add", "--url", abs_path, "--list"]);
+    assert_eq!(listed_abs["skills"][0]["name"], "pdf", "{listed_abs}");
 }
 
 #[test]
