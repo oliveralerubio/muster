@@ -123,18 +123,18 @@ Muster solves all three with one canonical Git repository (`$XDG_CONFIG_HOME/mus
 
 Team mode starts when `[members]` in `muster.toml` is nonempty. Until then you are the implicit owner, an implicit admin member holding your machines, and the first `muster member add` materializes it into an explicit member. Point every machine at a shared Git repository (`muster sync --remote <url>`) and add your team. Members join by invitation, hold `admin` or `member` roles, and own their machines. Secrets live in groups with their own recipient lists, so each person decrypts only what they need. Machine enrollments and member invitations can require several admins: set `[team] required_approvals` (default 1) to the quorum you want. That setting is separate configuration, independent of when team mode starts. Approvals are recorded in the repository, and revoking a member lists which secrets to rotate. Only admins add, update or remove skills.
 
-See the step-by-step guide in [Guía del Modo Equipo (Team Mode)](../guides/team-mode.md).
+See the step-by-step guide in [Guía del Modo Equipo (Team Mode)](docs/guides/team-mode.md).
 
 ## Security
 
-- **age vault.** Secrets are stored as age-encrypted files in your config repo, one ciphertext per secret group, with plaintext metadata sidecars that never hold values. Secret values are encrypted with age before they reach Git: the only data that leaves a machine is what you sync to your own Git remote.
+- **age vault.** Secrets are stored as age-encrypted files in your config repo, one ciphertext per secret group, with plaintext metadata sidecars that never hold values. Secret values are encrypted with age before they reach Git. Data leaves a machine only when you sync to your own Git remote or to a linked Muster Cloud workspace, where Git history, configuration, and encrypted vault ciphertext and metadata are stored while private keys stay local.
 - **Per-machine keys.** Each machine has its own keypair; the private key never leaves it. Revoking a machine re-encrypts the groups it could read.
 - **Recovery key.** Generated once at `muster init`, a recipient of every group, never stored on any machine.
 - **Deny-by-default agent access.** A secret reaches an agent only if its `allow` list grants that agent; otherwise the reference is omitted from generated configs with a warning. The MCP server never reveals values unless a secret is explicitly allowed for the calling client.
 - **Localhost-only UI.** `muster ui` listens on `127.0.0.1` on a random free port and requires a one-time login token from your terminal.
-- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, asking a subscribed skill upstream for updates, and approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs.
+- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote or a linked Muster Cloud workspace, asking a subscribed skill upstream for updates, opt-in `muster doctor --check-keys`, and approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs.
 
-For threat models and outbound network audits, see [Security verification](../security/verification.md) and [Network use and API key checks](../security/network.md).
+For threat models and outbound network audits, see [Security verification](docs/security/verification.md) and [Network use and API key checks](docs/security/network.md).
 
 ## 6. Comparisons (Muster vs. Alternatives)
 
@@ -209,7 +209,7 @@ Changes state: yes.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `--output` | `string` | no | File to write the bundle to [default: muster-export-<revision>.bundle] |
+| `--output` | `string` | no | File to write the bundle to [default: muster-export-&lt;revision&gt;.bundle] |
 | `--workspace` | `string` | no | Workspace ID to export [default: the linked workspace] |
 
 ### `muster cloud link`
@@ -547,7 +547,7 @@ Changes state: no.
 
 ### `muster mcp-server add`
 
-Add or replace an MCP server ([mcp.<name>], command xor url).
+Add or replace an MCP server ([mcp.&lt;name&gt;], command xor url).
 
 Changes state: yes.
 
@@ -897,7 +897,7 @@ Changes state: yes.
 | `--prompt` | `bool` | no | Prompt for the secret value in a graphical dialog (never echoed or returned) |
 | `--reason` | `string` | no | Context shown in the graphical prompt explaining why the secret is needed |
 | `value` (stdin/body) | `secret` | no | The secret value, supplied out of band (stdin for the CLI, request body for the panel); never an argument |
-| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): <agent> everywhere or <agent>@<project> only in that project. Without it no agent receives it |
+| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): &lt;agent&gt; everywhere or &lt;agent&gt;@&lt;project&gt; only in that project. Without it no agent receives it |
 
 ### `muster secret allow`
 
@@ -908,7 +908,7 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `<reference>` | `string` | yes | Secret reference (e.g. native://app/api) |
-| `--entry` | `list` | no | Agent allowed to receive the secret (repeatable): <agent> everywhere or <agent>@<project> only in that project. The entries replace the current list |
+| `--entry` | `list` | no | Agent allowed to receive the secret (repeatable): &lt;agent&gt; everywhere or &lt;agent&gt;@&lt;project&gt; only in that project. The entries replace the current list |
 | `--deny-all` | `bool` | no | Set an explicit empty allow list: no agent (and no reveal) without a named, allowed agent |
 | `--remove` | `bool` | no | Remove only the allow list; the approval policy (approval, approval_ttl) is preserved |
 
@@ -981,7 +981,7 @@ Changes state: yes.
 |---|---|---|---|
 | `<path>` | `string` | yes | Secret path as group/name (e.g. app/api) |
 | `--reason` | `string` | no | Context shown in the graphical prompt explaining why the secret is needed |
-| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): <agent> everywhere or <agent>@<project> only in that project |
+| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): &lt;agent&gt; everywhere or &lt;agent&gt;@&lt;project&gt; only in that project |
 | `--rotate` | `bool` | no | Replace the secret value if it already exists in the native vault |
 
 ### `muster secret requests`
@@ -1036,7 +1036,7 @@ Changes state: no.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `--agent` | `string` | no | Declared calling agent (checked against secret access policies and approval leases) |
-| `--env` | `list` | no | Environment variable binding as VAR=<reference> (repeatable, e.g. API_KEY=native://app/api) |
+| `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `--stdin` | `string` | no | Secret reference to pipe to the command's stdin (e.g. native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
 
@@ -1198,7 +1198,7 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `--expect-state` | `string` | no | Payload SHA-256 (from `muster trust show` on a trusted machine) of the one fleet state this machine may take as its origin when it pins a fleet for the first time |
-| `--expect-signer` | `string` | no | Full public key (musterpk1...) or full 256-bit fingerprint (SHA256:<64 hex>) the fleet signer must have when this machine pins the fleet for the first time |
+| `--expect-signer` | `string` | no | Full public key (musterpk1...) or full 256-bit fingerprint (SHA256:&lt;64 hex&gt;) the fleet signer must have when this machine pins the fleet for the first time |
 | `--remote` | `string` | no | Set the git remote URL of the config repo (joins an existing fleet) |
 | `--pull` | `bool` | no | Only pull from the remote (no push) |
 | `--push` | `bool` | no | Only push to the remote (no pull) |
@@ -1312,7 +1312,7 @@ Changes state: no.
 
 ## Install script options
 
-The POSIX shell installer ([`install.sh`](../../install.sh)) is tested in CI. It detects your OS and architecture (Linux and macOS, `x86_64` and `aarch64`), downloads the release tarball, verifies the tarball's SHA-256 checksum against `SHA256SUMS`, and installs the binary to `~/.local/bin`, telling you how to extend your `PATH` if the directory is not on it.
+The POSIX shell installer ([`install.sh`](install.sh)) is tested in CI. It detects your OS and architecture (Linux and macOS, `x86_64` and `aarch64`), downloads the release tarball, verifies the tarball's SHA-256 checksum against `SHA256SUMS`, and installs the binary to `~/.local/bin`, telling you how to extend your `PATH` if the directory is not on it.
 
 Override defaults with optional environment variables:
 
@@ -1355,7 +1355,7 @@ Agent installs keep an installed CLI newer than its `muster.lock` pin and warn `
 
 # Agent Skills
 
-Declare a skills folder in `muster.toml` (`[agents.skills] source = "skills"`), one subfolder per skill with a `SKILL.md` (YAML frontmatter with `name` and `description`) plus any extra files. Muster verifies each skill against `skills.lock`, then installs its reviewed files byte for byte into each agent's skill folder (see the supported agents table in [README](../../README.md#supported-agents)). Missing or mismatching pins produce a warning and keep the previously installed copy; other configuration and verified skills still sync. Empty directories are ignored. A skill without `SKILL.md` or without `name`/`description` is skipped with a `skill_invalid` warning.
+Declare a skills folder in `muster.toml` (`[agents.skills] source = "skills"`), one subfolder per skill with a `SKILL.md` (YAML frontmatter with `name` and `description`) plus any extra files. Muster verifies each skill against `skills.lock`, then installs its reviewed files byte for byte into each agent's skill folder (see the supported agents table in [README](README.md#supported-agents)). Missing or mismatching pins produce a warning and keep the previously installed copy; other configuration and verified skills still sync. Empty directories are ignored. A skill without `SKILL.md` or without `name`/`description` is skipped with a `skill_invalid` warning.
 
 Skill files must be UTF-8; unreadable skills are skipped with a warning and their installed copies kept. Muster ignores dot-names, names ending in `~`, `.bak`, `.orig`, `.rej`, `.swp`, `.swo`, or `.tmp`, names containing `.bak-`, and the directories `node_modules` and `__pycache__`.
 
@@ -1391,7 +1391,7 @@ include = ["pdf"]                          # optional: only these skills
 
 Editing an own skill through Muster (`skill file set`, or the panel) re-pins it in `skills.lock` in the same commit, so the edit spreads on the next sync. Edits made by hand outside Muster still need `muster skill pin <name>`. Subscribed skills use `skill update` and are never re-pinned.
 
-**Auto-update.** With `[agents.skills] auto_update = true` (`muster skill auto-update on`), `muster sync` checks the subscribed sources after pulling and before pushing, updates the skills, pushes the commit and applies the new files in the same run, and lists them as `skills_updated`. It needs no `--yes`, so a scheduled sync (`muster schedule enable`) keeps skills current; `--yes` is not used because it would also approve new hooks and MCP servers. Locally modified skills are skipped with a warning, never overwritten; an unreachable source is a warning, not a failure; in a team only admins update skills. It is off by default; see [ADR 0004](../adr/0004-skill-auto-update.md).
+**Auto-update.** With `[agents.skills] auto_update = true` (`muster skill auto-update on`), `muster sync` checks the subscribed sources after pulling and before pushing, updates the skills, pushes the commit and applies the new files in the same run, and lists them as `skills_updated`. It needs no `--yes`, so a scheduled sync (`muster schedule enable`) keeps skills current; `--yes` is not used because it would also approve new hooks and MCP servers. Locally modified skills are skipped with a warning, never overwritten; an unreachable source is a warning, not a failure; in a team only admins update skills. It is off by default; see [ADR 0004](docs/adr/0004-skill-auto-update.md).
 
 Every command accepts `--format json`, `--dry-run` and `--yes`.
 
@@ -1457,9 +1457,9 @@ Use `muster provider add`, `provider list`, `provider rm`, and `provider use wor
 
 Claude Code, Codex and OpenCode receive native settings; unsupported adapters warn only when selected for a provider. Codex accepts OpenAI-compatible kinds; Anthropic and Google endpoints are skipped with a warning. The assumed Codex wire format is `chat` for `openai`, `openai-compatible` and `ollama`; verify compatibility with your installed Codex release. The installed CLI help does not document this mapping. Keys are protected in the repository, but resolved keys can live in the agent's configuration on each machine, like MCP secrets. Codex and OpenCode `env://` keys keep environment references in settings; export the variable in the agent's environment.
 
-Claude providers can use `api_key_helper = true` to resolve keys at runtime. Set `approval = "each"` and `approval_ttl = "15m"` on the secret to require a human lease for the helper or MCP. Review `muster secret requests`, approve from a terminal or the panel, and revoke with `muster secret revoke <id>`. `--yes` alone cannot approve without a terminal. Delivered keys may remain cached after revocation. See [runtime secret approvals](../agents/muster-for-agents.md#runtime-secret-approvals) for the commands and trust limits.
+Claude providers can use `api_key_helper = true` to resolve keys at runtime. Set `approval = "each"` and `approval_ttl = "15m"` on the secret to require a human lease for the helper or MCP. Review `muster secret requests`, approve from a terminal or the panel, and revoke with `muster secret revoke <id>`. `--yes` alone cannot approve without a terminal. Delivered keys may remain cached after revocation. See [runtime secret approvals](docs/agents/muster-for-agents.md#runtime-secret-approvals) for the commands and trust limits.
 
-**Subscription logins are one command per agent per machine**, not synced credentials: run `muster provider login claude` or `muster provider login codex` on each machine. Muster delegates to the native login; it never copies OAuth refresh tokens, `auth.json`, `.credentials.json` or Keychain entries. See the [agent guide](../agents/muster-for-agents.md#ai-providers) for commands and surface restrictions. `muster doctor --offline` checks local keys and required logins; network key checks require explicit `--check-keys`.
+**Subscription logins are one command per agent per machine**, not synced credentials: run `muster provider login claude` or `muster provider login codex` on each machine. Muster delegates to the native login; it never copies OAuth refresh tokens, `auth.json`, `.credentials.json` or Keychain entries. See the [agent guide](docs/agents/muster-for-agents.md#ai-providers) for commands and surface restrictions. `muster doctor --offline` checks local keys and required logins; network key checks require explicit `--check-keys`.
 
 ---
 
@@ -1511,7 +1511,7 @@ Muster evaluates the team, group, member, machine, and project layers in that or
 
 Run `muster disable skill:pdf` or `muster enable skill:pdf@claude` to edit the team manifest. Use `--profile NAME` for a profile or `--project DIR` for a project. Run `muster plan --format json` to see disabled items and their layers. A toggle does not change `skills.lock`. Sync removes disabled managed copies; re-enabling a skill still requires a valid lock entry.
 
-See [ADR 0003](../adr/0003-toggles.md) for the layer evaluation design.
+See [ADR 0003](docs/adr/0003-toggles.md) for the layer evaluation design.
 
 ---
 
@@ -1521,7 +1521,7 @@ See [ADR 0003](../adr/0003-toggles.md) for the layer evaluation design.
 
 `muster usage [--since 14d] [--agent ID] [--project DIR] [--max-file-bytes N]` scans local session transcripts on this machine without network access and reports per-item `uses`, `sessions`, `last_used`, per-agent breakdown, `sessions_scanned`, `sources` (with `malformed_lines` and `skipped` files by reason), and `unused` managed skills, MCP servers, and subagents with a `muster disable <kind>:<name>` suggestion. Claude Code transcripts are supported for skills, MCP servers, and subagents; Codex transcripts are partially supported (skills and MCP servers); OpenCode and Antigravity are reported as `unsupported`. Prompt, response, and tool argument text is never output or stored. Suggestions are advisory because transcript coverage can be incomplete.
 
-See [Session usage privacy](../security/session-usage.md) for what the report reads and emits.
+See [Session usage privacy](docs/security/session-usage.md) for what the report reads and emits.
 
 ---
 
@@ -2324,7 +2324,7 @@ different class of bug.
 | Property tests | `proptest` | `tests/test_security_properties.rs` | `is_valid_name`, `validate_bws_project`, `client_agent`, `approval_identity`, `write_atomic` (manifest + vault), recorded approvers; engine symlink checks live in `src/engine/mod.rs` tests |
 | Fuzzing | `cargo-fuzz` (libFuzzer) | `fuzz/` | skill names, bws project IDs, `Manifest` and `SkillsLock` TOML parsing |
 | Bounded model checking | Kani | `src/verification.rs` | no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
-| Signed fleet state | integration tests | `tests/test_fleet_state.rs`, `src/fleet_state.rs` tests | canonical JSON stability, signature and epoch chain, anti-rollback, deleted state, forged ciphertext, TOFU pin and `--expect-signer`, legacy migration, hand-edit refusal, signed approvals ([ADR 0005](../adr/0005-signed-fleet-state.md)) |
+| Signed fleet state | integration tests | `tests/test_fleet_state.rs`, `src/fleet_state.rs` tests | canonical JSON stability, signature and epoch chain, anti-rollback, deleted state, forged ciphertext, TOFU pin and `--expect-signer`, legacy migration, hand-edit refusal, signed approvals ([ADR 0005](docs/adr/0005-signed-fleet-state.md)) |
 | Protocol model | TLA+ / TLC | `formal/` | revoked machines never read the vault nor approve; quorum counts active admins only |
 
 ## Run

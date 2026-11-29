@@ -62,7 +62,7 @@ Changes state: yes.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `--output` | `string` | no | File to write the bundle to [default: muster-export-<revision>.bundle] |
+| `--output` | `string` | no | File to write the bundle to [default: muster-export-&lt;revision&gt;.bundle] |
 | `--workspace` | `string` | no | Workspace ID to export [default: the linked workspace] |
 
 ### `muster cloud link`
@@ -400,7 +400,7 @@ Changes state: no.
 
 ### `muster mcp-server add`
 
-Add or replace an MCP server ([mcp.<name>], command xor url).
+Add or replace an MCP server ([mcp.&lt;name&gt;], command xor url).
 
 Changes state: yes.
 
@@ -750,7 +750,7 @@ Changes state: yes.
 | `--prompt` | `bool` | no | Prompt for the secret value in a graphical dialog (never echoed or returned) |
 | `--reason` | `string` | no | Context shown in the graphical prompt explaining why the secret is needed |
 | `value` (stdin/body) | `secret` | no | The secret value, supplied out of band (stdin for the CLI, request body for the panel); never an argument |
-| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): <agent> everywhere or <agent>@<project> only in that project. Without it no agent receives it |
+| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): &lt;agent&gt; everywhere or &lt;agent&gt;@&lt;project&gt; only in that project. Without it no agent receives it |
 
 ### `muster secret allow`
 
@@ -761,7 +761,7 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `<reference>` | `string` | yes | Secret reference (e.g. native://app/api) |
-| `--entry` | `list` | no | Agent allowed to receive the secret (repeatable): <agent> everywhere or <agent>@<project> only in that project. The entries replace the current list |
+| `--entry` | `list` | no | Agent allowed to receive the secret (repeatable): &lt;agent&gt; everywhere or &lt;agent&gt;@&lt;project&gt; only in that project. The entries replace the current list |
 | `--deny-all` | `bool` | no | Set an explicit empty allow list: no agent (and no reveal) without a named, allowed agent |
 | `--remove` | `bool` | no | Remove only the allow list; the approval policy (approval, approval_ttl) is preserved |
 
@@ -834,7 +834,7 @@ Changes state: yes.
 |---|---|---|---|
 | `<path>` | `string` | yes | Secret path as group/name (e.g. app/api) |
 | `--reason` | `string` | no | Context shown in the graphical prompt explaining why the secret is needed |
-| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): <agent> everywhere or <agent>@<project> only in that project |
+| `--allow` | `list` | no | Agent allowed to receive the secret (repeatable): &lt;agent&gt; everywhere or &lt;agent&gt;@&lt;project&gt; only in that project |
 | `--rotate` | `bool` | no | Replace the secret value if it already exists in the native vault |
 
 ### `muster secret requests`
@@ -889,7 +889,7 @@ Changes state: no.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `--agent` | `string` | no | Declared calling agent (checked against secret access policies and approval leases) |
-| `--env` | `list` | no | Environment variable binding as VAR=<reference> (repeatable, e.g. API_KEY=native://app/api) |
+| `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `--stdin` | `string` | no | Secret reference to pipe to the command's stdin (e.g. native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
 
@@ -1051,7 +1051,7 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `--expect-state` | `string` | no | Payload SHA-256 (from `muster trust show` on a trusted machine) of the one fleet state this machine may take as its origin when it pins a fleet for the first time |
-| `--expect-signer` | `string` | no | Full public key (musterpk1...) or full 256-bit fingerprint (SHA256:<64 hex>) the fleet signer must have when this machine pins the fleet for the first time |
+| `--expect-signer` | `string` | no | Full public key (musterpk1...) or full 256-bit fingerprint (SHA256:&lt;64 hex&gt;) the fleet signer must have when this machine pins the fleet for the first time |
 | `--remote` | `string` | no | Set the git remote URL of the config repo (joins an existing fleet) |
 | `--pull` | `bool` | no | Only pull from the remote (no push) |
 | `--push` | `bool` | no | Only push to the remote (no pull) |
