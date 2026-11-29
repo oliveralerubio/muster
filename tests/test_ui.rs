@@ -1911,3 +1911,42 @@ fn secret_value_never_appears_in_schema_history_or_cli_line() {
         assert!(!text.contains("\"v\""));
     }
 }
+
+#[test]
+fn web_import_agents_route_matches_cli() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let claude = env.home.path().join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::write(claude.join("CLAUDE.md"), "Be kind.\n").unwrap();
+
+    let mut ui = Ui::start(&env);
+    let cookie = ui_session_cookie(&mut ui);
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/import/agents",
+        &serde_json::json!({"agent": "claude", "dry_run": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["result"]["instructions"][0]["action"], "add");
+    assert!(!env.config_dir().join("AGENTS.md").exists());
+
+    let (status, reply) = ui_post(
+        &mut ui,
+        &cookie,
+        "/api/import/agents",
+        &serde_json::json!({"agent": ["claude"], "confirm": true}),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert!(
+        reply["cli"]
+            .as_str()
+            .is_some_and(|cli| cli.contains("muster import agents")),
+        "{reply}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.config_dir().join("AGENTS.md")).unwrap(),
+        "Be kind.\n"
+    );
+}

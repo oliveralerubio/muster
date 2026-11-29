@@ -185,6 +185,14 @@ normal sync. This preserves the existing mutation policy, not accidental
 surface parity. The web panel offers list/add/remove/use routes with its
 normal session and confirmation requirements.
 
+`muster import agents --dry-run --format json` reports what the agents on
+this machine already use (instructions, MCP servers, models, Claude
+permissions and hooks, Pi packages, providers, subagents, skills) before
+`muster import agents` commits it. Literal secrets are dropped with
+`literal_secret_dropped`; `${VAR}` becomes `env://VAR`. Existing entries are
+kept and reported as `import_conflict`. `muster init --import` runs it right
+after init, and `--only-detected` enables only the agents installed here.
+
 `muster import cuartel <directory> --dry-run --format json` detects native
 `.claude/settings.json`, `.codex/config.toml` and
 `.config/opencode/opencode.json` endpoints. `import chezmoi` detects their
