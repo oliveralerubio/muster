@@ -564,9 +564,10 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             &agent_desired,
             &roots,
             ctx_target,
-            &ours,
+            // Kept instruction files look unowned here, so they get no
+            // entry: their bytes and records stay untouched.
+            &|path: &Path| ours(path).filter(|_| !frozen.contains(path)),
             &entries,
-            &frozen,
             if project_overlay && !adapter.shared_project_instructions {
                 overlay.as_deref()
             } else {
@@ -800,7 +801,6 @@ fn plan_adapter(
     target: &Target,
     ours: &Ours<'_>,
     pending: &BTreeMap<PathBuf, Entry>,
-    frozen: &BTreeSet<PathBuf>,
     project_overlay: Option<&str>,
 ) -> Result<(Vec<Entry>, Vec<Diagnostic>), MusterError> {
     // What the adapter owns today = what it writes into an empty file.
@@ -827,10 +827,6 @@ fn plan_adapter(
         let Some(path) = roots.locate(file, target) else {
             continue;
         };
-        // Kept as installed: no entry, so its bytes and record stay untouched.
-        if frozen.contains(&path) {
-            continue;
-        }
         // A file another adapter already planned (shared project AGENTS.md)
         // continues from that adapter's output.
         let (before, text) = match pending.get(&path) {
