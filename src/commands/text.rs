@@ -51,17 +51,48 @@ fn short_time(v: &Value) -> String {
     }
 }
 
-/// A Git URL without its user-info (`https://user:token@host/x` becomes
-/// `https://host/x`), so a credential embedded in the remote is never shown.
-/// scp-like `git@host:path` remotes carry no secret and are kept.
+/// A URL without the credential it may embed. HTTP(S) user-info is dropped
+/// whole (`https://token@host/x` becomes `https://host/x`: tokens are often
+/// passed as the user name); other schemes keep the user name and drop only
+/// a password (`ssh://git:pw@host/x` becomes `ssh://git@host/x`). scp-like
+/// `git@host:path` remotes and plain paths carry no secret and are kept.
 pub(crate) fn display_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
     let authority_end = rest.find('/').unwrap_or(rest.len());
-    match rest[..authority_end].rfind('@') {
-        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
-        None => url.to_string(),
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return url.to_string();
+    };
+    let (userinfo, host) = (&rest[..at], &rest[at + 1..]);
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return format!("{scheme}://{host}");
+    }
+    let user = userinfo.split(':').next().unwrap_or_default();
+    format!("{scheme}://{user}@{host}")
+}
+
+/// [`display_url`] without the query and fragment, where tokens also travel
+/// (`https://host/mcp?token=...`). For endpoints shown for reading only.
+fn endpoint_url(url: &str) -> String {
+    let shown = display_url(url);
+    match shown.find(['?', '#']) {
+        Some(cut) => format!("{}?…", &shown[..cut]),
+        None => shown,
+    }
+}
+
+/// `word` quoted for a POSIX shell when it needs it, so a printed command
+/// can be copied as is.
+pub(crate) fn shell_word(word: &str) -> String {
+    let safe = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@%+=:,./_-~".contains(c));
+    if safe {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -422,10 +453,17 @@ pub(crate) fn join(r: &Value) -> String {
     t
 }
 
-pub(crate) fn approve(r: &Value) -> String {
+pub(crate) fn approve(r: &Value, dry_run: bool) -> String {
     let received = r["approvals_received"].as_u64().unwrap_or_default();
     let required = r["approvals_required"].as_u64().unwrap_or_default();
-    if r["dry_run"] == true {
+    if dry_run && r["status"] == "pending" {
+        let name = s(&r["machine"]);
+        return format!(
+            "Dry run: your approval for '{name}' would make {received} of {required} required \
+             approvals. Nothing was written.\n"
+        );
+    }
+    if dry_run || r["dry_run"] == true {
         let groups = list(&r["groups"]);
         let groups = if groups.is_empty() {
             "no secret groups".to_string()
@@ -510,7 +548,7 @@ pub(crate) fn trust_show(r: &Value, remote: Option<&str>) -> String {
             t.push_str("\nTo add another machine to this fleet, run this on it:\n");
             t.push_str(&format!(
                 "  muster join {} --expect-signer {fp}\n",
-                display_url(remote)
+                shell_word(&display_url(remote))
             ));
         }
         (None, Some(_)) if status == "verified" => t.push_str(
@@ -644,10 +682,12 @@ pub(crate) fn history(r: &Value) -> String {
     } else {
         t.push_str("Recent config repo commits:\n");
         for c in commits.iter().take(SHOWN) {
-            let actor = c["muster_actor"]
-                .as_str()
-                .map(|a| format!(" ({a}, verified)"))
-                .unwrap_or_default();
+            // A commit trailer is only a claim until a signature verifies it.
+            let actor = match (c["muster_actor"].as_str(), c["verified"] == true) {
+                (Some(a), true) => format!(" (by {a}, verified)"),
+                (Some(a), false) => format!(" (claims {a}, not verified)"),
+                (None, _) => String::new(),
+            };
             t.push_str(&format!(
                 "  {}  {}  {}{actor}\n",
                 s(&c["short_commit"]),
@@ -696,12 +736,14 @@ pub(crate) fn mcp_server_list(r: &Value) -> String {
     let mut t = format!("MCP servers ({}):\n", servers.len());
     for server in &servers {
         let def = &server["server"];
+        // Arguments and URL queries can carry tokens: only the command
+        // and the argument count, and the URL without its query.
         let target = match def["url"].as_str() {
-            Some(url) => display_url(url),
-            None => std::iter::once(s(&def["command"]))
-                .chain(list(&def["args"]))
-                .collect::<Vec<_>>()
-                .join(" "),
+            Some(url) => endpoint_url(url),
+            None => match count(&def["args"]) {
+                0 => s(&def["command"]).to_string(),
+                n => format!("{} ({n} argument(s))", s(&def["command"])),
+            },
         };
         // Only the names: a value may be a secret reference or, in a
         // hand-edited config, a literal.
@@ -776,7 +818,7 @@ pub(crate) fn provider_list(r: &Value) -> String {
                 line.push_str(&format!("  model {model}"));
             }
             if let Some(url) = p["base_url"].as_str() {
-                line.push_str(&format!("  {}", display_url(url)));
+                line.push_str(&format!("  {}", endpoint_url(url)));
             }
             // `key` is a secret reference, never the key itself.
             if let Some(key) = p["key"].as_str() {
@@ -831,8 +873,60 @@ mod tests {
         assert_eq!(display_url("/srv/fleet.git"), "/srv/fleet.git");
         assert_eq!(
             display_url("ssh://git@host/fleet.git"),
-            "ssh://host/fleet.git"
+            "ssh://git@host/fleet.git"
         );
+        assert_eq!(
+            display_url("ssh://git:pw@host/fleet.git"),
+            "ssh://git@host/fleet.git"
+        );
+        assert_eq!(
+            endpoint_url("https://example.com/mcp?token=tok3n"),
+            "https://example.com/mcp?…"
+        );
+    }
+
+    #[test]
+    fn shell_word_quotes_only_when_needed() {
+        assert_eq!(shell_word("/srv/fleet.git"), "/srv/fleet.git");
+        assert_eq!(shell_word("git@host:me/f.git"), "git@host:me/f.git");
+        assert_eq!(shell_word("/tmp/my fleet.git"), "'/tmp/my fleet.git'");
+        assert_eq!(shell_word("/tmp/it's"), "'/tmp/it'\\''s'");
+    }
+
+    #[test]
+    fn approve_dry_run_never_claims_a_recorded_approval() {
+        let r = serde_json::json!({
+            "machine": "m2", "status": "pending",
+            "approvals_received": 1, "approvals_required": 2,
+        });
+        let text = approve(&r, true);
+        assert!(text.starts_with("Dry run:"), "{text}");
+        assert!(!text.contains("Recorded"), "{text}");
+        assert!(approve(&r, false).contains("Recorded your approval"));
+    }
+
+    #[test]
+    fn history_marks_unverified_actor_claims() {
+        let r = serde_json::json!({"generations": [], "events": [], "commits": [
+            {"short_commit": "abc1234", "committed_at": "2026-01-01T00:00:00Z",
+             "subject": "x", "muster_actor": "review", "verified": false}
+        ]});
+        let text = history(&r);
+        assert!(text.contains("claims review, not verified"), "{text}");
+        assert!(!text.contains(", verified)"), "{text}");
+    }
+
+    #[test]
+    fn mcp_server_list_hides_arguments_and_url_queries() {
+        let r = serde_json::json!({"servers": [
+            {"name": "a", "transport": "stdio", "enabled": true,
+             "server": {"command": "tool", "args": ["--token=tok3n"]}},
+            {"name": "b", "transport": "remote", "enabled": true,
+             "server": {"url": "https://example.com/mcp?token=tok3n"}}
+        ]});
+        let text = mcp_server_list(&r);
+        assert!(!text.contains("tok3n"), "{text}");
+        assert!(text.contains("tool (1 argument(s))"), "{text}");
     }
 
     #[test]

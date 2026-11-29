@@ -72,7 +72,10 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
     let recovery = team::recovery_identity(ctx, params, &manifest)?;
     let result = approve_with_identity(ctx, params, recovery)?;
-    Ok(super::text::human(ctx, result, super::text::approve))
+    let dry_run = ctx.dry_run;
+    Ok(super::text::human(ctx, result, |r| {
+        super::text::approve(r, dry_run)
+    }))
 }
 
 /// Every recorded approver must be a distinct, active admin of the manifest;

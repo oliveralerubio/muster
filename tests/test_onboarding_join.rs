@@ -500,3 +500,142 @@ fn approve_does_not_pull_into_a_dirty_repo_and_says_how_to_fetch() {
     assert!(raw.contains("muster sync --pull"), "{raw}");
     assert!(!m1.config_dir().join("enroll/m2.toml").exists());
 }
+
+/// A bare remote serving machine 1's fleet with `edit` applied by hand
+/// (someone with push access and no signing key).
+fn forged_copy(source: &Path, edit: impl FnOnce(&Path)) -> (tempfile::TempDir, PathBuf) {
+    let (dir, forged) = bare_remote();
+    let work = dir.path().join("work");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    edit(&work);
+    git(&work, &["commit", "--quiet", "-am", "forge"]);
+    git(
+        &work,
+        &["push", "--quiet", forged.to_str().unwrap(), "HEAD:main"],
+    );
+    (dir, forged)
+}
+
+#[test]
+fn join_refuses_a_fleet_without_signed_state() {
+    let (_remote_dir, remote) = bare_remote();
+    let m1 = first_machine(&remote);
+    let fingerprint = signer_fingerprint(&m1);
+    let (_forged_dir, forged) = forged_copy(&remote, |work| {
+        git(work, &["rm", "--quiet", "fleet.state.json"]);
+    });
+    let url = forged.to_str().unwrap();
+    let m2 = MusterEnv::new();
+    for extra in [
+        vec![],
+        vec!["--expect-signer", fingerprint.as_str()],
+        vec![
+            "--expect-state",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ],
+    ] {
+        let mut args = vec!["--format", "json", "join", url, "--name", "m2"];
+        args.extend(extra.iter().copied());
+        let (out, envelope) = support::json(m2.run_strict(&args));
+        assert_eq!(out.status.code(), Some(5), "{args:?}: {}", envelope.raw);
+        assert!(!m2.config_dir().join("muster.toml").exists(), "{args:?}");
+        assert!(!m2.path().join(".local/state/muster/trust.json").exists());
+    }
+    // Nothing was published to the remote either.
+    let check = tempfile::tempdir().unwrap();
+    let clone = check.path().join("c");
+    git(
+        check.path(),
+        &["clone", "--quiet", url, clone.to_str().unwrap()],
+    );
+    assert!(!clone.join("enroll/m2.toml").exists());
+}
+
+#[test]
+fn join_with_expect_state_pins_only_the_named_state() {
+    let (_remote_dir, remote) = bare_remote();
+    let url = remote.to_str().unwrap();
+    let m1 = first_machine(&remote);
+    let payload = ok(&m1, &["trust", "show"])["trust_pin"]["payload_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wrong = MusterEnv::new();
+    let (out, envelope) = support::json(wrong.run_strict(&[
+        "--format",
+        "json",
+        "join",
+        url,
+        "--name",
+        "m2",
+        "--expect-state",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    ]));
+    assert_eq!(out.status.code(), Some(5), "{}", envelope.raw);
+    assert!(!wrong.config_dir().join("muster.toml").exists());
+
+    let m2 = MusterEnv::new();
+    let (out, envelope) = support::json(m2.run_strict(&[
+        "--format",
+        "json",
+        "join",
+        url,
+        "--name",
+        "m2",
+        "--expect-state",
+        &payload,
+    ]));
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(envelope.result()["enrolled"], true);
+}
+
+#[test]
+fn trust_show_quotes_the_join_command_and_join_ignores_a_parent_checkout() {
+    let base = tempfile::tempdir().unwrap();
+    let remote = base.path().join("my fleet.git");
+    let status = Command::new("git")
+        .args(["init", "--quiet", "--bare", "--initial-branch=main"])
+        .arg(&remote)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let m1 = first_machine(&remote);
+    let fingerprint = signer_fingerprint(&m1);
+    let (_, trust, _) = text(&mut m1.run(&["trust", "show"]));
+    let quoted = format!("muster join '{}' --expect-signer", remote.display());
+    assert!(trust.contains(&quoted), "{trust}");
+
+    // The new machine keeps its config inside an unrelated Git checkout.
+    let m2 = MusterEnv::new();
+    let parent = m2.path().join("dotfiles");
+    std::fs::create_dir_all(&parent).unwrap();
+    git(&parent, &["init", "--quiet"]);
+    std::fs::write(parent.join("README"), "mine\n").unwrap();
+    git(&parent, &["add", "README"]);
+    git(&parent, &["commit", "--quiet", "-m", "mine"]);
+    let config = parent.join("muster");
+    std::fs::create_dir_all(&config).unwrap();
+    let (out, envelope) = support::json(m2.run_strict(&[
+        "--format",
+        "json",
+        "--config",
+        config.to_str().unwrap(),
+        "join",
+        remote.to_str().unwrap(),
+        "--name",
+        "m2",
+        "--expect-signer",
+        &fingerprint,
+    ]));
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert!(config.join("muster.toml").exists());
+}

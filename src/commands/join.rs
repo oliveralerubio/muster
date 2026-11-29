@@ -45,7 +45,10 @@ pub const SPEC: CommandSpec = CommandSpec {
 pub(crate) fn preflight(ctx: &Context) -> Result<(), MusterError> {
     let has_config = ctx.config_dir.join(crate::manifest::FILE_NAME).exists()
         || ctx.config_dir.join(crate::fleet_state::STATE_FILE).exists()
-        || crate::git::head_commit_opt(&ctx.config_dir).is_some();
+        // Only this directory's own repo: a parent checkout's history is not
+        // a Muster config.
+        || (crate::git::is_repo(&ctx.config_dir)
+            && crate::git::head_commit_opt(&ctx.config_dir).is_some());
     if has_config || TrustAnchor::load(&ctx.state_dir)?.is_some() {
         return Err(MusterError::Usage(format!(
             "this machine already has a Muster config ({}); `muster join` only sets up a \
@@ -79,7 +82,10 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "machine": name,
             "recipient": Value::Null,
             "pushed": false,
-            "next": [format!("run `muster join {shown} --name {name}` without --dry-run")],
+            "next": [format!(
+                "run `muster join {} --name {name}` without --dry-run",
+                text::shell_word(&shown)
+            )],
         });
         return Ok(text::human(ctx, result, text::join));
     }
@@ -88,8 +94,33 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     pull.set("remote", Value::from(remote.as_str()));
     pull.set("pull", Value::Bool(true));
     let transport = super::sync::join_pull(ctx, &pull)?;
-    let signer = FleetState::load(&ctx.config_dir)?
-        .map(|state| crate::signing::fingerprint(&state.payload.signer));
+    // `join` is the path for a signed fleet: a repo without a signed state
+    // gives this machine nothing to pin, so it is refused and undone instead
+    // of being enrolled into on trust.
+    let state = FleetState::load(&ctx.config_dir)?;
+    let (Some(state), true) = (state, TrustAnchor::load(&ctx.state_dir)?.is_some()) else {
+        let restored = crate::git::restore_after_pull(&ctx.config_dir, None);
+        return Err(MusterError::Security(format!(
+            "the repo at {shown} has no signed fleet state this machine can pin, so `muster \
+             join` refuses it{}. Check the URL, and run `muster trust show` on a machine already \
+             in that fleet",
+            match restored {
+                Ok(()) => "; the pulled changes were discarded".to_string(),
+                Err(e) => format!("; the pulled changes could not be discarded ({e})"),
+            }
+        )));
+    };
+    let signer = Some(crate::signing::fingerprint(&state.payload.signer));
+    // A governance change short of its admin signatures is not accepted:
+    // like `enroll`, `join` publishes nothing against it.
+    if ctx.governance_pending {
+        return Err(MusterError::Security(format!(
+            "this machine pulled and pinned the fleet's last accepted state, but the repo holds \
+             a governance change that has not gathered enough admin signatures, so no \
+             enrollment request was published. Once an admin completes it with `muster trust \
+             cosign`, run `muster sync --pull` and then `muster enroll --name {name}` here"
+        )));
+    }
 
     let manifest = Manifest::load(&ctx.config_dir)?;
     let identity = Identity::load(&ctx.state_dir).ok();
