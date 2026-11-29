@@ -2,9 +2,93 @@
 
 use assert_cmd::Command;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use tempfile::TempDir;
+
+/// Agent CLIs Muster runs `--version` on to detect agents.
+pub fn agent_binaries() -> Vec<&'static str> {
+    muster::adapters::ADAPTERS
+        .iter()
+        .map(|adapter| adapter.binary)
+        .collect()
+}
+
+/// Fill `dest` with a symlink to the first executable of each name on `path`,
+/// skipping the agent CLIs and anything that runs mise (its shims and command
+/// wrappers are symlinks to the `mise` binary). Returns the linked names.
+pub fn link_host_tools(path: &std::ffi::OsStr, dest: &Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let agents = agent_binaries();
+    let mut linked = std::collections::BTreeSet::new();
+    for dir in std::env::split_paths(path) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if linked.contains(&name) || agents.contains(&name.as_str()) {
+                continue;
+            }
+            let source = entry.path();
+            let Ok(meta) = std::fs::metadata(&source) else {
+                continue;
+            };
+            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            let runs_mise = std::fs::canonicalize(&source)
+                .ok()
+                .and_then(|target| target.file_name().map(|n| n == "mise"))
+                .unwrap_or(false);
+            if runs_mise && name != "mise" {
+                continue;
+            }
+            // A relative PATH entry would make a relative link, resolved
+            // against `dest` instead of the runner's directory.
+            let source = std::path::absolute(&source).expect("absolute host tool path");
+            std::os::unix::fs::symlink(&source, dest.join(&name)).expect("link host tool");
+            linked.insert(name);
+        }
+    }
+    linked.into_iter().collect()
+}
+
+/// A directory with the test runner's tools but none of its agent CLIs, to put
+/// on `PATH` after the temp bin dir. Muster runs `<agent> --version` to detect
+/// agents; with the fake HOME, a developer's mise-managed agents would
+/// otherwise bootstrap a fresh mise data dir under the temp HOME on every run
+/// (hundreds of MB, often outliving the `TempDir`), and results would depend on
+/// which agents the developer has installed. Tests that need an agent put a
+/// fake one in the bin dir. Built fresh by each test process, so it always
+/// matches the current `PATH`; directories of finished processes are removed.
+pub fn host_path() -> String {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("host-path");
+        std::fs::create_dir_all(&root).expect("host path root");
+        // Without /proc (macOS) liveness is unknown: leave the directories.
+        let entries = Path::new("/proc/self")
+            .exists()
+            .then(|| std::fs::read_dir(&root).ok())
+            .flatten();
+        for entry in entries.into_iter().flatten().flatten() {
+            let pid = entry.file_name().to_string_lossy().into_owned();
+            let alive = Path::new("/proc").join(&pid).exists();
+            if pid.chars().all(|c| c.is_ascii_digit()) && !alive {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let dir = root.join(std::process::id().to_string());
+        // A reused pid: whatever is there belongs to a finished process.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("host path dir");
+        link_host_tools(&std::env::var_os("PATH").unwrap_or_default(), &dir);
+        dir
+    })
+    .display()
+    .to_string()
+}
 
 /// Isolated, simulated machine: fake HOME, XDG dirs, PATH with a bin dir.
 pub struct MusterEnv {
@@ -25,6 +109,11 @@ impl MusterEnv {
 
     pub fn path(&self) -> PathBuf {
         self.home.path().to_path_buf()
+    }
+
+    /// `PATH` for a simulated machine: the temp bin dir, then [`host_path`].
+    pub fn path_var(&self) -> String {
+        format!("{}:{}", self.bin.display(), host_path())
     }
 
     /// Default config repo path: `$XDG_CONFIG_HOME/muster`.
@@ -60,11 +149,7 @@ impl MusterEnv {
     /// Like [`MusterEnv::run`] but never names a signer on its own.
     pub fn run_strict(&self, args: &[&str]) -> Command {
         let mut cmd = Command::cargo_bin("muster").expect("muster binary");
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path = self.path_var();
         cmd.args(args)
             .env("HOME", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path().join(".config"))

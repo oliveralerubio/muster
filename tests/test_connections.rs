@@ -184,11 +184,7 @@ fn state_dir(env: &MusterEnv) -> PathBuf {
 /// A std child process with the same isolation as `MusterEnv::run`.
 fn spawn(env: &MusterEnv, args: &[&str], vars: &[(&str, &str)]) -> Child {
     let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("muster"));
-    let path = format!(
-        "{}:{}",
-        env.bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
+    let path = env.path_var();
     cmd.args(args)
         .env("HOME", env.path())
         .env("XDG_CONFIG_HOME", env.path().join(".config"))
