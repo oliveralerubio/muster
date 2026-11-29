@@ -832,16 +832,30 @@ fn apply_cloud_change(
     if ctx.dry_run {
         return Ok(changes.into_iter().map(|(g, _)| g).collect());
     }
-    // Saved first so re-encryption authorizes the new readers; a failed
-    // re-encryption restores the previous manifest, never half applied.
+    // Saved first so re-encryption authorizes the new readers. A failed
+    // re-encryption restores the manifest AND every file of the affected
+    // groups (ciphertext and metadata), so nothing is left half applied.
+    let read = |path: &std::path::Path| {
+        std::fs::read(path)
+            .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))
+    };
     let path = ctx.config_dir.join(crate::manifest::FILE_NAME);
-    let previous = std::fs::read(&path)
-        .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
+    let mut snapshot = vec![(path.clone(), read(&path)?)];
+    for (group, _) in &changes {
+        for file in [format!("{group}.age"), format!("{group}.meta.json")] {
+            let file = ctx.config_dir.join("vault").join(file);
+            snapshot.push((file.clone(), read(&file)?));
+        }
+    }
     manifest.save(&ctx.config_dir)?;
     let groups = match team::rekey(&mut vault, &changes, &identity) {
         Ok(groups) => groups,
         Err(e) => {
-            crate::vault::write_atomic(&path, &previous)?;
+            for (file, bytes) in &snapshot {
+                if std::fs::read(file).ok().as_ref() != Some(bytes) {
+                    crate::vault::write_atomic(file, bytes)?;
+                }
+            }
             return Err(e);
         }
     };
