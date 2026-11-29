@@ -1,6 +1,10 @@
 #!/bin/sh
 # Muster installer: downloads a verified release tarball from GitHub.
 #
+# On Linux it installs the static (musl) build when the release has one and
+# falls back to the glibc (gnu) build for older releases such as v0.1.0.
+# The binary is replaced atomically, so reinstalling works while muster runs.
+#
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
 #
@@ -62,7 +66,9 @@ detect_arch() {
     esac
 }
 
-# Echo the Rust target triple for this machine.
+# Echo the Rust target triple for this machine. On Linux this is the glibc
+# (gnu) triple; pick_target swaps it for the static musl build when the
+# release lists one.
 resolve_target() {
     _t_arch="$(detect_arch)"
     _t_os="$(detect_os)"
@@ -80,6 +86,29 @@ resolve_target() {
             esac
             ;;
     esac
+}
+
+# Succeed when the SHA256SUMS file $1 lists the file name $2.
+sums_lists() {
+    awk -v f="$2" '$2 == f || $2 == "*" f { found = 1 } END { exit found ? 0 : 1 }' "$1"
+}
+
+# Echo the target to install for release $1, given its SHA256SUMS file $2 and
+# the default target $3: the "-musl" build on Linux when listed, else $3.
+pick_target() {
+    _p_tag="$1"
+    _p_sums="$2"
+    _p_target="$3"
+    case "$_p_target" in
+        *-unknown-linux-gnu)
+            _p_musl="${_p_target%-gnu}-musl"
+            if sums_lists "$_p_sums" "muster-$_p_tag-$_p_musl.tar.gz"; then
+                printf '%s' "$_p_musl"
+                return
+            fi
+            ;;
+    esac
+    printf '%s' "$_p_target"
 }
 
 # Download $1 to file $2.
@@ -159,15 +188,19 @@ main() {
     esac
 
     base_url="https://github.com/$MUSTER_REPO/releases/download/$tag"
-    tarball_name="muster-$tag-$target.tar.gz"
 
     tmpdir="$(mktemp -d 2>/dev/null)" || die "cannot create a temporary directory"
-    trap 'rm -rf "$tmpdir"' EXIT
+    staged=""
+    trap 'rm -rf "$tmpdir"; [ -z "$staged" ] || rm -f "$staged"' EXIT
     trap 'exit 1' INT TERM
+
+    # SHA256SUMS first: it lists which builds the release has.
+    http_download "$base_url/SHA256SUMS" "$tmpdir/SHA256SUMS"
+    target="$(pick_target "$tag" "$tmpdir/SHA256SUMS" "$target")"
+    tarball_name="muster-$tag-$target.tar.gz"
 
     log "Downloading $tarball_name ..."
     http_download "$base_url/$tarball_name" "$tmpdir/$tarball_name"
-    http_download "$base_url/SHA256SUMS" "$tmpdir/SHA256SUMS"
     verify_checksum "$tmpdir/$tarball_name" "$tmpdir/SHA256SUMS" "$tarball_name"
     log "Checksum verified."
 
@@ -175,9 +208,15 @@ main() {
     tar -xzf "$tmpdir/$tarball_name" -C "$tmpdir/extract"
     [ -f "$tmpdir/extract/muster" ] || die "the archive does not contain a muster binary"
 
+    # Write the new binary next to the destination, then rename it over the
+    # old one. A rename works even while the old binary is running, where
+    # copying over it fails with "Text file busy".
     mkdir -p "$MUSTER_INSTALL_DIR"
-    cp "$tmpdir/extract/muster" "$MUSTER_INSTALL_DIR/muster"
-    chmod +x "$MUSTER_INSTALL_DIR/muster"
+    staged="$MUSTER_INSTALL_DIR/.muster.install.$$"
+    cp "$tmpdir/extract/muster" "$staged" || die "cannot write to $MUSTER_INSTALL_DIR"
+    chmod +x "$staged"
+    mv -f "$staged" "$MUSTER_INSTALL_DIR/muster" || die "cannot replace $MUSTER_INSTALL_DIR/muster"
+    staged=""
 
     log "Installed $MUSTER_INSTALL_DIR/muster ($tag, $target)."
     warn_if_not_in_path

@@ -22,9 +22,10 @@ Muster solves all three with one canonical Git repository (`$XDG_CONFIG_HOME/mus
 
 **Option 1 — Release binary installer:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
 ```
-- Detects OS/architecture, downloads `muster-<tag>-<target>.tar.gz`, verifies SHA-256 against `SHA256SUMS`, and installs to `~/.local/bin/muster`.
+- Detects OS/architecture, downloads `SHA256SUMS` and `muster-<tag>-<target>.tar.gz`, verifies SHA-256, and installs to `~/.local/bin/muster`, replacing an existing binary atomically (safe while `muster` runs).
+- On Linux it installs the static `-musl` build (no glibc requirement; runs on Alpine and Debian 11) and falls back to the `-gnu` build for releases without one (v0.1.0).
 - Optional environment variables: `MUSTER_VERSION` (e.g. `v0.1.0`), `MUSTER_INSTALL_DIR`, `MUSTER_REPO`.
 
 **Option 2 — Build from source with Cargo:**

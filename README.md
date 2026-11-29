@@ -113,21 +113,27 @@ Muster writes them to the `packages` array of Pi's `settings.json` (`~/.pi/agent
 
 ## Platforms
 
-Linux, WSL2 and macOS. Native Windows is not supported.
+Linux, WSL2 and macOS, on x86_64 and aarch64. Native Windows is not supported.
+The Linux release binary is statically linked against musl, so it has no glibc
+requirement: it runs on any distribution, including Alpine and Debian 11.
 
 ## Install
 
 **Option 1 — install script (recommended):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
 ```
 
-The script is tested in CI. It detects
-your OS and architecture (Linux and macOS, x86_64 and aarch64), downloads the
-release tarball, verifies the tarball's SHA-256 checksum against `SHA256SUMS`,
-and installs the binary to `~/.local/bin`, telling you how to extend your `PATH`
-if the directory is not on it.
+The script is tested in CI, and every release is installed with it on Linux
+and macOS before it becomes the latest one. It detects your OS and architecture
+(Linux and macOS, x86_64 and aarch64), downloads `SHA256SUMS` and the release
+tarball, verifies the tarball's SHA-256 checksum, and installs the binary to
+`~/.local/bin`, telling you how to extend your `PATH` if the directory is not
+on it. On Linux it installs the static build, which has no glibc requirement;
+for releases that have no static build (v0.1.0) it installs the glibc build.
+It renames the new binary over the old one, so running the same command again
+upgrades Muster even while `muster` is running.
 
 Override defaults with optional environment variables:
 - `MUSTER_VERSION`: release tag to install, e.g. `v0.1.0` or `0.1.0` (default: latest published release).
@@ -286,7 +292,7 @@ Only admins add, update or remove skills.
 
 ### How do I sync Claude Code, Codex, and OpenCode skills, subagents, and MCP servers across machines?
 
-Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | bash`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, and Pi.
+Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, and Pi.
 
 ### How is Muster different from dotfile managers (`chezmoi`, `stow`) and secret managers (`1Password CLI`, `Bitwarden`)?
 

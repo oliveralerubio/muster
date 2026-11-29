@@ -15,7 +15,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 
 ## Install & Quick Start
 
-- Install binary (Linux / macOS / WSL2): `curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | bash`
+- Install binary (Linux / macOS / WSL2): `curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh`
 - Build from source: `git clone https://github.com/oliveralerubio/muster && cd muster && cargo install --path .`
 - Quick start: `muster init && muster agents apply && muster ui`
 - Sync across machines: `muster sync --remote <git-url>` (or `muster machine add <ssh-host>` to enroll a remote machine over SSH)
