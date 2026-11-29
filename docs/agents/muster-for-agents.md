@@ -44,7 +44,7 @@ Each failure in the table produces one error diagnostic. Read `diagnostics[].cod
 | `confirmation_required` | 2 | Repeat the command with `--yes` when you have permission to confirm. |
 | `approval_required` | 2 | Ask the user to run `muster sync` in a terminal or approve the listed items in `muster ui`. Never add `--yes` to pass this check. |
 | `secret_not_found` | 1 | Run `muster secret list` to check the reference. |
-| `secret_policy_requires_agent` | 5 | Use the command in `suggestion` with your agent ID. |
+| `secret_policy_requires_agent` | 5 | Use `suggestion` to add your agent ID to the original command. For `secret.run`, keep everything after `--`. |
 | `secret_not_allowed_for_agent` | 5 | Ask the user to run the suggested `muster secret allow <ref> --entry <agent>` command. |
 | `secret_approval_required` | 5 | Ask the user to run the suggested `muster secret approve <id>` command. |
 | `unknown_agent_id` | 2 | Choose an ID from `suggestion`. |
@@ -55,6 +55,7 @@ Each failure in the table produces one error diagnostic. Read `diagnostics[].cod
 
 For CLI syntax errors, `command` names the deepest resolved subcommand or `muster`. The suggestion includes the usage line, any parser tip, and a help command.
 Use `muster schema --command secret.get --format json` to look up flags for one command. Pass the command's dotted name.
+For remote sync, review and approve on the target machine. For a remote enrollment that can install Muster, repeat the enrollment command in a terminal.
 
 ## Exit Codes
 

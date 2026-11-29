@@ -881,14 +881,8 @@ pub(crate) fn shell_quote(value: &str) -> String {
 
 /// The "rerun with --agent" hint. The example is built by formatting the chosen
 /// id directly, so a reference that contains `<id>` is never rewritten.
-fn rerun_hint(id: &str, example: Option<&dyn Fn(&str) -> String>) -> String {
-    match example {
-        Some(build) => format!(
-            "rerun the same command with --agent {id}, e.g. {}",
-            build(id)
-        ),
-        None => format!("rerun the same command with --agent {id}"),
-    }
+fn rerun_hint(id: &str, command: &str) -> String {
+    format!("rerun the same command with --agent {id}, e.g. {command}")
 }
 
 fn authorize_secret_use(
@@ -896,7 +890,7 @@ fn authorize_secret_use(
     reference: &SecretRef,
     actor: Option<&str>,
     scope: &[&SecretRef],
-    example: Option<&dyn Fn(&str) -> String>,
+    example: &dyn Fn(&str) -> String,
 ) -> Result<Option<crate::secret_leases::Store>, MusterError> {
     // A secret with an allow list or per-use approval is never used or revealed
     // by an unnamed caller: `--yes` alone does not satisfy a policy.
@@ -963,15 +957,13 @@ fn authorize_secret_use(
                     },
                 )
             };
-            let rerun = rerun_hint(id, example);
+            let command = example(id);
+            let rerun = rerun_hint(id, &command);
             return Err(MusterError::Security(format!(
                 "{reference} has an access policy; pass --agent <id> so the policy (and any \
                  approval lease) can be enforced ({which}); {rerun}"
             ))
-            .with_diagnostic(
-                "secret_policy_requires_agent",
-                Some(example.map_or(rerun, |build| build(id))),
-            ));
+            .with_diagnostic("secret_policy_requires_agent", Some(command)));
         }
     }
     if let Some(agent) = actor {
@@ -1034,13 +1026,7 @@ fn get(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 shell_quote(reference.as_str())
             )
         };
-        authorize_secret_use(
-            ctx,
-            &reference,
-            actor.as_deref(),
-            &[&reference],
-            Some(&example),
-        )?
+        authorize_secret_use(ctx, &reference, actor.as_deref(), &[&reference], &example)?
     } else {
         None
     };
@@ -1176,11 +1162,38 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
 
     let all_refs: Vec<&SecretRef> = unique_refs.iter().collect();
     let actor = declared_actor(ctx, params, &all_refs)?;
+    let (dry_run, quiet, verbose, format, yes) =
+        (ctx.dry_run, ctx.quiet, ctx.verbose, ctx.format, ctx.yes);
+    let example = |id: &str| {
+        let mut rerun = format!("muster secret run --agent {id}");
+        for (var, reference) in &env_bindings {
+            rerun.push_str(" --env ");
+            rerun.push_str(&shell_quote(&format!("{var}={}", reference.as_str())));
+        }
+        if let Some(reference) = &stdin_ref {
+            rerun.push_str(" --stdin ");
+            rerun.push_str(&shell_quote(reference.as_str()));
+        }
+        for (enabled, flag) in [
+            (dry_run, " --dry-run"),
+            (quiet, " --quiet"),
+            (verbose, " --verbose"),
+            (format == crate::output::Format::Json, " --format json"),
+            (yes, " --yes"),
+        ] {
+            if enabled {
+                rerun.push_str(flag);
+            }
+        }
+        // Child arguments may contain credentials supplied outside Muster.
+        rerun.push_str(" -- <original command and arguments>");
+        rerun
+    };
 
     let mut lease_guards = Vec::new();
     for reference in &unique_refs {
         if let Some(guard) =
-            authorize_secret_use(ctx, reference, actor.as_deref(), &all_refs, None)?
+            authorize_secret_use(ctx, reference, actor.as_deref(), &all_refs, &example)?
         {
             lease_guards.push(guard);
         }
@@ -2527,7 +2540,7 @@ mod rerun_hint_tests {
         let reference = "op://Team Vault/Item/<id>";
         let build =
             |id: &str| format!("muster secret get '{reference}' --agent {id} --reveal --yes");
-        let hint = rerun_hint("codex", Some(&build));
+        let hint = rerun_hint("codex", &build("codex"));
         assert_eq!(
             hint,
             "rerun the same command with --agent codex, e.g. muster secret get \

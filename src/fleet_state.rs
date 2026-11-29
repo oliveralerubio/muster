@@ -2451,7 +2451,10 @@ mod tests {
     }
 
     fn message(err: MusterError) -> String {
-        assert_eq!(err.exit_code(), 5, "{err:?}");
+        assert!(
+            matches!(err.unreported(), MusterError::Security(_)),
+            "{err:?}"
+        );
         err.to_string()
     }
 

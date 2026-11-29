@@ -108,7 +108,10 @@ pub(crate) fn execute_with(
             };
             let result = match lock {
                 // A scheduled sync yields to a running command instead of failing.
-                Err(err) if spec.name == "sync" && err.exit_code() == 1 => {
+                Err(err)
+                    if spec.name == "sync"
+                        && matches!(err.unreported(), MusterError::Operational(_)) =>
+                {
                     ctx.diag(crate::output::Diagnostic::new(
                         crate::output::Severity::Info,
                         "sync_skipped_locked",
@@ -136,7 +139,7 @@ pub(crate) fn execute_with(
         Ok(value) => (true, value, 0),
         Err(err) => {
             let mut diagnostic = err.to_diagnostic();
-            if err.code() == "confirmation_required" {
+            if err.code() == "confirmation_required" && diagnostic.suggestion.is_none() {
                 let command = spec.name.replace('.', " ");
                 diagnostic = diagnostic.with_suggestion(format!(
                     "Repeat `muster {command}` with the same arguments and add --yes."

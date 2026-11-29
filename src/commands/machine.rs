@@ -272,9 +272,10 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "applied": false,
         }));
     }
-    ctx.confirm(&format!(
-        "Enroll the machine at '{host}' and grant it access to the fleet's secrets?"
-    ))?;
+    ctx.confirm_approval(
+        &format!("Enroll the machine at '{host}', install Muster if needed, and grant it access to the fleet's secrets?"),
+        "Ask the user to repeat `muster machine add` with the same arguments in a terminal.",
+    )?;
     if crate::git::status(&ctx.config_dir)?.changed != 0 {
         return Err(MusterError::Operational(
             "the config repo has uncommitted changes; run `muster sync` first".into(),
@@ -893,7 +894,7 @@ fn sync_one_remote(
         }
         Ok((2, envelope)) => {
             let msg = format!(
-                "'{name}' ({host}) has pending approvals; run `muster machine sync {name} --yes` or `muster sync` on {host}"
+                "'{name}' ({host}) has pending approvals. Ask the user to run `muster sync` in a terminal on {host} or approve in `muster ui` there."
             );
             ctx.diag(crate::output::Diagnostic::new(
                 crate::output::Severity::Warning,
@@ -1088,7 +1089,10 @@ fn sync_machines(ctx: &mut Context, params: &Params) -> Result<Value, MusterErro
             targets.len()
         ),
     };
-    ctx.confirm(&prompt)?;
+    ctx.confirm_approval(
+        &prompt,
+        "Ask the user to run `muster sync` in a terminal on each target machine or approve in `muster ui` there.",
+    )?;
 
     let _ = crate::git::commit_if_configured(&ctx.config_dir, "chore(muster): sync");
     let _ = crate::git::push(&ctx.config_dir);

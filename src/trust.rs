@@ -194,7 +194,9 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     let persist = !ctx.dry_run && !joining_cloud_pull;
     let verification = match verify(ctx, &manifest, persist) {
         // `doctor` reports a failed verification next to its other findings.
-        Err(error) if command == "doctor" && error.exit_code() == 5 => {
+        Err(error)
+            if command == "doctor" && matches!(error.unreported(), MusterError::Security(_)) =>
+        {
             ctx.fleet_state_invalid = true;
             ctx.diag(Diagnostic::new(
                 Severity::Error,

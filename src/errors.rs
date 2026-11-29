@@ -59,6 +59,13 @@ impl MusterError {
         }
     }
 
+    pub(crate) fn unreported(&self) -> &Self {
+        match self {
+            Self::Reported { source, .. } => source.unreported(),
+            other => other,
+        }
+    }
+
     /// Exit code from the spec table.
     pub fn exit_code(&self) -> i32 {
         match self {

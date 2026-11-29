@@ -252,6 +252,73 @@ fn clap_extra_positional() {
 }
 
 #[test]
+fn clap_does_not_read_output_format_from_positional_arguments() {
+    let env = MusterEnv::new();
+    let out = env
+        .run(&["secret", "allow", "--", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: muster secret allow"));
+}
+
+#[test]
+fn init_requires_confirmation_before_generating_a_recovery_key() {
+    let env = MusterEnv::new();
+    let (out, envelope) = run(&env, &["init"]);
+    let diag = failure(out, &envelope, 2, "confirmation_required");
+    let hint = suggestion(&diag);
+    assert!(
+        hint.contains("muster init") && hint.contains("--yes"),
+        "{hint}"
+    );
+    assert!(hint.contains("recovery key"), "{hint}");
+    assert!(!env.config_dir().exists());
+}
+
+#[test]
+fn why_names_valid_agent_ids() {
+    let env = MusterEnv::new();
+    init(&env);
+    let (out, envelope) = run(&env, &["why", "--agent", "nope", "muster"]);
+    let diag = failure(out, &envelope, 2, "unknown_agent_id");
+    assert!(suggestion(&diag).contains("claude, codex, opencode, antigravity, pi, hermes"));
+}
+
+#[test]
+fn secret_run_suggestion_keeps_bindings_without_echoing_child_arguments() {
+    let env = MusterEnv::new();
+    init(&env);
+    secret(&env, false);
+    let (out, envelope) = env.run_json(&[
+        "secret",
+        "run",
+        "--env",
+        "T=native://ci/token",
+        "--stdin",
+        "native://ci/token",
+        "--yes",
+        "--format",
+        "json",
+        "--",
+        "echo",
+        "dummy-private-child-argument",
+    ]);
+    let diag = failure(out, &envelope, 5, "secret_policy_requires_agent");
+    let hint = suggestion(&diag);
+    assert!(
+        hint.contains("muster secret run --agent <id> --env T=native://ci/token --stdin native://ci/token --format json --yes --"),
+        "{hint}"
+    );
+    assert!(hint.contains("original command and arguments"), "{hint}");
+    assert!(!envelope
+        .raw
+        .to_string()
+        .contains("dummy-private-child-argument"));
+}
+
+#[test]
 fn small_schema() {
     let env = MusterEnv::new();
     let (out, envelope) = run(&env, &["schema", "--command", "secret.get"]);

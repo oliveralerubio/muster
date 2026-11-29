@@ -135,25 +135,20 @@ impl Context {
             MusterError::Usage(format!(
                 "{question}: confirmation required but no terminal is attached; re-run with --yes"
             ))
-            .with_diagnostic(
-                "confirmation_required",
-                Some("Rerun the same command with --yes.".into()),
-            )
+            .with_diagnostic("confirmation_required", None)
         })
     }
 
-    pub(crate) fn confirm_code_approval(&self, question: &str) -> Result<(), MusterError> {
+    pub(crate) fn confirm_approval(
+        &self,
+        question: &str,
+        suggestion: &str,
+    ) -> Result<(), MusterError> {
         self.confirm_with(question, || {
             MusterError::Usage(format!(
                 "{question}: approval required but no terminal is attached"
             ))
-            .with_diagnostic(
-                "approval_required",
-                Some(
-                    "Ask the user to run `muster sync` in a terminal or approve in `muster ui`."
-                        .into(),
-                ),
-            )
+            .with_diagnostic("approval_required", Some(suggestion.into()))
         })
     }
 

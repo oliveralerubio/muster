@@ -1210,10 +1210,13 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             .iter()
             .map(|a| format!("{} `{}` ({})", a.kind.replace('_', " "), a.name, a.detail))
             .collect();
-        ctx.confirm_code_approval(&format!(
-            "Install new or changed code that runs on this machine: {}",
-            list.join(", ")
-        ))?;
+        ctx.confirm_approval(
+            &format!(
+                "Install new or changed code that runs on this machine: {}",
+                list.join(", ")
+            ),
+            "Ask the user to run `muster sync` in a terminal or approve in `muster ui`.",
+        )?;
     }
 
     if unattended {
