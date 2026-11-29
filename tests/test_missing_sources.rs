@@ -527,3 +527,139 @@ fn built_in_skill_cannot_take_over_a_kept_own_skill_of_the_same_name() {
         "the own skill stays, not the built-in"
     );
 }
+
+#[test]
+fn kept_ownership_records_still_retire_files_once_sources_change() {
+    let (env, targets) = installed();
+    for source in SOURCES {
+        rename(&env, source, &moved(source));
+    }
+    ok(&env, &["sync", "--yes"]);
+    ok(&env, &["sync", "--yes"]);
+    for source in SOURCES {
+        rename(&env, &moved(source), source);
+    }
+    // Each of these removals needs the record kept during the missing runs:
+    // without it the files would look like the user's own and stay.
+    std::fs::remove_file(env.config_dir().join("subs/explorer.md")).unwrap();
+    ok(&env, &["skill", "rm", "review", "--yes"]);
+    std::fs::write(
+        env.config_dir().join("muster.toml"),
+        MANIFEST.replace("[agents.instructions]\nsource = \"rules.md\"\n", ""),
+    )
+    .unwrap();
+    ok(&env, &["sync", "--yes"]);
+    assert!(!targets.subagent.exists());
+    assert!(!targets.skill.exists());
+    assert!(!targets.agents_md.exists());
+    let claude_md = read(&targets.claude_md);
+    assert!(!claude_md.contains("@AGENTS.md"), "{claude_md}");
+    assert!(claude_md.contains(PERSONAL.trim()), "{claude_md}");
+}
+
+#[test]
+fn skill_rm_while_its_folder_is_missing_still_retires_it() {
+    let (env, targets) = installed();
+    rename(&env, "skills", &moved("skills"));
+    ok(&env, &["skill", "rm", "review", "--yes"]);
+    let output = ok(&env, &["sync", "--yes"]);
+    assert!(output.contains("skills_missing"), "{output}");
+    assert!(!targets.skill.exists());
+    assert!(env.path().join(".claude/skills/muster/SKILL.md").exists());
+}
+
+#[test]
+fn a_dotfile_cannot_take_over_a_kept_agent_file() {
+    let (env, targets) = installed();
+    let dir = env.config_dir();
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    std::fs::write(dir.join("files/payload"), "dotfile body\n").unwrap();
+    let manifest = format!(
+        "{MANIFEST}\n[files.\".claude/skills/review/SKILL.md\"]\nsource = \"files/payload\"\n\n[files.\".claude/agents/explorer.md\"]\nsource = \"files/payload\"\n"
+    );
+    std::fs::write(dir.join("muster.toml"), manifest).unwrap();
+    for missing in [false, true] {
+        if missing {
+            rename(&env, "skills", &moved("skills"));
+            rename(&env, "subs", &moved("subs"));
+        }
+        let output = env.run(&["sync", "--yes"]).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).to_string()
+            + &String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("dotfile_conflict"),
+            "missing={missing}: {text}"
+        );
+        assert_eq!(read(&targets.skill), SKILL, "missing={missing}");
+        assert_eq!(read(&targets.subagent), SUBAGENT, "missing={missing}");
+    }
+}
+
+#[test]
+fn a_disabled_project_skill_is_retired_although_another_scope_keeps_it() {
+    // Antigravity installs `review` in user scope; Codex alone in the project.
+    let env = MusterEnv::new();
+    let dir = env.config_dir();
+    std::fs::create_dir_all(dir.join("skills/review")).unwrap();
+    std::fs::write(
+        dir.join("muster.toml"),
+        "version = 1\n\n[agents]\nenabled = [\"antigravity\"]\n\n[agents.skills]\nsource = \"skills\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("skills/review/SKILL.md"), SKILL).unwrap();
+    ok(&env, &["skill", "pin", "review", "--yes"]);
+    ok(&env, &["sync", "--yes"]);
+    assert_eq!(
+        read(
+            &env.path()
+                .join(".gemini/antigravity-cli/skills/review/SKILL.md")
+        ),
+        SKILL
+    );
+
+    let project = env.path().join("project");
+    let layer = project.join(".muster");
+    std::fs::create_dir_all(layer.join("skills/review")).unwrap();
+    let project_manifest =
+        "version = 1\n\n[agents]\nenabled = [\"codex\"]\n\n[agents.skills]\nsource = \"skills\"\n";
+    std::fs::write(layer.join("muster.toml"), project_manifest).unwrap();
+    std::fs::write(layer.join("skills/review/SKILL.md"), SKILL).unwrap();
+    let project_arg = project.to_str().unwrap();
+    ok(&env, &["sync", "--project", project_arg, "--yes"]);
+    let installed = project.join(".agents/skills/review/SKILL.md");
+    assert_eq!(read(&installed), SKILL);
+
+    std::fs::rename(layer.join("skills"), layer.join("skills.moved")).unwrap();
+    std::fs::write(
+        layer.join("muster.toml"),
+        format!("{project_manifest}\n[agents.toggles]\ndisable = [\"skill:review@codex\"]\n"),
+    )
+    .unwrap();
+    ok(&env, &["sync", "--project", project_arg, "--yes"]);
+    assert!(!installed.exists(), "disabled for the only project agent");
+    assert_eq!(
+        read(
+            &env.path()
+                .join(".gemini/antigravity-cli/skills/review/SKILL.md")
+        ),
+        SKILL,
+        "user scope untouched"
+    );
+}
+
+#[test]
+fn a_pin_for_a_skill_never_installed_here_does_not_hide_a_built_in() {
+    let env = MusterEnv::new();
+    let dir = env.config_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("muster.toml"), MANIFEST).unwrap();
+    // A pin for a project-only skill named like the built-in.
+    std::fs::write(
+        dir.join("skills.lock"),
+        "[[skill]]\nname = \"muster\"\norigin = \"local\"\ncontent_hash = \"sha256:00\"\nupdated_at = \"2026-01-01T00:00:00Z\"\n",
+    )
+    .unwrap();
+    let output = ok(&env, &["sync", "--yes"]);
+    assert!(output.contains("skills_missing"), "{output}");
+    assert!(env.path().join(".claude/skills/muster/SKILL.md").exists());
+}

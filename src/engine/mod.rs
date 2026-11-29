@@ -217,10 +217,17 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
-    let (skills, skipped_skills) = read_skills(ctx, &merged, &options.target)?;
+    let installed = installed_items(records, &key, &options.target, &roots, Kind::Skill);
+    let (skills, skipped_skills) = read_skills(ctx, &merged, &options.target, &installed)?;
     let (subagents, mut skipped_subagents, subagents_missing) = read_subagents(ctx, &merged)?;
     if subagents_missing {
-        skipped_subagents.extend(installed_subagents(records, &key, &options.target, &roots));
+        skipped_subagents.extend(installed_items(
+            records,
+            &key,
+            &options.target,
+            &roots,
+            Kind::Subagent,
+        ));
         skipped_subagents.sort();
         skipped_subagents.dedup();
     }
@@ -324,11 +331,12 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let mut protected = BTreeSet::new();
     let mut visited = BTreeSet::new();
     if !skipped.is_empty() {
-        for adapter in selected
-            .iter()
-            .copied()
-            .chain(records.values().filter_map(|r| adapters::find(&r.agent)))
-        {
+        for adapter in selected.iter().copied().chain(
+            records
+                .values()
+                .filter(|r| r.target == key)
+                .filter_map(|r| adapters::find(&r.agent)),
+        ) {
             if !visited.insert(adapter.id) {
                 continue;
             }
@@ -398,11 +406,12 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             ..desired
         };
         let mut visited = BTreeSet::new();
-        for adapter in selected
-            .iter()
-            .copied()
-            .chain(records.values().filter_map(|r| adapters::find(&r.agent)))
-        {
+        for adapter in selected.iter().copied().chain(
+            records
+                .values()
+                .filter(|r| r.target == key)
+                .filter_map(|r| adapters::find(&r.agent)),
+        ) {
             if !visited.insert(adapter.id) {
                 continue;
             }
@@ -1780,15 +1789,24 @@ fn skips_instructions(merged: &layer::Merged, target: &Target, agent: &str) -> b
             .is_some_and(|ids| ids.iter().any(|id| id == agent))
 }
 
-/// Names of the subagents Muster installed for `target` last time: the stems
-/// of owned files directly inside an agent's subagents directory.
-fn installed_subagents(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Skill,
+    Subagent,
+}
+
+/// Names of the skills or subagents Muster installed for `target` last time,
+/// from the owned files under each agent's skills or subagents directory: a
+/// skill is the first directory below it, a subagent the stem of a file
+/// directly inside it.
+fn installed_items(
     records: &BTreeMap<String, Record>,
     key: &str,
     target: &Target,
     roots: &Roots,
-) -> Vec<String> {
-    let mut names = Vec::new();
+    kind: Kind,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
     for (path, record) in records {
         if record.target != key {
             continue;
@@ -1797,17 +1815,27 @@ fn installed_subagents(
             continue;
         };
         let context = adapter.context_roots;
-        let dir = match target {
-            Target::Global => context
+        let dir = match (target, kind) {
+            (Target::Global, Kind::Skill) => Some(roots.base(context.base).join(context.skills)),
+            (Target::Global, Kind::Subagent) => context
                 .subagents
                 .map(|dir| roots.base(context.base).join(dir)),
-            Target::Project(project) => context.project_subagents.map(|dir| project.join(dir)),
-        };
-        let path = Path::new(path);
-        if dir.is_some_and(|dir| path.parent() == Some(dir.as_path())) {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                names.push(stem.to_string());
+            (Target::Project(project), Kind::Skill) => Some(project.join(context.project_skills)),
+            (Target::Project(project), Kind::Subagent) => {
+                context.project_subagents.map(|dir| project.join(dir))
             }
+        };
+        let Some(relative) = dir.and_then(|dir| Path::new(path).strip_prefix(dir).ok()) else {
+            continue;
+        };
+        let parts: Vec<_> = relative.components().collect();
+        let name = match (kind, parts.as_slice()) {
+            (Kind::Skill, [name, _, ..]) => name.as_os_str().to_str(),
+            (Kind::Subagent, [_]) => relative.file_stem().and_then(|s| s.to_str()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            names.insert(name.to_string());
         }
     }
     names
@@ -1886,8 +1914,9 @@ fn read_skills(
     ctx: &mut Context,
     merged: &layer::Merged,
     target: &Target,
+    installed: &BTreeSet<String>,
 ) -> Result<(adapters::Skills, Vec<String>), MusterError> {
-    let (mut skills, skipped) = read_user_skills(ctx, merged)?;
+    let (mut skills, skipped) = read_user_skills(ctx, merged, installed)?;
     if matches!(target, Target::Global) {
         // Built-ins are trusted (embedded); a user skill of the same name wins.
         for (name, files) in crate::skills::builtin::builtin_skills() {
@@ -1915,9 +1944,12 @@ pub fn stitch_skill_append(base: &str, append: &str) -> String {
     }
 }
 
+/// `installed`: skill names Muster installed for this target last time; when
+/// the declared folder is missing, the own (pinned) ones among them are kept.
 fn read_user_skills(
     ctx: &mut Context,
     merged: &layer::Merged,
+    installed: &BTreeSet<String>,
 ) -> Result<(adapters::Skills, Vec<String>), MusterError> {
     let mut skills = adapters::Skills::new();
     let mut skipped = Vec::new();
@@ -1941,7 +1973,12 @@ fn read_user_skills(
             );
             // Every installed own skill has a pin: keep each one as if it
             // were unreadable, so a built-in of the same name cannot replace it.
-            skipped.extend(lock.skills.iter().map(|entry| entry.name.clone()));
+            skipped.extend(
+                lock.skills
+                    .iter()
+                    .filter(|entry| installed.contains(&entry.name))
+                    .map(|entry| entry.name.clone()),
+            );
             skipped.sort();
             return Ok((skills, skipped));
         }
