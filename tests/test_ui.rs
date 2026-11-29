@@ -1971,8 +1971,14 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
     assert_eq!(r["has_synced"], false);
     assert_eq!(r["unmanaged_skills_count"], 0);
     assert_eq!(r["has_agent_config"], false);
-    assert!(!body.contains(&recovery_key), "recovery key must never leak");
-    assert!(!body.contains("AGE-SECRET-KEY"), "age secret must never leak");
+    assert!(
+        !body.contains(&recovery_key),
+        "recovery key must never leak"
+    );
+    assert!(
+        !body.contains("AGE-SECRET-KEY"),
+        "age secret must never leak"
+    );
     assert!(
         !body.contains(&signing_key_hex),
         "private signing key must never leak"
@@ -1988,7 +1994,10 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
     ])
     .assert()
     .failure();
-    assert!(env.path().join(".local/state/muster/sync-status.json").is_file());
+    assert!(env
+        .path()
+        .join(".local/state/muster/sync-status.json")
+        .is_file());
     let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
     assert_eq!(status, 200, "{body}");
     let after_failed_sync: Value = serde_json::from_str(&body).expect("failed sync JSON");
