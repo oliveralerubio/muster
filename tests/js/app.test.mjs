@@ -1439,19 +1439,38 @@ async function testSoloDashboardChecklistUpdatesDismissesAndHidesWhenComplete() 
   assert.match(initial, /2 unmanaged skills found on disk/, "shows unmanaged skill count");
   assert.match(initial, /muster sync --remote <your-git-repo-url>/, "shows remote setup command");
 
-  // Progressing steps updates completion and prefills real join command.
+  // Remote configured without a successful sync must NOT check off step 2.
   obState = {
     ...obState,
     has_agent_config: true,
     unmanaged_skills_count: 0,
     has_remote: true,
+    has_synced: false,
     remote_url: "git@github.com:solo/fleet.git",
   };
   await sandbox.show("dashboard");
   await flush();
+  const unsyncedRemote = renderText(view);
+  assert.match(unsyncedRemote, /1 of 4 complete/, "unsynced remote does not check off Git remote step");
+  assert.match(unsyncedRemote, /no successful sync has completed yet/, "unsynced remote keeps first-sync guidance");
+
+  // Once synced, step 2 checks off and real join command includes admin-side pull hint.
+  obState = { ...obState, has_synced: true };
+  await sandbox.show("dashboard");
+  await flush();
   const partial = renderText(view);
-  assert.match(partial, /2 of 4 complete/, "checks off completed steps");
+  assert.match(partial, /2 of 4 complete/, "checks off completed steps after successful sync");
   assert.match(partial, /muster sync --remote git@github\.com:solo\/fleet\.git --pull --expect-signer SHA256:abcdef123456/, "shows real join command with signer fingerprint");
+  assert.match(partial, /muster sync --pull/, "mentions admin-side pull before approving");
+
+  // Team mode hides the solo checklist even with 1 machine.
+  obState = { ...obState, team_mode: true };
+  await sandbox.show("dashboard");
+  await flush();
+  assert.doesNotMatch(renderText(view), /Get started/, "solo checklist must not appear in team mode");
+  obState = { ...obState, team_mode: false };
+  await sandbox.show("dashboard");
+  await flush();
 
   // Dismiss persists in localStorage and hides checklist.
   liveButton("Dismiss").fire("click");
@@ -1511,7 +1530,7 @@ async function testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands()
   machineAddClose.fire("click");
   assert.equal(machineAddDialog.open, false, "Close button closes dialog");
 
-  // With a Git remote configured, modal prefills remote_url and signer_fingerprint plus SSH one-liner.
+  // Reopening Add a machine WITHOUT reloading the Machines tab refreshes onboarding state.
   obState = {
     initialized: true,
     has_remote: true,
@@ -1520,8 +1539,6 @@ async function testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands()
     machine_count: 1,
     team_mode: false,
   };
-  await sandbox.show("machines");
-  await flush();
   liveButton("Add a machine").fire("click");
   await flush();
   assert.equal(machineAddDialog.open, true);
@@ -1529,9 +1546,10 @@ async function testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands()
   assert.match(
     withRemoteText,
     /muster sync --remote https:\/\/github\.com\/org\/muster-fleet\.git --pull --expect-signer SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/,
-    "prefills remote URL and signer fingerprint"
+    "reopening dialog prefills fresh remote URL and signer fingerprint without reloading Machines"
   );
   assert.match(withRemoteText, /muster enroll/, "includes muster enroll step");
+  assert.match(withRemoteText, /muster sync --pull/, "instructs admin to pull before approving");
   assert.match(withRemoteText, /muster machine add <ssh-host>/, "includes SSH one-liner option");
   machineAddClose.fire("click");
   setResponder();
@@ -1648,26 +1666,61 @@ async function testAllFiveFormerlyNativeConfirmAndPromptFlowsUseAccessibleDialog
     assert.equal(body.children.length, 0, "dialogs clean up from document.body");
 
     // Flow 2: Team -> Invite member (formerly window.confirm)
-    const inputs = [];
-    const selects = [];
-    const collectControls = (n) => {
-      if (!(n instanceof FakeElement)) return;
-      if (n.tagName === "INPUT") inputs.push(n);
-      if (n.tagName === "SELECT") selects.push(n);
-      for (const k of n.children) collectControls(k);
+    // Simulate realistic browser focus: disabled buttons cannot receive focus,
+    // and removing a dialog containing activeElement resets focus to body.
+    const origFocus = FakeElement.prototype.focus;
+    const origRemove = FakeElement.prototype.remove;
+    const containsNode = (root, target) => root === target || (root.children || []).some((c) => c instanceof FakeElement && containsNode(c, target));
+    FakeElement.prototype.focus = function focus() {
+      if (!this.disabled) sandbox.document.activeElement = this;
     };
-    collectControls(view);
-    inputs[0].value = "bob";
-    selects[0].value = "member";
-    const mark2 = baseline();
-    liveButton("Invite member").fire("click");
-    await flush();
-    dlg = activeDialog();
-    assert.ok(dlg && dlg.open, "Invite member opens accessible confirm <dialog>");
-    findIn(dlg, "confirm-ok").fire("click");
-    await flush();
-    assert.deepEqual(callSince(mark2, "member/add").body, { confirm: true, name: "bob", role: "member" });
-    assert.equal(body.children.length, 0);
+    FakeElement.prototype.remove = function remove() {
+      if (sandbox.document.activeElement && containsNode(this, sandbox.document.activeElement)) {
+        sandbox.document.activeElement = body;
+      }
+      origRemove.call(this);
+    };
+    try {
+      const inputs = [];
+      const selects = [];
+      const collectControls = (n) => {
+        if (!(n instanceof FakeElement)) return;
+        if (n.tagName === "INPUT") inputs.push(n);
+        if (n.tagName === "SELECT") selects.push(n);
+        for (const k of n.children) collectControls(k);
+      };
+      collectControls(view);
+      inputs[0].value = "bob";
+      selects[0].value = "member";
+      const inviteBtn = liveButton("Invite member");
+      inviteBtn.focus();
+      assert.equal(sandbox.document.activeElement, inviteBtn);
+
+      // Canceling Invite member must restore keyboard focus to the button, not body.
+      const cancelMark = baseline();
+      inviteBtn.fire("click");
+      await flush();
+      dlg = activeDialog();
+      assert.ok(dlg && dlg.open, "Invite member opens accessible confirm <dialog>");
+      findIn(dlg, "confirm-cancel").fire("click");
+      await flush();
+      assert.equal(callSince(cancelMark, "member/add"), undefined, "canceled invite does not post");
+      assert.equal(sandbox.document.activeElement, inviteBtn, "canceling Invite member restores focus to opener");
+
+      // Confirming Invite member posts member/add.
+      const mark2 = baseline();
+      inviteBtn.fire("click");
+      await flush();
+      dlg = activeDialog();
+      assert.ok(dlg && dlg.open, "Invite member opens accessible confirm <dialog>");
+      findIn(dlg, "confirm-ok").fire("click");
+      await flush();
+      assert.deepEqual(callSince(mark2, "member/add").body, { confirm: true, name: "bob", role: "member" });
+      assert.equal(body.children.length, 0);
+    } finally {
+      FakeElement.prototype.focus = origFocus;
+      FakeElement.prototype.remove = origRemove;
+    }
 
     // Flow 3: Skills -> Customize (formerly window.prompt + act confirm)
     await sandbox.show("skills");

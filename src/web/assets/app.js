@@ -196,11 +196,16 @@ async function busy(node, run, gate) {
     node.setAttribute("aria-busy", "false");
     if (plain && original && node.textContent !== original) node.textContent = original;
     node.disabled = gate ? gate() : false;
-    // A re-render may have replaced the button: keep keyboard focus in the page.
-    if (wasFocused && !node.isConnected) {
-      const replacement = document.activeElement === document.body || !document.activeElement;
-      const main = $("#main");
-      if (replacement && main) main.focus();
+    // Restore focus if the button stayed in place (e.g. a dialog closed while
+    // the button was temporarily disabled) or fell back to #main after re-render.
+    if (wasFocused) {
+      const lost = document.activeElement === document.body || !document.activeElement;
+      if (lost && node.isConnected && !node.disabled && typeof node.focus === "function") {
+        node.focus();
+      } else if (lost && !node.isConnected) {
+        const main = $("#main");
+        if (main) main.focus();
+      }
     }
   }
 }
@@ -609,11 +614,11 @@ function renderUninitializedTab(tabTitle, ob) {
 }
 
 function buildOnboardingChecklist(ob, scheduleEnabled) {
-  if (!ob || ob.initialized !== true) return null;
+  if (!ob || ob.initialized !== true || ob.team_mode) return null;
   if (localStorage.getItem(ONBOARDING_DISMISSED_KEY) === "1") return null;
   const unmanagedCount = Number(ob.unmanaged_skills_count || 0);
   const step1Done = Boolean(ob.has_agent_config) && unmanagedCount === 0;
-  const step2Done = Boolean(ob.has_remote);
+  const step2Done = Boolean(ob.has_remote) && Boolean(ob.has_synced);
   const step3Done = Number(ob.machine_count || 0) > 1;
   const step4Done = Boolean(ob.schedule_enabled || scheduleEnabled);
 
@@ -635,9 +640,11 @@ function buildOnboardingChecklist(ob, scheduleEnabled) {
       title: "Sync to a Git remote",
       done: step2Done,
       detail: step2Done
-        ? (ob.remote_url ? `Connected to ${ob.remote_url}.` : "Git remote configured.") + (ob.has_synced ? "" : " Click Sync now to run your first sync.")
-        : "Back up your config repository and share it across machines.",
-      command: step2Done ? null : "muster sync --remote <your-git-repo-url>",
+        ? (ob.remote_url ? `Synced with ${ob.remote_url}.` : "Git remote configured and synced.")
+        : ob.has_remote
+          ? `${ob.remote_url ? `Remote ${ob.remote_url} is configured` : "Git remote is configured"}, but no successful sync has completed yet. Click Sync now or run muster sync.`
+          : "Back up your config repository and share it across machines.",
+      command: ob.has_remote ? null : "muster sync --remote <your-git-repo-url>",
       actions: [],
     },
     {
@@ -646,7 +653,7 @@ function buildOnboardingChecklist(ob, scheduleEnabled) {
       detail: step3Done
         ? `${ob.machine_count} machines enrolled in this fleet.`
         : (ob.has_remote && ob.remote_url)
-          ? "Run these commands on your second machine, then approve it in Machines."
+          ? "Run these commands on your second machine, then run muster sync --pull (or click Sync now) here and approve it in Machines."
           : "Configure a Git remote first, then enroll another machine.",
       command: (!step3Done && ob.has_remote && ob.remote_url)
         ? buildJoinCommands(ob.remote_url, ob.signer_fingerprint)
@@ -1155,15 +1162,21 @@ const views = {
         if (!name) return toast("Enter a member name.");
         const role = newMemberRole.value;
         const profile = newMemberProfile.value.trim();
+        const ctx = triggerCtx;
+        triggerCtx = null;
+        if (ctx) ctx.claimed = true;
         return (async () => {
           if (!(await askConfirm(`Invite ${name} as ${role}${profile ? " with profile " + profile : ""}?`, "Invite member", "Invite"))) return;
-          const added = await api("member/add", { confirm: true, name, role });
-          if (!added.ok) toast(failMessage(added));
-          else if (profile) {
-            const set = await api("member/profile", { confirm: true, name, profile });
-            if (!set.ok) toast(failMessage(set));
-          }
-          await show(current);
+          const run = async () => {
+            const added = await api("member/add", { confirm: true, name, role });
+            if (!added.ok) toast(failMessage(added));
+            else if (profile) {
+              const set = await api("member/profile", { confirm: true, name, profile });
+              if (!set.ok) toast(failMessage(set));
+            }
+            await show(current);
+          };
+          return ctx ? busy(ctx.node, run, ctx.gate) : run();
         })();
       }, "primary"));
 
@@ -2386,9 +2399,10 @@ function openMcpEdit(server) {
 // the SSH one-liner once a remote exists.
 const machineAddDialog = $("#machine-add");
 let machineAddOpener = null;
-function openAddMachineDialog(ob) {
+async function openAddMachineDialog(fallbackOb) {
   if (!machineAddDialog) return;
   machineAddOpener = document.activeElement;
+  const ob = (await fetchOnboarding()) || fallbackOb;
   const body = $("#machine-add-body");
   const hasRemote = Boolean(ob && ob.has_remote && ob.remote_url);
   if (!hasRemote) {
@@ -2405,7 +2419,10 @@ function openAddMachineDialog(ob) {
         el("h3", {}, "Option 1: Join via Git"),
         el("p", {}, "Run these commands on the new machine to pull this fleet (verified against its signer) and submit an enrollment request:"),
         commandBlock(joinCmds, "Copy join commands", "run on the new machine"),
-        el("p", { class: "muted" }, "After enrolling, approve the machine under Pending enrollment requests on this page.")),
+        el("p", { class: "muted" },
+          "After enrolling on the new machine, run ",
+          el("code", {}, "muster sync --pull"),
+          " (or click Sync now on the Dashboard) on this machine to fetch the request, then approve it under Pending enrollment requests on this page.")),
       el("div", { class: "machine-add-section" },
         el("h3", {}, "Option 2: Add over SSH"),
         el("p", {}, "For a server reachable via SSH, run this one-liner from an enrolled admin machine:"),

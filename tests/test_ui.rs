@@ -1978,8 +1978,41 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
         "private signing key must never leak"
     );
 
-    // 3. Configure remote with embedded credentials, add a secret, create an unmanaged
-    //    skill on disk, add AGENTS.md, sync locally, and invite a team member.
+    // 3. A failed first sync to a nonexistent remote writes sync-status.json with
+    //    result="error"; /api/onboarding must still report has_synced=false.
+    env.run(&[
+        "--yes",
+        "sync",
+        "--remote",
+        "file:///nonexistent-muster-onboarding-remote-does-not-exist",
+    ])
+    .assert()
+    .failure();
+    assert!(env.path().join(".local/state/muster/sync-status.json").is_file());
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let after_failed_sync: Value = serde_json::from_str(&body).expect("failed sync JSON");
+    assert_eq!(after_failed_sync["result"]["has_remote"], true);
+    assert_eq!(
+        after_failed_sync["result"]["has_synced"], false,
+        "failed sync must not mark has_synced true"
+    );
+
+    // Clear the unreachable remote before running a local sync.
+    let status_git = Command::new("git")
+        .args([
+            "-C",
+            env.config_dir().to_str().unwrap(),
+            "remote",
+            "remove",
+            "origin",
+        ])
+        .status()
+        .expect("git remote remove");
+    assert!(status_git.success());
+
+    // 4. Configure a secret, create an unmanaged skill on disk, add AGENTS.md,
+    //    sync locally, configure a remote with credentials, and invite a team member.
     let secret_sentinel = "onboarding-vault-secret-999";
     env.run(&["--yes", "secret", "add", "app/token", "--value-stdin"])
         .write_stdin(secret_sentinel)
@@ -1998,10 +2031,10 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
     // Shared instructions file in config repo.
     std::fs::write(env.config_dir().join("AGENTS.md"), "# Shared rules\n").unwrap();
 
-    // Run local sync so sync-status.json / generation 1 exists.
+    // Run local sync so sync-status.json reports result="ok" and generation 1 exists.
     env.run(&["--yes", "sync"]).assert().success();
 
-    // Add a remote URL with embedded userinfo credentials (after local sync so git doesn't try to reach it).
+    // Add a remote-helper URL with embedded userinfo and query token.
     let cred_password = "super-secret-git-token-xyz";
     let status_git = Command::new("git")
         .args([
@@ -2010,7 +2043,9 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
             "remote",
             "add",
             "origin",
-            &format!("https://alice:{cred_password}@example.invalid/org/fleet.git?token=leakme"),
+            &format!(
+                "https::https://alice:{cred_password}@example.invalid/org/fleet.git?token=leakme"
+            ),
         ])
         .status()
         .expect("git remote add");
@@ -2027,7 +2062,10 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
     let r = &team["result"];
     assert_eq!(r["initialized"], true);
     assert_eq!(r["has_remote"], true);
-    assert_eq!(r["remote_url"], "https://example.invalid/org/fleet.git");
+    assert_eq!(
+        r["remote_url"],
+        "https::https://example.invalid/org/fleet.git"
+    );
     assert_eq!(r["team_mode"], true);
     assert_eq!(r["has_synced"], true);
     assert_eq!(r["has_agent_config"], true);
@@ -2041,4 +2079,25 @@ fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() 
     assert!(!body.contains(&recovery_key), "recovery key leaked");
     assert!(!body.contains("AGE-SECRET-KEY"), "age secret key leaked");
     assert!(!body.contains(&signing_key_hex), "signing key leaked");
+
+    // 5. Verify SCP-like SSH remote containing '@' in the repository path is preserved verbatim.
+    let status_git = Command::new("git")
+        .args([
+            "-C",
+            env.config_dir().to_str().unwrap(),
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.invalid:repo@release.git",
+        ])
+        .status()
+        .expect("git remote set-url");
+    assert!(status_git.success());
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let ssh_at: Value = serde_json::from_str(&body).expect("ssh onboarding JSON");
+    assert_eq!(
+        ssh_at["result"]["remote_url"],
+        "git@example.invalid:repo@release.git"
+    );
 }

@@ -645,7 +645,7 @@ impl Ui {
             .ok()
             .flatten()
             .map(|state| crate::signing::fingerprint(&state.payload.signer));
-        let has_synced = self.state_dir.join("sync-status.json").is_file()
+        let has_synced = sync_status_succeeded(&self.state_dir)
             || crate::engine::generations(&self.state_dir).is_ok_and(|g| !g.is_empty());
 
         let (machine_count, team_mode, unmanaged_skills_count, has_agent_config) =
@@ -1141,43 +1141,77 @@ fn has_agent_config(config_dir: &Path, manifest: &crate::manifest::Manifest) -> 
     })
 }
 
-/// Remove embedded credentials (passwords, tokens) from a Git remote URL
-/// before exposing it to the UI.
+fn sync_status_succeeded(state_dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(state_dir.join("sync-status.json")) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("result").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|r| r == "ok")
+}
+
+/// Remove embedded credentials (passwords, tokens, query params) from a Git
+/// remote URL before exposing it to the UI.
 fn scrub_remote_url(raw: &str) -> String {
     let url = raw.trim();
+    // Git remote-helper syntax: `<helper>::<inner>` (e.g. `https::https://...`).
+    if let Some((helper, inner)) = url.split_once("::") {
+        if !helper.is_empty() && !helper.contains('/') && !helper.contains("://") {
+            return format!("{helper}::{}", scrub_remote_url(inner));
+        }
+    }
     if let Some((scheme, rest)) = url.split_once("://") {
         let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, tail) = rest.split_at(split_at);
-        // Strip query/fragment credentials if present on HTTP(S) remotes.
-        let clean_tail = if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        {
-            tail.split(['?', '#']).next().unwrap_or("")
-        } else {
+        let is_file = scheme.eq_ignore_ascii_case("file");
+        let is_ssh =
+            scheme.eq_ignore_ascii_case("ssh") || scheme.eq_ignore_ascii_case("git+ssh");
+        // Drop query and fragment parameters on network remotes so `?token=...` never leaks.
+        let clean_tail = if is_file {
             tail
+        } else {
+            tail.split(['?', '#']).next().unwrap_or("")
         };
         if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-                return format!("{scheme}://{hostport}{clean_tail}");
+            if is_ssh {
+                if let Some((user, _pass)) = userinfo.split_once(':') {
+                    return if user.is_empty() {
+                        format!("{scheme}://{hostport}{clean_tail}")
+                    } else {
+                        format!("{scheme}://{user}@{hostport}{clean_tail}")
+                    };
+                }
+                return format!("{scheme}://{userinfo}@{hostport}{clean_tail}");
             }
-            if let Some((user, _pass)) = userinfo.split_once(':') {
-                return if user.is_empty() {
-                    format!("{scheme}://{hostport}{clean_tail}")
-                } else {
-                    format!("{scheme}://{user}@{hostport}{clean_tail}")
-                };
-            }
+            // For HTTP(S), FTP(S), and all other non-SSH schemes, drop userinfo completely
+            // so PAT-as-username (`https://ghp_xxx@...`) or FTP credentials never leak.
+            return format!("{scheme}://{hostport}{clean_tail}");
         }
         return format!("{scheme}://{authority}{clean_tail}");
     }
-    // SCP-like syntax: `user:pass@host:org/repo.git` (no scheme, no `/` before `@`).
-    if let Some((before_at, after_at)) = url.rsplit_once('@') {
-        if !before_at.contains('/') {
-            if let Some((user, _pass)) = before_at.split_once(':') {
-                return if user.is_empty() {
-                    after_at.to_owned()
-                } else {
-                    format!("{user}@{after_at}")
-                };
+    // SCP-like syntax: `[user[:pass]@]host:path` (no scheme, no `/` before `:`).
+    // Only scrub a password when `:` appears before `@` prior to the `host:path` colon,
+    // leaving `@` inside the repository path (e.g. `git@host:repo@release.git`) untouched.
+    if let Some(colon1) = url.find(':') {
+        let slash1 = url.find('/');
+        if slash1.is_none_or(|s| colon1 < s) {
+            let before_colon1 = &url[..colon1];
+            let after_colon1 = &url[colon1 + 1..];
+            if !before_colon1.contains('@') {
+                if let Some(colon2) = after_colon1.find(':') {
+                    let mid = &after_colon1[..colon2];
+                    if !mid.contains('/') {
+                        if let Some((_pass, host)) = mid.rsplit_once('@') {
+                            let path_part = &after_colon1[colon2..];
+                            return if before_colon1.is_empty() {
+                                format!("{host}{path_part}")
+                            } else {
+                                format!("{before_colon1}@{host}{path_part}")
+                            };
+                        }
+                    }
+                }
             }
         }
     }
@@ -1203,6 +1237,14 @@ mod tests {
             "https://github.com:443/org/repo.git"
         );
         assert_eq!(
+            scrub_remote_url("https::https://user:pass@github.com/org/repo.git?token=secret"),
+            "https::https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ftp://secret_user@files.example.com/fleet.git?auth=1"),
+            "ftp://files.example.com/fleet.git"
+        );
+        assert_eq!(
             scrub_remote_url("ssh://git:pass@example.com/org/repo.git"),
             "ssh://git@example.com/org/repo.git"
         );
@@ -1213,6 +1255,14 @@ mod tests {
         assert_eq!(
             scrub_remote_url("git@github.com:org/repo.git"),
             "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git@example.invalid:repo@release.git"),
+            "git@example.invalid:repo@release.git"
+        );
+        assert_eq!(
+            scrub_remote_url("user:p@ss@example.invalid:org/repo@release.git"),
+            "user@example.invalid:org/repo@release.git"
         );
         assert_eq!(
             scrub_remote_url("user:pass@github.com:org/repo.git"),
