@@ -150,6 +150,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     };
     // The single place layers become desired state.
     let mut merged = layer::merge(&layers);
+    let register_builtin_mcp = manifest.registers_builtin_mcp();
     let mut inherited_known: BTreeSet<(&'static str, String)> = BTreeSet::new();
     if matches!(options.target, Target::Project(_)) {
         let global = layer::global_merge(&ctx.config_dir, &ctx.state_dir, &manifest);
@@ -239,6 +240,17 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         skipped_subagents.sort();
         skipped_subagents.dedup();
     }
+    let global_builtin_mcp = matches!(options.target, Target::Global) && register_builtin_mcp;
+    let builtin_command = (global_builtin_mcp
+        && !merged.mcp.contains_key(BUILTIN_MCP_NAME)
+        && selected.iter().any(|adapter| {
+            adapter.supports(Capability::McpStdio)
+                && merged
+                    .disabled("mcp", BUILTIN_MCP_NAME, adapter.id)
+                    .is_none()
+        }))
+    .then(builtin_mcp_command)
+    .transpose()?;
     let mut disabled = Vec::new();
     let known: BTreeSet<(&str, &str)> = skills
         .keys()
@@ -251,6 +263,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                 .map(|n| ("subagent", n.as_str())),
         )
         .chain(merged.mcp.keys().map(|n| ("mcp", n.as_str())))
+        .chain(matches!(options.target, Target::Global).then_some(("mcp", BUILTIN_MCP_NAME)))
         .collect();
     for (_, toggles) in &merged.toggles {
         for item in toggles.disable.iter().chain(&toggles.enable) {
@@ -556,7 +569,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             .filter(|(name, _)| merged.disabled("skill", name, adapter.id).is_none())
             .map(|(name, skill)| (name.clone(), skill.clone()))
             .collect();
-        let agent_mcp = merged
+        let mut agent_mcp: BTreeMap<_, _> = merged
             .mcp
             .iter()
             .filter(|(name, _)| {
@@ -566,6 +579,18 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             })
             .map(|(name, server)| (name.clone(), server.clone()))
             .collect();
+        if let Some(command) = &builtin_command {
+            if adapter.supports(Capability::McpStdio)
+                && merged
+                    .disabled("mcp", BUILTIN_MCP_NAME, adapter.id)
+                    .is_none()
+            {
+                agent_mcp.insert(
+                    BUILTIN_MCP_NAME.to_owned(),
+                    builtin_mcp_server(command, adapter.id),
+                );
+            }
+        }
         let agent_subagents = subagents
             .iter()
             .filter(|(name, _)| merged.disabled("subagent", name, adapter.id).is_none())
@@ -1992,12 +2017,35 @@ fn read_instructions(
     }
 }
 
-/// Names of the skills, subagents and MCP servers declared in user scope (the
+const BUILTIN_MCP_NAME: &str = "muster";
+
+fn builtin_mcp_command() -> Result<String, MusterError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| MusterError::Operational(format!("locate running Muster executable: {e}")))?;
+    if crate::providers::cli::find_on_path(BUILTIN_MCP_NAME)
+        .is_some_and(|path| same_file::is_same_file(&path, &exe).unwrap_or(false))
+    {
+        return Ok(BUILTIN_MCP_NAME.into());
+    }
+    exe.into_os_string()
+        .into_string()
+        .map_err(|_| MusterError::Operational("Muster executable path is not valid UTF-8".into()))
+}
+
+fn builtin_mcp_server(command: &str, agent: &str) -> McpServer {
+    McpServer {
+        command: Some(command.to_owned()),
+        args: vec!["mcp".into(), "--agent".into(), agent.into()],
+        ..McpServer::default()
+    }
+}
+
+/// Names of the skills, subagents and MCP servers in user scope (the
 /// global merge). Names are listed without validation or diagnostics: the
 /// `toggle_unknown_item` warning for a project run only asks whether an
 /// inherited toggle names something that exists in either scope.
 fn user_scope_names(merged: &layer::Merged) -> BTreeSet<(&'static str, String)> {
-    let mut names = BTreeSet::new();
+    let mut names = BTreeSet::from([("mcp", BUILTIN_MCP_NAME.into())]);
     for name in crate::skills::builtin::builtin_skills().keys() {
         names.insert(("skill", name.clone()));
     }

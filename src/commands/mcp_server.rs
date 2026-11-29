@@ -16,7 +16,13 @@ use crate::errors::MusterError;
 use crate::machine;
 use crate::manifest::{Manifest, FILE_NAME};
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
+use crate::secrets::SecretRef;
 use crate::team;
+
+pub(crate) const BUILTIN_STATUS: CommandSpec = CommandSpec {
+    mutating: false,
+    ..BUILTIN
+};
 
 const NAME: ParamSpec = ParamSpec {
     name: "name",
@@ -85,6 +91,52 @@ pub const RM: CommandSpec = CommandSpec {
     params: &[NAME],
     mutating: true,
     handler: rm,
+};
+
+pub const BUILTIN: CommandSpec = CommandSpec {
+    name: "mcp-server.builtin",
+    about: "Show or change registration of Muster's built-in MCP server",
+    params: &[
+        ParamSpec {
+            name: "on",
+            about: "Register the built-in server on sync",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "off",
+            about: "Remove the built-in server on sync",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+    ],
+    mutating: true,
+    handler: builtin,
+};
+
+pub const REVEAL: CommandSpec = CommandSpec {
+    name: "mcp-server.reveal",
+    about: "Add or remove a secret reference on the built-in MCP server's reveal list",
+    params: &[
+        ParamSpec {
+            name: "reference",
+            about: "Secret reference (e.g. native://ci/token)",
+            kind: ParamKind::String,
+            required: true,
+            positional: true,
+        },
+        ParamSpec {
+            name: "remove",
+            about: "Remove the reference from the reveal list",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+    ],
+    mutating: true,
+    handler: reveal,
 };
 
 /// Team mode: declared MCP servers are part of the team profile.
@@ -239,5 +291,92 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         actor.as_ref(),
         &format!("feat(mcp): remove MCP server {name}"),
     )?;
+    Ok(result)
+}
+
+fn builtin(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    let mut manifest = Manifest::load(&ctx.config_dir)?;
+    let current = manifest.registers_builtin_mcp();
+    let register = match (params.get_bool("on"), params.get_bool("off")) {
+        (true, true) => return Err(MusterError::Usage("choose either --on or --off".into())),
+        (false, false) => return Ok(json!({ "register": current })),
+        (on, _) => on,
+    };
+    let actor = actor(ctx, &manifest)?;
+    let result = json!({ "register": register, "changed": current != register });
+    if current == register || ctx.dry_run {
+        return Ok(result);
+    }
+    let action = if register { "enable" } else { "disable" };
+    ctx.confirm(&format!(
+        "{} Muster's built-in MCP server?",
+        if register { "Enable" } else { "Disable" }
+    ))?;
+    manifest
+        .mcp_server
+        .get_or_insert_with(Default::default)
+        .register = Some(register);
+    manifest.save(&ctx.config_dir)?;
+    commit(
+        ctx,
+        actor.as_ref(),
+        &format!("feat(mcp): {action} built-in server"),
+    )?;
+    Ok(result)
+}
+
+fn reveal(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    let raw = params
+        .get_string("reference")
+        .ok_or_else(|| MusterError::Usage("secret reference is required".into()))?;
+    let reference = SecretRef::parse(raw)?;
+    let path = ctx.config_dir.join(FILE_NAME);
+    let previous = std::fs::read_to_string(&path)
+        .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
+    let mut manifest = Manifest::parse(&previous, &path.display().to_string())?;
+    let actor = actor(ctx, &manifest)?;
+    let allow = !params.get_bool("remove");
+    let reveal = &mut manifest
+        .mcp_server
+        .get_or_insert_with(Default::default)
+        .reveal;
+    let listed = reveal.iter().any(|entry| entry == reference.as_str());
+    let changed = listed != allow;
+    let result = json!({
+        "reference": reference.as_str(),
+        "allowed": allow,
+        "changed": changed,
+    });
+    if !changed || ctx.dry_run {
+        return Ok(result);
+    }
+
+    let action = if allow { "Allow" } else { "Disallow" };
+    ctx.confirm(&format!("{action} MCP to reveal {reference}?"))?;
+    if allow {
+        reveal.push(reference.as_str().to_owned());
+    } else {
+        reveal.retain(|entry| entry != reference.as_str());
+    }
+
+    let previous_state = crate::fleet_state::FleetState::load(&ctx.config_dir)?;
+    manifest.save(&ctx.config_dir)?;
+    if let Err(error) = commit(
+        ctx,
+        actor.as_ref(),
+        &format!("feat(mcp): {action} reveal of {reference}"),
+    ) {
+        // Roll back an unsigned edit. A Git failure after sealing leaves the
+        // manifest and its new signature together so the commit can be retried.
+        if crate::fleet_state::FleetState::load(&ctx.config_dir)? == previous_state {
+            crate::manifest::write_atomic(&path, previous.as_bytes()).map_err(|e| {
+                MusterError::Operational(format!(
+                    "{error}. Could not restore {}: {e}",
+                    path.display()
+                ))
+            })?;
+        }
+        return Err(error);
+    }
     Ok(result)
 }

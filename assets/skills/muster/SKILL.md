@@ -47,6 +47,9 @@ After editing the config repo, run `muster sync` to apply it to every enabled ag
 
 ## MCP servers
 
+Use Muster's MCP tools, when available, to inspect status, skills, and proposals
+or to submit a proposal for human review.
+
 - `muster mcp-server list`: servers defined in the config.
 - `muster mcp-server add`: add a server; follow with `muster sync`.
 

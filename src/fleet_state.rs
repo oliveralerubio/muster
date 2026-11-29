@@ -2750,6 +2750,7 @@ mod tests {
         let before = governance_digest(&f.manifest).unwrap();
         f.manifest.mcp_server = Some(crate::manifest::McpServerConfig {
             reveal: vec!["native://app/key".into()],
+            ..Default::default()
         });
         assert_ne!(before, governance_digest(&f.manifest).unwrap());
     }

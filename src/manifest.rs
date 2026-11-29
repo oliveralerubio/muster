@@ -355,6 +355,9 @@ pub fn validate_allow_entry(entry: &str) -> Result<(), String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
+    /// Register the built-in MCP server in enabled agents' global configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub register: Option<bool>,
     /// Secret references explicitly allowed to be revealed through MCP.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reveal: Vec<String>,
@@ -463,6 +466,10 @@ impl Manifest {
             ));
         }
         Ok(Some(policy))
+    }
+
+    pub(crate) fn registers_builtin_mcp(&self) -> bool {
+        self.mcp_server.as_ref().and_then(|config| config.register) == Some(true)
     }
 
     /// Write `<config_dir>/muster.toml`.

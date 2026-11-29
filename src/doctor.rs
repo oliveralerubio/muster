@@ -401,7 +401,20 @@ fn check_config(ctx: &Context, initialized: bool) -> (Check, Option<Manifest>) {
         return (Check::new("config", vec![diag]), None);
     }
     match Manifest::load(&ctx.config_dir) {
-        Ok(manifest) => (Check::new("config", Vec::new()), Some(manifest)),
+        Ok(manifest) => {
+            let diagnostics = (!manifest.registers_builtin_mcp())
+                .then(|| {
+                    Diagnostic::new(
+                        Severity::Info,
+                        "mcp_builtin_not_registered",
+                        "Muster's built-in MCP server is disabled",
+                    )
+                    .with_suggestion("muster mcp-server builtin --on")
+                })
+                .into_iter()
+                .collect();
+            (Check::new("config", diagnostics), Some(manifest))
+        }
         Err(e) => {
             let diag = Diagnostic::error("config_invalid", e.to_string())
                 .with_path(path.display().to_string())
