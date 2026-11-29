@@ -24,7 +24,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
@@ -198,6 +198,9 @@ const ROUTES: &[Route] = &[
     get("skills/file", "skill.file.get"),
     post("skills/file", "skill.file.set"),
     get("secret/check", "secret.check"),
+    get("connections", "connection.list"),
+    get("connection/providers", "connection.providers"),
+    post("connection/rm", "connection.rm"),
     // Self-update is opted into from this machine's terminal only (ADR 0006).
     Route {
         hidden: &["self-update"],
@@ -285,6 +288,7 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<(), MusterE
         port,
         token: Some(token),
         sessions: load_sessions(&ctx.state_dir),
+        attempts: Arc::default(),
     };
     while !stop.load(Ordering::SeqCst) {
         match server.recv() {
@@ -395,7 +399,13 @@ struct Ui {
     /// The one-time login token; `None` once used.
     token: Option<String>,
     sessions: Vec<String>,
+    /// OAuth connection attempts started from the panel, by attempt id:
+    /// `{"state": "pending"}` until the browser comes back, then the outcome.
+    attempts: Arc<Mutex<Vec<(String, Value)>>>,
 }
+
+/// Most connection attempts the panel remembers.
+const MAX_ATTEMPTS: usize = 16;
 
 struct Reply {
     status: u16,
@@ -525,6 +535,12 @@ impl Ui {
         }
         if name == "secret/reveal" && post {
             return self.reveal(body);
+        }
+        if name == "connection/connect" && post {
+            return self.connect(body);
+        }
+        if name == "connection/attempt" && !post {
+            return self.attempt(&body);
         }
         let Some(route) = ROUTES.iter().find(|r| r.path == name && r.post == post) else {
             let other = ROUTES.iter().any(|r| r.path == name);
@@ -733,6 +749,116 @@ impl Ui {
         }
         // `secret get --reveal` records the reveal in the local history.
         self.execute(spec, &params, flags)
+    }
+
+    /// Start "connect with ..." for `{"service": "<id>", "id"?: "<connection>"}`.
+    /// The browser is sent to the returned `authorize_url`; the callback is
+    /// awaited on a background thread so the panel stays responsive, and the
+    /// outcome is read from `GET /api/connection/attempt?id=<attempt>`.
+    fn connect(&mut self, body: Map<String, Value>) -> Reply {
+        let spec = registry::find("connection.add").expect("connection.add is registered");
+        let mut params = Params::default();
+        let mut shown = Vec::new();
+        for key in ["service", "id"] {
+            match body.get(key) {
+                Some(Value::String(v)) if !v.is_empty() => {
+                    params.set(key, Value::from(v.as_str()));
+                    shown.push((key.to_owned(), Value::from(v.as_str())));
+                }
+                None | Some(Value::Null) => {}
+                Some(_) => return Reply::error(400, &format!("\"{key}\" must be a string")),
+            }
+        }
+        let cli = cli_line(spec, &shown, Flags::default());
+        let globals = self.globals();
+        let mut started = None;
+        let (envelope, code) = crate::cli::execute_with(
+            spec,
+            globals,
+            false,
+            (None, None, false, false),
+            false,
+            |ctx| {
+                let attempt = crate::commands::connection::start(ctx, &params)?;
+                let url = attempt.url.clone();
+                let service = attempt.service.clone();
+                started = Some(attempt);
+                Ok(json!({ "authorize_url": url, "service": service }))
+            },
+        );
+        let Some(attempt) = started else {
+            return reply(&envelope, &cli, http_status(code));
+        };
+        let id = match random_hex() {
+            Ok(id) => id,
+            Err(e) => return Reply::error(500, &e.to_string()),
+        };
+        {
+            let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+            attempts.push((id.clone(), json!({ "state": "pending" })));
+            let excess = attempts.len().saturating_sub(MAX_ATTEMPTS);
+            attempts.drain(..excess);
+        }
+        let attempts = Arc::clone(&self.attempts);
+        let globals = self.globals();
+        let attempt_id = id.clone();
+        std::thread::spawn(move || {
+            let outcome = match Context::new(globals) {
+                Ok(mut ctx) => {
+                    let result = attempt.complete(&mut ctx);
+                    let mut diagnostics: Vec<Value> = ctx
+                        .take_diagnostics()
+                        .iter()
+                        .map(|d| serde_json::to_value(d).unwrap_or_default())
+                        .collect();
+                    match result {
+                        Ok(result) => json!({
+                            "state": "done", "ok": true, "result": result,
+                            "diagnostics": diagnostics,
+                        }),
+                        Err(e) => {
+                            diagnostics
+                                .push(serde_json::to_value(e.to_diagnostic()).unwrap_or_default());
+                            json!({ "state": "done", "ok": false, "diagnostics": diagnostics })
+                        }
+                    }
+                }
+                Err(e) => json!({
+                    "state": "done", "ok": false,
+                    "diagnostics": [serde_json::to_value(e.to_diagnostic()).unwrap_or_default()],
+                }),
+            };
+            let mut attempts = attempts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = attempts.iter_mut().find(|(k, _)| *k == attempt_id) {
+                entry.1 = outcome;
+            }
+        });
+        let mut value = serde_json::to_value(&envelope).expect("envelope serializes");
+        value["result"]["attempt"] = Value::from(id);
+        value["cli"] = Value::from(cli);
+        Reply::json(200, value)
+    }
+
+    fn attempt(&self, body: &Map<String, Value>) -> Reply {
+        let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
+        let attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        match attempts.iter().find(|(k, _)| k == id) {
+            Some((_, status)) => Reply::json(200, json!({ "ok": true, "result": status })),
+            None => Reply::error(404, "unknown connection attempt"),
+        }
+    }
+
+    fn globals(&self) -> Globals {
+        Globals {
+            config: Some(self.config_dir.clone()),
+            format: Some(Format::Json),
+            yes: false,
+            dry_run: false,
+            quiet: true,
+            verbose: false,
+            audit_actor: None,
+            web_approval: false,
+        }
     }
 
     /// Consume a login token: the one printed at startup, or the one a second
