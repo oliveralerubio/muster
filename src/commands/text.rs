@@ -60,7 +60,7 @@ pub(crate) fn display_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let Some(at) = rest[..authority_end].rfind('@') else {
         return url.to_string();
     };
@@ -883,6 +883,15 @@ mod tests {
             endpoint_url("https://example.com/mcp?token=tok3n"),
             "https://example.com/mcp?…"
         );
+        // An `@` in the query or fragment is not user-info.
+        for url in [
+            "https://example.test?token=abc@sensitive",
+            "https://example.test#token=abc@sensitive",
+        ] {
+            let shown = endpoint_url(url);
+            assert_eq!(shown, "https://example.test?…", "{url}");
+            assert!(!shown.contains("sensitive"), "{url}");
+        }
     }
 
     #[test]

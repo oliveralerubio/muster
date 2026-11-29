@@ -40,10 +40,18 @@ pub const SPEC: CommandSpec = CommandSpec {
 };
 
 /// `join` only sets up a machine with no Muster config: anything already
-/// here (a config, a pin, a signed state, or config history) is refused
-/// before a byte is pulled. A repo left empty by a refused join is fine.
+/// in the config directory (files, a config, a signed state, or config
+/// history) or a pin is refused before a byte is pulled, so undoing a
+/// refused join can never touch the user's own files. A repo left empty by
+/// a refused join (only `.git`) is fine.
 pub(crate) fn preflight(ctx: &Context) -> Result<(), MusterError> {
-    let has_config = ctx.config_dir.join(crate::manifest::FILE_NAME).exists()
+    let has_files = std::fs::read_dir(&ctx.config_dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
+    });
+    let has_config = has_files
+        || ctx.config_dir.join(crate::manifest::FILE_NAME).exists()
         || ctx.config_dir.join(crate::fleet_state::STATE_FILE).exists()
         // Only this directory's own repo: a parent checkout's history is not
         // a Muster config.
@@ -51,8 +59,8 @@ pub(crate) fn preflight(ctx: &Context) -> Result<(), MusterError> {
             && crate::git::head_commit_opt(&ctx.config_dir).is_some());
     if has_config || TrustAnchor::load(&ctx.state_dir)?.is_some() {
         return Err(MusterError::Usage(format!(
-            "this machine already has a Muster config ({}); `muster join` only sets up a \
-             machine that has none. Run `muster status` to see whether it is enrolled, `muster \
+            "this machine already has a Muster config or other files in {}; `muster join` \
+             only sets up a machine whose config directory is empty. Run `muster status` to see whether it is enrolled, `muster \
              enroll` to publish its enrollment request again, or `muster sync --remote <url> \
              --pull --expect-signer <fingerprint>` to replace this machine's own config with \
              the fleet's",

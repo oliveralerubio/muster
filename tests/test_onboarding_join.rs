@@ -639,3 +639,29 @@ fn trust_show_quotes_the_join_command_and_join_ignores_a_parent_checkout() {
     assert!(out.status.success(), "{}", envelope.raw);
     assert!(config.join("muster.toml").exists());
 }
+
+#[test]
+fn join_refuses_a_config_directory_with_files_and_keeps_them() {
+    let (_remote_dir, remote) = bare_remote();
+    let m1 = first_machine(&remote);
+    let fingerprint = signer_fingerprint(&m1);
+    let m2 = MusterEnv::new();
+    std::fs::create_dir_all(m2.config_dir()).unwrap();
+    std::fs::write(m2.config_dir().join("local-notes.txt"), "mine\n").unwrap();
+    let (out, envelope) = support::json(m2.run_strict(&[
+        "--format",
+        "json",
+        "join",
+        remote.to_str().unwrap(),
+        "--name",
+        "m2",
+        "--expect-signer",
+        &fingerprint,
+    ]));
+    assert_eq!(out.status.code(), Some(2), "{}", envelope.raw);
+    assert_eq!(
+        std::fs::read_to_string(m2.config_dir().join("local-notes.txt")).unwrap(),
+        "mine\n"
+    );
+    assert!(!m2.config_dir().join("muster.toml").exists());
+}
