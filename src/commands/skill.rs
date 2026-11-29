@@ -1286,7 +1286,13 @@ fn prepare_import(
     if screen_secrets {
         if let Some(file) = files
             .iter()
-            .find(|(_, text)| crate::importers::agents::text_has_secret(text))
+            .find(|(file, text)| {
+                if file.ends_with(".md") {
+                    crate::importers::agents::text_has_secret(text)
+                } else {
+                    crate::importers::agents::data_has_secret(text)
+                }
+            })
             .map(|(file, _)| file)
         {
             return Err(MusterError::Usage(format!(

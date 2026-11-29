@@ -191,7 +191,8 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     // would only have to be dropped again (and a pin of the machine's own
     // genesis must never masquerade as an accepted fleet), so the local
     // verification does not persist one. Content checks are unchanged.
-    let persist = !ctx.dry_run && !joining_cloud_pull;
+    // A read-only run (`doctor` without `--fix`) verifies without pinning.
+    let persist = !ctx.dry_run && !joining_cloud_pull && !ctx.read_only;
     let verification = match verify(ctx, &manifest, persist) {
         // `doctor` reports a failed verification next to its other findings.
         Err(MusterError::Security(message)) if command == "doctor" => {

@@ -178,6 +178,9 @@ pub struct FoundSubagent {
 pub struct Scan {
     pub instructions: Vec<FoundInstructions>,
     pub mcp: Vec<FoundMcp>,
+    /// MCP servers left in an agent's own file (agent, name): another
+    /// agent's same-named server must not replace them on apply.
+    pub mcp_kept_native: Vec<(&'static str, String)>,
     /// Model per adapter id.
     pub models: BTreeMap<String, String>,
     pub permissions: Option<Permissions>,
@@ -428,6 +431,7 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
                         ),
                         path,
                     );
+                    scan.mcp_kept_native.push((agent, name.clone()));
                     continue;
                 }
                 let mut headers = string_map(entry.get("http_headers"));
@@ -462,12 +466,13 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
             );
             continue;
         }
-        if let Some(server) = scrub_server(name, server, &mut scan.diagnostics) {
-            scan.mcp.push(FoundMcp {
+        match scrub_server(name, server, &mut scan.diagnostics) {
+            Some(server) => scan.mcp.push(FoundMcp {
                 agent,
                 name: name.clone(),
                 server,
-            });
+            }),
+            None => scan.mcp_kept_native.push((agent, name.clone())),
         }
     }
 }
@@ -613,20 +618,60 @@ fn mentions_variable(value: &str) -> bool {
 /// literal credential: a known token shape, a URL with credentials, or a
 /// secret flag with its value.
 pub(crate) fn text_has_secret(text: &str) -> bool {
+    // Words split at whitespace, quotes and list punctuation, so
+    // `-u'user:pw'` and `sk-...,then` are seen as their parts too.
     let words: Vec<String> = text
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| {
-                !c.is_ascii_alphanumeric()
-                    && !matches!(c, '-' | '_' | '/' | ':' | '@' | '=' | '?' | '&' | '%' | '+')
-            })
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+                )
         })
+        .map(|w| w.trim_end_matches(['.', '!', '?', ':']))
+        .filter(|w| !w.is_empty())
         .map(str::to_owned)
         .collect();
-    words
-        .iter()
-        .any(|w| looks_like_token(w) || url_has_secret(w))
+    let joined_user = text.split_whitespace().any(|w| {
+        let flag = w.trim_matches(|c: char| matches!(c, '"' | '\'' | '`'));
+        flag.strip_prefix("-u")
+            .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+            .map(|rest| rest.trim_matches(|c: char| matches!(c, '"' | '\'' | '=')))
+            .is_some_and(|v| v.contains(':') && !is_placeholder(v))
+    });
+    joined_user
+        || words
+            .iter()
+            .any(|w| looks_like_token(w) || url_has_secret(w))
         || secret_in_args(&words)
+}
+
+/// Structured text (`api_key: abc`, `"token": "abc"`, `PASSWORD=abc`) with a
+/// literal value under a credential-looking key. For data files, not prose.
+pub(crate) fn data_has_secret(text: &str) -> bool {
+    text_has_secret(text)
+        || text.lines().any(|line| {
+            let Some(at) = line.find([':', '=']) else {
+                return false;
+            };
+            let key = line[..at]
+                .trim()
+                .trim_start_matches(['-', ' '])
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | ' '));
+            let value = line[at + 1..]
+                .trim()
+                .trim_end_matches(',')
+                .trim_matches(|c: char| matches!(c, '"' | '\''));
+            !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && secret_key(key.rsplit('.').next().unwrap_or(key))
+                && value.len() >= 4
+                && !value.contains(char::is_whitespace)
+                && !is_placeholder(value)
+                && !matches!(value, "null" | "true" | "false" | "~" | "\"\"")
+        })
 }
 
 fn is_placeholder(value: &str) -> bool {
@@ -741,11 +786,11 @@ fn read_settings(agent: &'static str, path: &Path, scan: &mut Scan) {
                         entry
                             .as_str()
                             .filter(|s| {
-                                !text_has_secret(s)
-                                    && !s.starts_with("./")
-                                    && !s.starts_with("../")
-                                    && !s.starts_with('/')
-                                    && !s.starts_with('~')
+                                // Anything else is a local path to Pi.
+                                ["npm:", "git:", "git@", "https://", "http://", "ssh://"]
+                                    .iter()
+                                    .any(|p| s.starts_with(p))
+                                    && !text_has_secret(s)
                             })
                             .map(str::to_owned)
                     })
@@ -1054,6 +1099,11 @@ mod tests {
         assert!(text_has_secret("Use key sk-live-test-123456 here."));
         assert!(text_has_secret("Call with sk-live-test-123456."));
         assert!(text_has_secret("{\"key\": \"sk-live-test-123456\"}"));
+        assert!(text_has_secret("curl -u'user:password' https://x"));
+        assert!(text_has_secret("use sk-live-test-123456,then go"));
+        assert!(data_has_secret("api_key: abcdef123"));
+        assert!(!data_has_secret("api_key: ${API_KEY}"));
+        assert!(!data_has_secret("description: Uses a token"));
         assert!(!text_has_secret("Always answer in Spanish."));
         assert!(secret_key("Cookie") && secret_key("X-Api-Key"));
         assert!(mentions_variable("Bearer $TOKEN") && mentions_variable("Bearer ${TOKEN}"));

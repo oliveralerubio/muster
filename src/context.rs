@@ -46,6 +46,9 @@ pub struct Context {
     /// local scaffold, so the pre-transport guard must not apply it locally.
     /// Set by `cli::execute`; only the guard for `sync` reads it.
     pub sync_cloud_pull: bool,
+    /// A command that only reads this run (`doctor` without `--fix`): trust
+    /// verification still runs, but no pin is written. Set by `cli::execute`.
+    pub read_only: bool,
     /// `--expect-state`: payload SHA-256 of the only state this machine may take as its
     /// origin when it pins a fleet for the first time.
     pub expect_state: Option<String>,
@@ -83,6 +86,7 @@ impl Context {
             recovery_signer: None,
             expect_signer: None,
             sync_cloud_pull: false,
+            read_only: false,
             expect_state: None,
             enrollments: Vec::new(),
             governance_pending: false,
@@ -232,6 +236,7 @@ mod tests {
             recovery_signer: None,
             expect_signer: None,
             sync_cloud_pull: false,
+            read_only: false,
             expect_state: None,
             enrollments: Vec::new(),
             governance_pending: false,

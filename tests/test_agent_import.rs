@@ -808,22 +808,106 @@ fn only_detected_falls_back_to_configured_agents() {
     assert!(!env.path().join(".codex").exists());
 }
 
-#[cfg(unix)]
 #[test]
-fn a_trust_pin_written_by_doctor_lives_in_a_private_directory() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_read_only_doctor_never_pins_or_creates_state() {
     let env = machine();
     init(&env);
     let state = env.path().join(".local/state/muster");
     std::fs::remove_dir_all(&state).unwrap();
-    // Not pinned and signed: the helper passes the fleet signer, so doctor
-    // records the pin it was told to expect.
+    // Not pinned and signed: the helper passes the fleet signer.
     let mut doctor = env.run(&["--format", "json", "doctor", "--offline"]);
     doctor.env("PATH", &env.bin);
     let (_, envelope) = support::json(doctor);
     assert!(!codes(&envelope).contains(&"insecure_permissions".to_string()));
-    if state.exists() {
-        let mode = std::fs::metadata(&state).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "{}", envelope.raw);
+    assert!(!state.exists(), "{}", envelope.raw);
+}
+
+#[test]
+fn more_credential_shapes_never_reach_git() {
+    let env = machine();
+    let home = env.path();
+    write(
+        &home.join(".claude/settings.json"),
+        r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "curl -u'user:pw4567' https://x"}]}]}}"#,
+    );
+    write(
+        &home.join(".codex/AGENTS.md"),
+        &format!("Use {LITERAL_KEY},then continue.\n"),
+    );
+    write(
+        &home.join(".claude/skills/yamlkey/SKILL.md"),
+        "---\nname: yamlkey\ndescription: Has a data file\n---\n\nSee conf.yaml.\n",
+    );
+    write(
+        &home.join(".claude/skills/yamlkey/conf.yaml"),
+        "api_key: opaque9876value\n",
+    );
+    init(&env);
+    let envelope = run(&env, &["import", "agents"]);
+    assert_no_literal_key(&env, &envelope);
+    let history = git(&env, &["log", "-p", "--all"]);
+    for leaked in ["pw4567", "opaque9876value"] {
+        assert!(!history.contains(leaked), "{leaked} reached git");
     }
+    assert!(!env.config_dir().join("AGENTS.md").exists());
+}
+
+#[test]
+fn access_goes_only_to_agents_whose_entry_uses_the_reference() {
+    let env = machine();
+    let home = env.path();
+    write(
+        &home.join(".claude.json"),
+        r#"{"mcpServers": {"api": {"command": "api-mcp", "env": {"API_KEY": "$REVIEW_TOKEN"}}}}"#,
+    );
+    write(
+        &home.join(".codex/config.toml"),
+        "[mcp_servers.api]\ncommand = \"api-mcp\"\n",
+    );
+    init(&env);
+    run(&env, &["import", "agents"]);
+    assert_eq!(
+        manifest(&env)["secrets"]["env://REVIEW_TOKEN"]["allow"],
+        toml::Value::Array(vec!["claude".into()])
+    );
+}
+
+#[test]
+fn an_agent_server_left_native_survives_apply() {
+    let env = machine();
+    let home = env.path();
+    write(
+        &home.join(".claude.json"),
+        r#"{"mcpServers": {"docs": {"url": "https://claude.example.com/mcp"}}}"#,
+    );
+    let codex = "[mcp_servers.docs]\nurl = \"https://codex.example.com/mcp\"\n\
+                 bearer_token_env_var = \"DOCS_TOKEN\"\n";
+    write(&home.join(".codex/config.toml"), codex);
+    init(&env);
+    let envelope = run(&env, &["import", "agents"]);
+    assert_eq!(
+        envelope.result()["disabled"],
+        serde_json::json!(["mcp:docs@codex"])
+    );
+    run(&env, &["--yes", "agents", "apply"]);
+    let after = read(&home.join(".codex/config.toml"));
+    assert!(after.contains("codex.example.com"), "{after}");
+    assert!(after.contains("bearer_token_env_var"), "{after}");
+    assert!(read(&home.join(".claude.json")).contains("claude.example.com"));
+}
+
+#[test]
+fn pi_bare_package_paths_stay_with_pi() {
+    let env = machine();
+    write(
+        &env.path().join(".pi/agent/settings.json"),
+        r#"{"packages": ["local-extension", "npm:example"]}"#,
+    );
+    init(&env);
+    let envelope = run(&env, &["import", "agents"]);
+    assert!(codes(&envelope).contains(&"import_untranslated".to_string()));
+    assert!(manifest(&env)
+        .get("agents")
+        .and_then(|a| a.get("packages"))
+        .is_none());
 }

@@ -555,6 +555,11 @@ pub(crate) fn import_agent_configs(
     changed |= !settings.is_empty();
 
     let mut mcp = Vec::new();
+    // The agent an MCP server came from already received its variables:
+    // keep that access, and only that, for the references its own entry uses.
+    let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut added_here = std::collections::BTreeSet::new();
+    let mut kept_native = std::mem::take(&mut scan.mcp_kept_native);
     for found in std::mem::take(&mut scan.mcp) {
         let name = found.name;
         let action = match manifest.mcp.get(&name) {
@@ -569,37 +574,37 @@ pub(crate) fn import_agent_configs(
                     ),
                     format!("{}: mcp.{name}", manifest::FILE_NAME),
                 );
+                // Another agent's server, imported just now, must not
+                // replace this agent's own one on apply.
+                if added_here.contains(&name) {
+                    kept_native.push((found.agent, name.clone()));
+                }
                 "conflict"
             }
             None => {
-                manifest.mcp.insert(name.clone(), found.server);
+                manifest.mcp.insert(name.clone(), found.server.clone());
+                added_here.insert(name.clone());
                 changed = true;
                 "add"
             }
         };
-        mcp.push(json!({ "name": name, "agent": found.agent, "action": action }));
-    }
-
-    // The agent an MCP server came from already received its variables:
-    // keep that access, and only that, for the references it now uses.
-    let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for entry in &mcp {
-        // A server several agents share counts for each of them.
-        if entry["action"] != "add" && entry["action"] != "unchanged" {
-            continue;
-        }
-        let (Some(name), Some(agent)) = (entry["name"].as_str(), entry["agent"].as_str()) else {
-            continue;
-        };
-        let server = &manifest.mcp[name];
-        for reference in server.env.values().chain(server.headers.values()) {
-            if secrets::is_reference(reference) && !manifest.secrets.contains_key(reference) {
+        if action != "conflict" {
+            let refs = found
+                .server
+                .env
+                .values()
+                .chain(found.server.headers.values());
+            for reference in refs.filter(|r| secrets::is_reference(r)) {
+                if manifest.secrets.contains_key(reference) {
+                    continue;
+                }
                 let allow = grants.entry(reference.clone()).or_default();
-                if !allow.iter().any(|a| a == agent) {
-                    allow.push(agent.to_string());
+                if !allow.iter().any(|a| a == found.agent) {
+                    allow.push(found.agent.to_string());
                 }
             }
         }
+        mcp.push(json!({ "name": name, "agent": found.agent, "action": action }));
     }
     let secret_access: Vec<Value> = grants
         .iter()
@@ -615,6 +620,34 @@ pub(crate) fn import_agent_configs(
         );
         changed = true;
     }
+    let mut kept = Vec::new();
+    for (agent, name) in kept_native {
+        if !added_here.contains(&name) {
+            continue;
+        }
+        let item = format!("mcp:{name}@{agent}");
+        if crate::adapters::config::parse_toggle(&item).is_err() {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "import_conflict",
+                format!(
+                    "MCP server `{name}` was imported from another agent and will replace {agent}'s \
+                     own `{name}` on apply; rename one of them"
+                ),
+            ));
+            continue;
+        }
+        let toggles = manifest
+            .agents
+            .get_or_insert_with(AgentsConfig::default)
+            .toggles
+            .get_or_insert_with(Default::default);
+        if !toggles.disable.contains(&item) {
+            toggles.disable.push(item.clone());
+            changed = true;
+        }
+        kept.push(item);
+    }
 
     let subagents = plan_subagents(ctx, &mut manifest, &scan, &mut writes, &mut changed)?;
     let (instructions, adopt) = plan_instructions(ctx, &manifest, &scan, &mut writes)?;
@@ -629,6 +662,7 @@ pub(crate) fn import_agent_configs(
         "instructions": instructions,
         "mcp": mcp,
         "secrets": secret_access,
+        "disabled": kept,
         "settings": settings,
         "providers": ai_providers,
         "subagents": subagents,

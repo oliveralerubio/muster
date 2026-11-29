@@ -97,6 +97,7 @@ pub(crate) fn execute_with(
             ctx.expect_signer = expect_signer;
             ctx.expect_state = expect_state;
             ctx.sync_cloud_pull = sync_cloud_pull;
+            ctx.read_only = read_only;
             // One mutation at a time per machine, so a concurrent command can
             // never clobber a live revocation stage or a half-written commit.
             // `init` acquires the lock after its preflight checks so a refused
