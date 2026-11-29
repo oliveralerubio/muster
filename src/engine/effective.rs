@@ -152,6 +152,8 @@ pub struct McpItem {
     pub overridden_layers: Vec<&'static str>,
     /// `stdio` or `remote`.
     pub transport: &'static str,
+    /// Resolve stdio secrets when the server starts.
+    pub runtime_secrets: bool,
     /// Adapter ids the server is delivered to (sorted).
     pub agents: Vec<String>,
     pub adapters: BTreeMap<String, State>,
@@ -161,7 +163,7 @@ pub struct McpItem {
 
 impl McpItem {
     fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "name": &self.name,
             "layer": self.layer,
             "overridden_layers": self.overridden_layers,
@@ -169,7 +171,11 @@ impl McpItem {
             "agents": &self.agents,
             "adapters": self.adapters.iter().map(|(id, state)| (id.as_str(), json!({ "state": state_json(*state) }))).collect::<BTreeMap<_, _>>(),
             "secret_references": &self.secret_references,
-        })
+        });
+        if self.runtime_secrets {
+            value["runtime_secrets"] = Value::Bool(true);
+        }
+        value
     }
 }
 
@@ -388,11 +394,17 @@ pub fn compute(inputs: &Inputs<'_>) -> Result<EffectiveConfig, MusterError> {
     let manifest = Manifest::load(inputs.config_dir)?;
     let machine = crate::machine::load_name(inputs.state_dir);
     let mut layers = layer::global_layers(inputs.config_dir, &manifest, machine.as_deref());
-    let mut config = scope(inputs, &layers, None, None)?;
+    let mut config = scope(inputs, &manifest, &layers, None, None)?;
     if let Some(project) = inputs.project {
         let project_layers = layer::project_layers(project)?;
         let global_enabled = layer::merge(&layers).agents.enabled;
-        let project_view = scope(inputs, &project_layers, Some(project), global_enabled)?;
+        let project_view = scope(
+            inputs,
+            &manifest,
+            &project_layers,
+            Some(project),
+            global_enabled,
+        )?;
         config.absorb_project(project_view);
         layers.extend(project_layers);
     }
@@ -403,11 +415,18 @@ pub fn compute(inputs: &Inputs<'_>) -> Result<EffectiveConfig, MusterError> {
 /// The effective configuration of one set of layers (one scope).
 fn scope(
     inputs: &Inputs<'_>,
+    manifest: &Manifest,
     layers: &[layer::Layer],
     project: Option<&Path>,
     fallback_enabled: Option<Vec<String>>,
 ) -> Result<EffectiveConfig, MusterError> {
-    let empty = Empty::new();
+    let project_name = project
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned());
+    let empty = Empty {
+        access: SecretAccess::new(manifest.secrets.clone(), project_name),
+        ..Empty::new()
+    };
     let mut merged = layer::merge(layers);
     if merged.agents.enabled.is_none() {
         merged.agents.enabled = fallback_enabled;
@@ -565,6 +584,8 @@ fn mcp(
     empty: &Empty,
 ) -> Result<Vec<McpItem>, MusterError> {
     let mut items = Vec::new();
+    let config_dir = std::path::absolute(inputs.config_dir)
+        .map_err(|e| MusterError::Operational(format!("resolve config path: {e}")))?;
     for (name, server) in &merged.mcp {
         let transport = match server.transport().map_err(MusterError::Operational)? {
             crate::adapters::config::Transport::Stdio { .. } => "stdio",
@@ -574,7 +595,7 @@ fn mcp(
         let env_secrets = secret_keys(&server.env);
         let header_secrets = secret_keys(&server.headers);
         let mcp = BTreeMap::from([(name.clone(), server.clone())]);
-        let desired = empty.desired_with_mcp(inputs.config_dir, &mcp);
+        let desired = empty.desired_with_mcp(&config_dir, &mcp);
         let baseline_desired = empty.desired(inputs.config_dir, None);
         let mut views: BTreeMap<String, State> = BTreeMap::new();
         for &adapter in selected {
@@ -650,6 +671,7 @@ fn mcp(
                 .map(|l| l.kind)
                 .collect(),
             transport,
+            runtime_secrets: server.uses_runtime_secrets(),
             agents,
             adapters: views,
             secret_references: references,

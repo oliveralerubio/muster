@@ -180,6 +180,24 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         Some(id) => vec![single_adapter(id)?],
         None => enabled_adapters(Some(&merged.agents))?,
     };
+    for (name, server) in &merged.mcp {
+        if server.runtime_secrets == Some(true)
+            && server.url.is_some()
+            && selected.iter().any(|adapter| {
+                adapter.capabilities.contains(&Capability::McpRemote)
+                    && merged.disabled("mcp", name, adapter.id).is_none()
+            })
+        {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "mcp_runtime_secrets_unsupported",
+                    "runtime_secrets injects environment secrets only into stdio MCP servers",
+                )
+                .with_path(format!("mcp.{name}")),
+            );
+        }
+    }
     let instructions = read_instructions(ctx, &merged)?;
     let source = merged.instructions_path()?.0;
     if let Some(dir) = source.parent() {
@@ -1681,9 +1699,8 @@ fn redact(text: &str, secrets: &BTreeMap<String, SecretValue>) -> String {
     out
 }
 
-/// Resolve every secret reference in MCP `env`/`headers` through the provider
-/// layer. A failure is a warning carrying the provider's typed code; adapters
-/// then leave that key out (and warn) instead of writing the reference.
+/// Resolve secrets written by adapters. Runtime stdio bindings are resolved by
+/// the wrapper after it checks the agent's policy at server launch.
 fn resolve_secrets(
     ctx: &mut Context,
     mcp: &BTreeMap<String, McpServer>,
@@ -1692,6 +1709,9 @@ fn resolve_secrets(
     let mut resolved = BTreeMap::new();
     let mut failed = BTreeSet::new();
     for (name, server) in mcp {
+        if server.uses_runtime_secrets() {
+            continue;
+        }
         for (key, value) in server.env.iter().chain(&server.headers) {
             if !secrets::is_reference(value)
                 || resolved.contains_key(value)

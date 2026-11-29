@@ -4,6 +4,9 @@
 //! (`muster secret get <ref> --reveal`), requires confirmation and is the only
 //! path that prints plaintext.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
+
 use serde_json::{json, Value};
 
 use crate::context::Context;
@@ -159,24 +162,36 @@ pub const PROMPT: CommandSpec = CommandSpec {
     handler: prompt_command,
 };
 
+const RUN_AGENT: ParamSpec = ParamSpec {
+    name: "agent",
+    about: "Declared calling agent (checked against secret access policies and approval leases)",
+    kind: ParamKind::String,
+    required: false,
+    positional: false,
+};
+
+const RUN_ENV: ParamSpec = ParamSpec {
+    name: "env",
+    about: "Environment variable binding as VAR=<reference> (repeatable, e.g. API_KEY=native://app/api)",
+    kind: ParamKind::List,
+    required: false,
+    positional: false,
+};
+
+const RUN_COMMAND: ParamSpec = ParamSpec {
+    name: "command",
+    about: "Command and arguments to execute (pass after --)",
+    kind: ParamKind::List,
+    required: true,
+    positional: true,
+};
+
 pub const RUN: CommandSpec = CommandSpec {
     name: "secret.run",
     about: "Run a command with resolved secrets injected into its environment or stdin and redacted from output",
     params: &[
-        ParamSpec {
-            name: "agent",
-            about: "Declared calling agent (checked against secret access policies and approval leases)",
-            kind: ParamKind::String,
-            required: false,
-            positional: false,
-        },
-        ParamSpec {
-            name: "env",
-            about: "Environment variable binding as VAR=<reference> (repeatable, e.g. API_KEY=native://app/api)",
-            kind: ParamKind::List,
-            required: false,
-            positional: false,
-        },
+        RUN_AGENT,
+        RUN_ENV,
         ParamSpec {
             name: "stdin",
             about: "Secret reference to pipe to the command's stdin (e.g. native://app/api)",
@@ -184,17 +199,36 @@ pub const RUN: CommandSpec = CommandSpec {
             required: false,
             positional: false,
         },
-        ParamSpec {
-            name: "command",
-            about: "Command and arguments to execute (pass after --)",
-            kind: ParamKind::List,
-            required: true,
-            positional: true,
-        },
+        RUN_COMMAND,
     ],
     mutating: false,
     handler: run_with_secrets,
 };
+
+pub const EXEC: CommandSpec = CommandSpec {
+    name: "secret.exec",
+    about: "Inject authorized secrets into a command with inherited stdin, stdout and stderr",
+    params: &[
+        RUN_AGENT,
+        ParamSpec {
+            name: "project",
+            about: "Project name for agent@project secret access policies",
+            kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        RUN_ENV,
+        RUN_COMMAND,
+    ],
+    mutating: false,
+    handler: exec_cli_only,
+};
+
+fn exec_cli_only(_: &mut Context, _: &Params) -> Result<Value, MusterError> {
+    Err(MusterError::Usage(
+        "muster secret exec requires the command line and inherited stdio".into(),
+    ))
+}
 
 pub const RM: CommandSpec = CommandSpec {
     name: "secret.rm",
@@ -894,29 +928,42 @@ fn rerun_hint(id: &str, example: Option<&dyn Fn(&str) -> String>) -> String {
 
 fn authorize_secret_use(
     ctx: &mut Context,
-    reference: &SecretRef,
-    actor: Option<&str>,
     scope: &[&SecretRef],
+    actor: Option<&str>,
+    project: Option<&str>,
+    runtime: bool,
     example: Option<&dyn Fn(&str) -> String>,
 ) -> Result<Option<crate::secret_leases::Store>, MusterError> {
+    if scope.is_empty() {
+        return Ok(None);
+    }
+    if let Some(agent) = actor {
+        return crate::secret_leases::authorize_many(
+            ctx,
+            scope.iter().map(|reference| reference.as_str()),
+            agent,
+            project,
+            runtime && ctx.dry_run,
+        );
+    }
     // A secret with an allow list or per-use approval is never used or revealed
     // by an unnamed caller: `--yes` alone does not satisfy a policy.
-    if actor.is_none() {
-        // Fail closed: an unreadable manifest must never turn into "no policy".
-        let manifest = match Manifest::load(&ctx.config_dir) {
-            Ok(m) => Some(m),
-            Err(MusterError::Operational(_)) if !ctx.config_dir.join("muster.toml").exists() => {
-                let pin_exists = crate::fleet_state::TrustAnchor::load(&ctx.state_dir)?.is_some();
-                let state_exists = ctx.config_dir.join(crate::fleet_state::STATE_FILE).exists();
-                if pin_exists || state_exists {
-                    return Err(MusterError::Security(
-                        "cannot reveal secret: muster.toml is missing but a trust pin or signed fleet state exists".into(),
-                    ));
-                }
-                None
+    // Fail closed: an unreadable manifest must never turn into "no policy".
+    let manifest = match Manifest::load(&ctx.config_dir) {
+        Ok(m) => Some(m),
+        Err(MusterError::Operational(_)) if !ctx.config_dir.join("muster.toml").exists() => {
+            let pin_exists = crate::fleet_state::TrustAnchor::load(&ctx.state_dir)?.is_some();
+            let state_exists = ctx.config_dir.join(crate::fleet_state::STATE_FILE).exists();
+            if pin_exists || state_exists {
+                return Err(MusterError::Security(
+                    "cannot reveal secret: muster.toml is missing but a trust pin or signed fleet state exists".into(),
+                ));
             }
-            Err(e) => return Err(e),
-        };
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    for reference in scope {
         let policy = manifest
             .as_ref()
             .and_then(|m| m.secrets.get(reference.as_str()));
@@ -929,8 +976,9 @@ fn authorize_secret_use(
                 "secret has an empty allow list; access denied".into(),
             ));
         }
-        let restricted = policy
-            .is_some_and(|p| !p.allow_list().is_empty() || p.approval == SecretApproval::Each);
+        let restricted = runtime
+            || policy
+                .is_some_and(|p| !p.allow_list().is_empty() || p.approval == SecretApproval::Each);
         if restricted {
             let candidates: Vec<&str> =
                 crate::adapters::detect_calling_agents(|k| std::env::var(k).ok());
@@ -950,7 +998,7 @@ fn authorize_secret_use(
             let allowed: Vec<&str> = candidates
                 .iter()
                 .copied()
-                .filter(|c| restricted_policies.iter().all(|p| p.allows(c, None)))
+                .filter(|c| restricted_policies.iter().all(|p| p.allows(c, project)))
                 .collect();
             let (which, id) = if candidates.is_empty() {
                 (
@@ -971,8 +1019,8 @@ fn authorize_secret_use(
             ctx.diag(Diagnostic::error(
                 "secret_policy_requires_agent",
                 format!(
-                    "{reference} has an access policy; pass --agent <id> so the policy (and any \
-                     approval lease) can be enforced ({which}); {rerun}"
+                    "pass --agent <id> to check access to {reference} and any approval lease \
+                 ({which}); {rerun}"
                 ),
             ));
             return Err(MusterError::Security(
@@ -980,11 +1028,7 @@ fn authorize_secret_use(
             ));
         }
     }
-    if let Some(agent) = actor {
-        crate::secret_leases::authorize(ctx, reference.as_str(), agent)
-    } else {
-        Ok(None)
-    }
+    Ok(None)
 }
 
 /// The declared agent for a secret command: `--agent` (alias-resolved, unknown
@@ -1044,9 +1088,10 @@ fn get(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         };
         authorize_secret_use(
             ctx,
-            &reference,
-            actor.as_deref(),
             &[&reference],
+            actor.as_deref(),
+            None,
+            false,
             Some(&example),
         )?
     } else {
@@ -1137,9 +1182,8 @@ fn prompt_command(ctx: &mut Context, params: &Params) -> Result<Value, MusterErr
 
 fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     use secrecy::zeroize::Zeroize;
-    use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let command = params.get_list("command");
     if command.is_empty() || command[0].trim().is_empty() {
@@ -1158,13 +1202,7 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
     let mut seen_refs = BTreeSet::new();
 
     for entry in &env_specs {
-        let (var, raw_ref) = entry.split_once('=').ok_or_else(|| {
-            MusterError::Usage(format!(
-                "invalid --env binding '{entry}': expected VAR=<reference>"
-            ))
-        })?;
-        validate_run_env_var(var)?;
-        let parsed = SecretRef::parse(raw_ref)?;
+        let (var, parsed) = parse_env_binding(entry)?;
         if seen_refs.insert(parsed.as_str().to_owned()) {
             unique_refs.push(parsed.clone());
         }
@@ -1185,14 +1223,7 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
     let all_refs: Vec<&SecretRef> = unique_refs.iter().collect();
     let actor = declared_actor(ctx, params, &all_refs)?;
 
-    let mut lease_guards = Vec::new();
-    for reference in &unique_refs {
-        if let Some(guard) =
-            authorize_secret_use(ctx, reference, actor.as_deref(), &all_refs, None)?
-        {
-            lease_guards.push(guard);
-        }
-    }
+    let lease_guard = authorize_secret_use(ctx, &all_refs, actor.as_deref(), None, false, None)?;
 
     if ctx.dry_run {
         return Ok(json!({
@@ -1222,7 +1253,7 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
         }
         resolved.insert(reference.as_str().to_owned(), secret);
     }
-    drop(lease_guards);
+    drop(lease_guard);
 
     let mut child_cmd = Command::new(&command[0]);
     child_cmd.args(&command[1..]);
@@ -1288,6 +1319,68 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
         "stderr": clean_stderr,
         "redacted": redacted,
     }))
+}
+
+pub(crate) fn exec_with_secrets(ctx: &mut Context, params: &Params) -> Result<i32, MusterError> {
+    let argv = params.get_list("command");
+    let (program, args) = argv
+        .split_first()
+        .filter(|(program, _)| !program.trim().is_empty())
+        .ok_or_else(|| MusterError::Usage("command is required after --".into()))?;
+    let env = params.get_list("env");
+    let bindings = env
+        .iter()
+        .map(|entry| parse_env_binding(entry))
+        .collect::<Result<Vec<_>, _>>()?;
+    let unique: BTreeSet<_> = bindings.iter().map(|(_, reference)| reference).collect();
+    let references: Vec<_> = unique.into_iter().collect();
+    let actor = declared_actor(ctx, params, &references)?;
+    let lease_guard = authorize_secret_use(
+        ctx,
+        &references,
+        actor.as_deref(),
+        params.get_string("project"),
+        true,
+        None,
+    )?;
+    if ctx.dry_run {
+        return Ok(0);
+    }
+
+    let mut providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let mut resolved = BTreeMap::new();
+    for reference in references {
+        let secret = providers.resolve_ref(reference)?;
+        if let Some(agent) = &actor {
+            crate::audit::record_with_actor(&ctx.state_dir, EXEC.name, reference.as_str(), agent)?;
+        }
+        resolved.insert(reference, secret);
+    }
+    let mut command = Command::new(program);
+    command.args(args);
+    for (var, reference) in &bindings {
+        command.env(var, resolved[reference].expose());
+    }
+    drop(resolved);
+    drop(providers);
+    crate::output::render_stderr(&ctx.take_diagnostics(), ctx.quiet);
+
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::process::CommandExt;
+        // Keep the lease lock through the handoff. Its file closes on exec.
+        // Replacing the wrapper also sends the agent's signals directly to the server.
+        Err(command.exec())
+    };
+    #[cfg(not(unix))]
+    let result = command.spawn();
+    drop(lease_guard);
+    #[cfg(not(unix))]
+    let result = {
+        drop(command);
+        result.and_then(|mut child| child.wait().map(|status| status.code().unwrap_or(1)))
+    };
+    result.map_err(|error| MusterError::Operational(format!("cannot execute MCP command: {error}")))
 }
 
 fn check(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
@@ -1416,39 +1509,11 @@ pub(crate) fn validate_reason(reason: Option<&str>) -> Result<Option<&str>, Must
     Ok(Some(trimmed))
 }
 
-fn validate_run_env_var(var: &str) -> Result<(), MusterError> {
-    let mut chars = var.chars();
-    let valid_syntax = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !valid_syntax {
-        return Err(MusterError::Usage(format!(
-            "invalid environment variable name '{var}'"
-        )));
-    }
-    let upper = var.to_ascii_uppercase();
-    let forbidden = matches!(
-        upper.as_str(),
-        "PATH"
-            | "HOME"
-            | "USER"
-            | "LOGNAME"
-            | "SHELL"
-            | "IFS"
-            | "ENV"
-            | "BASH_ENV"
-            | "PROMPT_COMMAND"
-            | "CDPATH"
-    ) || upper.starts_with("LD_")
-        || upper.starts_with("DYLD_")
-        || upper.starts_with("MUSTER_");
-    if forbidden {
-        return Err(MusterError::Security(format!(
-            "refusing to override protected environment variable '{var}'"
-        )));
-    }
-    Ok(())
+fn parse_env_binding(entry: &str) -> Result<(&str, SecretRef), MusterError> {
+    let (var, reference) = entry
+        .split_once('=')
+        .ok_or_else(|| MusterError::Usage("--env requires VAR=<reference>".into()))?;
+    Ok((var, crate::secrets::parse_env_reference(var, reference)?))
 }
 
 fn scrub_secrets(
@@ -2403,7 +2468,7 @@ fn format_requests_text(requests: &[Value]) -> String {
         text.push_str(&format!(
             "{}  agent {}  (from {})\n  approve: muster secret approve {}\n",
             r["reference"].as_str().unwrap_or_default(),
-            r["agent"].as_str().unwrap_or_default(),
+            approval_caller(r),
             r["source"].as_str().unwrap_or("unknown"),
             r["id"].as_str().unwrap_or_default(),
         ));
@@ -2420,7 +2485,7 @@ fn format_leases_text(leases: &[Value]) -> String {
         text.push_str(&format!(
             "{}  agent {}  expires {}  (granted by {}; revoke: muster secret revoke {})\n",
             l["reference"].as_str().unwrap_or_default(),
-            l["agent"].as_str().unwrap_or_default(),
+            approval_caller(l),
             l["expires_at"]
                 .as_i64()
                 .map(|t| {
@@ -2437,6 +2502,14 @@ fn format_leases_text(leases: &[Value]) -> String {
         ));
     }
     text
+}
+
+fn approval_caller(item: &Value) -> String {
+    let agent = item["agent"].as_str().unwrap_or_default();
+    match item["project"].as_str() {
+        Some(project) => format!("{agent}@{project}"),
+        None => agent.to_owned(),
+    }
 }
 fn approve_request(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     if !ctx.is_tty && !ctx.web_approval {

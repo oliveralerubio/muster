@@ -47,6 +47,8 @@ pub struct Request {
     pub id: String,
     pub reference: String,
     pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub requested_at: i64,
     pub source: String,
 }
@@ -55,6 +57,8 @@ pub struct Lease {
     pub id: String,
     pub reference: String,
     pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub granted_at: i64,
     pub expires_at: i64,
     pub granted_by: String,
@@ -133,7 +137,7 @@ impl Store {
         let policy = manifest
             .secrets
             .get(&request.reference)
-            .filter(|p| p.allows(&request.agent, None))
+            .filter(|p| p.allows(&request.agent, request.project.as_deref()))
             .ok_or_else(|| {
                 MusterError::Security("secret no longer allowed for requesting agent".into())
             })?;
@@ -143,15 +147,16 @@ impl Store {
             id: id(),
             reference: request.reference.clone(),
             agent: request.agent.clone(),
+            project: request.project.clone(),
             granted_at: now(),
             expires_at: now() + ttl,
             granted_by: actor.into(),
         };
         audit::record_with_actor(state, "secret.approve", &lease.reference, actor)?;
         self.data.requests.remove(index);
-        self.data
-            .leases
-            .retain(|l| l.reference != lease.reference || l.agent != lease.agent);
+        self.data.leases.retain(|l| {
+            l.reference != lease.reference || l.agent != lease.agent || l.project != lease.project
+        });
         self.data.leases.push(lease.clone());
         self.save()?;
         Ok(lease)
@@ -165,39 +170,66 @@ pub fn authorize(
     reference: &str,
     agent: &str,
 ) -> Result<Option<Store>, MusterError> {
+    authorize_many(ctx, [reference], agent, None, false)
+}
+
+pub(crate) fn authorize_many<'a>(
+    ctx: &mut Context,
+    references: impl IntoIterator<Item = &'a str>,
+    agent: &str,
+    project: Option<&str>,
+    allow_only: bool,
+) -> Result<Option<Store>, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
-    let Some(policy) = manifest
-        .secrets
-        .get(reference)
-        .filter(|p| p.allows(agent, None))
-    else {
-        let allowed = manifest
-            .secrets
-            .get(reference)
-            .map_or_else(|| "none".to_owned(), |p| p.allowed_text());
-        ctx.diag(Diagnostic::error(
-            "secret_not_allowed_for_agent",
-            format!("{reference} is not allowed for {agent}; allowed: {allowed}"),
-        ));
-        return Err(MusterError::Security("secret not allowed for agent".into()));
+    let caller = match project {
+        Some(project) => format!("{agent}@{project}"),
+        None => agent.to_owned(),
     };
-    if policy.approval != SecretApproval::Each {
+    let mut protected = Vec::new();
+    for reference in references {
+        let policy = manifest.secrets.get(reference);
+        let Some(policy) = policy.filter(|p| p.allows(agent, project)) else {
+            let allowed = policy.map_or_else(|| "none".to_owned(), |p| p.allowed_text());
+            ctx.diag(Diagnostic::error(
+                "secret_not_allowed_for_agent",
+                format!("{reference} is not allowed for {caller}; allowed: {allowed}"),
+            ));
+            return Err(MusterError::Security("secret not allowed for agent".into()));
+        };
+        if policy.approval == SecretApproval::Each {
+            protected.push(reference);
+        }
+    }
+    if protected.is_empty() || allow_only {
         return Ok(None);
     }
     let mut store = Store::open(&ctx.state_dir)?;
-    if store
-        .data
-        .leases
-        .iter()
-        .any(|l| l.reference == reference && l.agent == agent && l.expires_at > now())
-    {
-        return Ok(Some(store));
+    for reference in protected {
+        if !store.data.leases.iter().any(|l| {
+            l.reference == reference
+                && l.agent == agent
+                && l.project.as_deref() == project
+                && l.expires_at > now()
+        }) {
+            request_approval(ctx, &mut store, reference, agent, project, &caller)?;
+            return Err(MusterError::Security("secret_approval_required".into()));
+        }
     }
-    let pending = store
-        .data
-        .requests
-        .iter()
-        .find(|r| r.reference == reference && r.agent == agent);
+    Ok(Some(store))
+}
+
+fn request_approval(
+    ctx: &mut Context,
+    store: &mut Store,
+    reference: &str,
+    agent: &str,
+    project: Option<&str>,
+    caller: &str,
+) -> Result<(), MusterError> {
+    let pending =
+        store.data.requests.iter().find(|r| {
+            r.reference == reference && r.agent == agent && r.project.as_deref() == project
+        });
     let request_id = if let Some(request) = pending {
         request.id.clone()
     } else {
@@ -208,6 +240,7 @@ pub fn authorize(
                 id: request_id.clone(),
                 reference: reference.into(),
                 agent: agent.into(),
+                project: project.map(str::to_owned),
                 requested_at: now(),
                 source: if ctx.audit_actor.is_some() {
                     "mcp"
@@ -223,9 +256,9 @@ pub fn authorize(
     ctx.diag(
         Diagnostic::error(
             "secret_approval_required",
-            format!("human approval required for {agent} to use {reference}"),
+            format!("human approval required for {caller} to use {reference}"),
         )
         .with_suggestion(format!("muster secret approve {request_id}")),
     );
-    Err(MusterError::Security("secret_approval_required".into()))
+    Ok(())
 }

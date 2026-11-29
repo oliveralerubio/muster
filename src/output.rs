@@ -148,22 +148,26 @@ pub fn render(envelope: &Envelope, format: Format, quiet: bool) {
                     }
                 }
             }
-            let mut stderr = std::io::stderr().lock();
-            for d in &envelope.diagnostics {
-                if quiet && d.severity != Severity::Error {
-                    continue;
-                }
-                let severity = d.severity.as_str();
-                let at = d
-                    .path
-                    .as_deref()
-                    .map(|p| format!(" ({p})"))
-                    .unwrap_or_default();
-                let _ = writeln!(stderr, "{severity}[{}]: {}{at}", d.code, d.message);
-                if let Some(suggestion) = &d.suggestion {
-                    let _ = writeln!(stderr, "  hint: {suggestion}");
-                }
-            }
+            render_stderr(&envelope.diagnostics, quiet);
+        }
+    }
+}
+
+pub(crate) fn render_stderr(diagnostics: &[Diagnostic], quiet: bool) {
+    let mut stderr = std::io::stderr().lock();
+    for d in diagnostics {
+        if quiet && d.severity != Severity::Error {
+            continue;
+        }
+        let severity = d.severity.as_str();
+        let at = d
+            .path
+            .as_deref()
+            .map(|p| format!(" ({p})"))
+            .unwrap_or_default();
+        let _ = writeln!(stderr, "{severity}[{}]: {}{at}", d.code, d.message);
+        if let Some(suggestion) = &d.suggestion {
+            let _ = writeln!(stderr, "  hint: {suggestion}");
         }
     }
 }

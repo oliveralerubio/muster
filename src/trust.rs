@@ -43,6 +43,7 @@ const SECURITY_CONSUMING: &[&str] = &[
     "group.revoke",
     "secret.get",
     "secret.run",
+    "secret.exec",
     "secret.approve",
     "secret.check",
     "secret.deny",

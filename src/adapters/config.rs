@@ -239,8 +239,7 @@ pub struct Hook {
 }
 
 /// `[mcp.<name>]`: either a stdio server (`command`) or a remote one (`url`).
-/// `env`/`headers` values may be secret references (`native://group/name`);
-/// those are never written in plaintext.
+/// `env`/`headers` values may be secret references (`native://group/name`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
@@ -250,6 +249,9 @@ pub struct McpServer {
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Resolve stdio environment secrets when the server starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_secrets: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -264,6 +266,10 @@ pub enum Transport<'a> {
 }
 
 impl McpServer {
+    pub(crate) fn uses_runtime_secrets(&self) -> bool {
+        self.runtime_secrets == Some(true) && self.command.is_some() && self.url.is_none()
+    }
+
     /// `Err` with a message when the server declares both or neither of `command`/`url`.
     pub fn transport(&self) -> Result<Transport<'_>, String> {
         match (&self.command, &self.url) {

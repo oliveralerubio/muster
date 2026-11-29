@@ -21,7 +21,10 @@ parameter slot (filled from stdin via `--value-stdin` by the CLI, or from the JS
 body by the web panel) or via an out-of-band graphical dialog (`secret.prompt` and
 `--prompt` on `secret.add`, `secret.rotate`, and `provider.add`), `secret.run`
 spawns a child command with authorized secrets injected into its environment or stdin
-and scrubs secret material from captured output, `provider.add --value-stdin` reads values from stdin through
+and scrubs secret material from captured output. The CLI dispatches `mcp` and
+`secret.exec` directly because they inherit stdio for protocol traffic.
+`secret.exec` injects authorized environment values and returns the child status.
+`provider.add --value-stdin` reads values from stdin through
 the context, and `provider.login` spawns the agent's native login command
 (interactive only from a terminal). The CLI, the web
 API and the MCP server are thin adapters over this registry — the CLI derives

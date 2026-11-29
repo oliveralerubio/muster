@@ -15,9 +15,9 @@
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::{
-    markdown_block, push_skills, resolve_mcp_map, transport, untranslated_field, Adapter, Base,
-    Capability, Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope,
-    Transport,
+    markdown_block, push_skills, render_stdio, resolve_mcp_map, transport, untranslated_field,
+    Adapter, Base, Capability, Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile,
+    Scope, Transport,
 };
 use crate::errors::MusterError;
 
@@ -200,15 +200,16 @@ fn render_config(
                 let mut table = Table::new();
                 match transport(name, server)? {
                     Transport::Stdio { command } => {
+                        let super::StdioCommand { command, args, env } =
+                            render_stdio(name, server, command, desired, &ADAPTER, plan);
                         table.insert("command", toml_edit::value(command.to_string()));
-                        if !server.args.is_empty() {
+                        if !args.is_empty() {
                             let mut arr = Array::new();
-                            for arg in &server.args {
+                            for arg in args.iter() {
                                 arr.push(arg.clone());
                             }
                             table.insert("args", Item::Value(Value::Array(arr)));
                         }
-                        let env = resolve_mcp_map(&server.env, desired, &ADAPTER, name, plan);
                         if !env.is_empty() {
                             let mut inline = InlineTable::new();
                             for (k, v) in env {

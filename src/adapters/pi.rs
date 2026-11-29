@@ -14,8 +14,8 @@ use serde_json::{Map, Value};
 
 use super::{
     child_object, json_object, json_text, markdown_block, push_skills, push_subagents_raw,
-    resolve_mcp_map, transport, Adapter, Base, Capability, Current, Desired, FileFormat,
-    ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
+    render_stdio, resolve_mcp_map, transport, Adapter, Base, Capability, Current, Desired,
+    FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
 };
 use crate::errors::MusterError;
 
@@ -85,12 +85,13 @@ fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result
         let mut entry = Map::new();
         match transport(name, server)? {
             Transport::Stdio { command } => {
+                let super::StdioCommand { command, args, env } =
+                    render_stdio(name, server, command, desired, &ADAPTER, plan);
                 entry.insert("command".into(), Value::String(command.into()));
                 entry.insert(
                     "args".into(),
-                    serde_json::to_value(&server.args).expect("args"),
+                    serde_json::to_value(args.as_ref()).expect("args"),
                 );
-                let env = resolve_mcp_map(&server.env, desired, &ADAPTER, name, plan);
                 entry.insert("env".into(), serde_json::to_value(env).expect("env"));
             }
             Transport::Remote { url } => {

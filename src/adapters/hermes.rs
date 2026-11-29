@@ -8,8 +8,9 @@
 use yaml_rust2::{yaml::Hash, Yaml};
 
 use super::{
-    markdown_block, push_skills, resolve_mcp_map, transport, yaml, Adapter, Base, Capability,
-    Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
+    markdown_block, push_skills, render_stdio, resolve_mcp_map, transport, yaml, Adapter, Base,
+    Capability, Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope,
+    Transport,
 };
 use crate::errors::MusterError;
 
@@ -74,12 +75,13 @@ fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result
         let mut entry = Hash::new();
         match transport(name, server)? {
             Transport::Stdio { command } => {
+                let super::StdioCommand { command, args, env } =
+                    render_stdio(name, server, command, desired, &ADAPTER, plan);
                 entry.insert(yaml::key("command"), yaml::key(command));
                 entry.insert(
                     yaml::key("args"),
-                    Yaml::Array(server.args.iter().map(|s| yaml::key(s)).collect()),
+                    Yaml::Array(args.iter().map(|s| yaml::key(s)).collect()),
                 );
-                let env = resolve_mcp_map(&server.env, desired, &ADAPTER, name, plan);
                 entry.insert(yaml::key("env"), string_map(env));
             }
             Transport::Remote { url } => {
