@@ -16,7 +16,11 @@ use serde_json::Value;
 use support::MusterEnv;
 
 fn target() -> String {
-    format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+    if cfg!(target_os = "macos") {
+        format!("{}-apple-darwin", std::env::consts::ARCH)
+    } else {
+        format!("{}-unknown-linux-gnu", std::env::consts::ARCH)
+    }
 }
 
 /// A fixture release origin at `<home>/<name>` for `version`, whose `muster`
@@ -428,6 +432,12 @@ fn schedule_self_update_runs_before_sync_on_both_backends() {
         );
         assert_eq!(result["steps"][1], result["command"]);
         let unit = result["units"][0]["contents"].as_str().unwrap();
+        // The scheduler gets the state directory this shell uses.
+        let state = env.path().join(".local/state").display().to_string();
+        assert!(
+            unit.contains(&format!("XDG_STATE_HOME={state}")) || unit.contains(&state),
+            "{unit}"
+        );
         let update = unit.find("update").expect("unit runs the update");
         let sync = unit.find("sync --quiet").or_else(|| unit.find("\"sync\""));
         assert!(update < sync.expect("unit runs the sync"), "{unit}");
@@ -654,4 +664,67 @@ fn scheduled_job_syncs_with_the_new_binary_after_an_update() {
     let ran = std::fs::read_to_string(&marker).expect("the sync ran with the new binary");
     assert!(ran.contains("sync --quiet"), "{ran}");
     assert_eq!(self_update_status(&env)["result"], "updated");
+}
+
+#[test]
+fn reenabling_launchd_reloads_the_job() {
+    let env = MusterEnv::new();
+    let log = env.path().join("launchctl.log");
+    env.fake_exe("launchctl", &format!("echo \"$@\" >> '{}'", log.display()));
+    let exe = installed(&env);
+    for flags in [&["--self-update"][..], &[][..]] {
+        let mut args = vec!["--yes", "schedule", "enable", "--backend", "launchd"];
+        args.extend_from_slice(flags);
+        let (out, envelope) = run(&env, &exe, "", &args);
+        assert!(out.status.success(), "{envelope}");
+    }
+    let calls: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| l.split_whitespace().next().unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(calls, ["load", "unload", "load"]);
+    let (_, status) = run(&env, &exe, "", &["schedule", "status"]);
+    assert_eq!(status["result"]["self_update"], false);
+}
+
+#[test]
+fn a_waiting_update_compares_against_the_file_another_update_installed() {
+    let env = MusterEnv::new();
+    let origin = url(&release(&env, "fixture", "9.9.9", "echo 'muster 9.9.9'"));
+    let exe = installed(&env);
+    // Stand in for another `self update` that holds the executable.
+    let held = std::fs::File::open(&exe).unwrap();
+    held.lock().unwrap();
+    let waiting = command(&env, &exe)
+        .env("MUSTER_RELEASE_BASE_URL", &origin)
+        .args(["--format", "json", "self", "update"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    // The other update installs 9.9.9 (a rename, like `replace`) and finishes.
+    let other = exe.with_file_name(".other");
+    std::fs::write(&other, "#!/bin/sh\necho 'muster 9.9.9'\n").unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&other, &exe).unwrap();
+    let installed_by_other = digest(&exe);
+    drop(held);
+
+    let out = waiting.wait_with_output().unwrap();
+    let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{envelope}");
+    assert_eq!(envelope["result"]["current"], "9.9.9", "{envelope}");
+    assert_eq!(envelope["result"]["updated"], false, "{envelope}");
+    assert_eq!(digest(&exe), installed_by_other);
+}
+
+#[test]
+fn check_takes_no_lock_and_writes_no_state() {
+    let env = MusterEnv::new();
+    let origin = url(&release(&env, "fixture", "9.9.9", "echo 'muster 9.9.9'"));
+    let exe = installed(&env);
+    let (out, envelope) = run(&env, &exe, &origin, &["self", "update", "--check"]);
+    assert!(out.status.success(), "{envelope}");
+    assert!(!env.path().join(".local/state/muster").exists());
 }

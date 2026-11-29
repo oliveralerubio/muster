@@ -23,7 +23,10 @@ On Linux it installs the static `-unknown-linux-musl` build when the release has
 one, and the `-unknown-linux-gnu` build otherwise. On macOS it installs the
 `-apple-darwin` build for your CPU.
 
-Plain `muster self update` never installs a version older than the one running.
+Two updates of the same file run one after the other. Each compares the release
+with the version installed on disk, so the second never undoes the first.
+
+Plain `muster self update` never installs a version older than the one installed.
 When you already have the latest release, it reports `updated: false` and exits 0.
 
 `--dry-run` downloads and verifies the release but does not replace anything.

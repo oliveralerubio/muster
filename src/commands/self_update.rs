@@ -67,7 +67,6 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 }
 
 fn update(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
-    let current = env!("CARGO_PKG_VERSION");
     let check = params.get_bool("check");
     let requested = params.get_string("version").map(parse_tag).transpose()?;
     let (origin, policy) = origin()?;
@@ -75,6 +74,17 @@ fn update(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     if !check {
         install_location(&exe, ctx.dry_run)?;
     }
+    // One update of this file at a time, whatever state directory each
+    // caller uses. Held until the new file is in place.
+    let _lock = if check || ctx.dry_run {
+        None
+    } else {
+        Some(lock_exe(&exe)?)
+    };
+    // Compare against the file on disk, not this process: another update may
+    // have replaced it since this process started.
+    let installed = run_version(&exe).ok();
+    let current = installed.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
 
     let release = match &requested {
         Some(tag) => format!("{origin}/releases/download/{tag}"),
@@ -148,7 +158,11 @@ fn parse_tag(raw: &str) -> Result<String, MusterError> {
 /// The release origin and how to reach it. The override is checked before
 /// any download, so a typo never sends a request anywhere.
 fn origin() -> Result<(String, FetchPolicy), MusterError> {
-    let Some(raw) = std::env::var_os(ORIGIN_ENV).filter(|v| !v.is_empty()) else {
+    parse_origin(std::env::var_os(ORIGIN_ENV))
+}
+
+fn parse_origin(raw: Option<std::ffi::OsString>) -> Result<(String, FetchPolicy), MusterError> {
+    let Some(raw) = raw.filter(|v| !v.is_empty()) else {
         return Ok((DEFAULT_ORIGIN.to_owned(), FetchPolicy::Release));
     };
     let raw = raw.to_string_lossy().trim_end_matches('/').to_owned();
@@ -161,8 +175,19 @@ fn origin() -> Result<(String, FetchPolicy), MusterError> {
             rest.split_once('/')
                 .map_or(rest, |(authority, _)| authority)
         })
-        .and_then(|authority| authority.parse::<std::net::SocketAddr>().ok())
-        .is_some_and(|address| address.ip().is_loopback());
+        .and_then(|authority| {
+            authority
+                .parse::<std::net::SocketAddr>()
+                .map(|address| address.ip())
+                .or_else(|_| {
+                    authority
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .parse::<std::net::IpAddr>()
+                })
+                .ok()
+        })
+        .is_some_and(|ip| ip.is_loopback());
     if loopback {
         return Ok((raw, FetchPolicy::Loopback));
     }
@@ -388,47 +413,84 @@ impl Drop for Staged {
     }
 }
 
-/// `<binary> --version` must exit 0 within a few seconds and print
-/// `muster <version>`; anything else means it cannot run on this machine.
-fn smoke_test(binary: &Path, version: &str) -> Result<(), MusterError> {
-    let refuse = |why: String| {
-        MusterError::Operational(format!(
-            "the downloaded muster {version} does not run on this machine ({why}); nothing was installed"
-        ))
-    };
+/// The version `<binary> --version` reports as `muster <version>`. It must
+/// exit 0 within a few seconds.
+fn run_version(binary: &Path) -> Result<String, String> {
     let mut child = Command::new(binary)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| refuse(e.to_string()))?;
+        .map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
-        match child.try_wait().map_err(|e| refuse(e.to_string()))? {
+        match child.try_wait().map_err(|e| e.to_string())? {
             Some(status) => break status,
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(refuse("`--version` timed out".into()));
+                return Err("`--version` timed out".into());
             }
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    let output = child
-        .wait_with_output()
-        .map_err(|e| refuse(e.to_string()))?;
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("`--version` exited with {status}"));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let first = text.lines().next().unwrap_or("").trim();
-    if !status.success() {
-        return Err(refuse(format!("`--version` exited with {status}")));
+    match first.split_whitespace().collect::<Vec<_>>()[..] {
+        ["muster", version] => Ok(version.to_owned()),
+        _ => Err(format!("`--version` printed {first:?}")),
     }
-    if first != format!("muster {version}") {
-        return Err(refuse(format!(
-            "`--version` printed {first:?}, expected \"muster {version}\""
-        )));
+}
+
+/// The new binary must report exactly `version`; anything else means it
+/// cannot run on this machine.
+fn smoke_test(binary: &Path, version: &str) -> Result<(), MusterError> {
+    let refuse = |why: String| {
+        MusterError::Operational(format!(
+            "the downloaded muster {version} does not run on this machine ({why}); nothing was installed"
+        ))
+    };
+    match run_version(binary) {
+        Ok(found) if found == version => Ok(()),
+        Ok(found) => Err(refuse(format!(
+            "`--version` printed \"muster {found}\", expected \"muster {version}\""
+        ))),
+        Err(why) => Err(refuse(why)),
     }
-    Ok(())
+}
+
+/// An exclusive lock on the file now at `exe`. A lock taken on a file that
+/// another update renamed away is dropped and taken again on the new one.
+fn lock_exe(exe: &Path) -> Result<std::fs::File, MusterError> {
+    use std::os::unix::fs::MetadataExt;
+    let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", exe.display()));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let file = std::fs::File::open(exe).map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => {
+                let locked = file.metadata().map_err(io)?;
+                let now = std::fs::metadata(exe).map_err(io)?;
+                if (locked.dev(), locked.ino()) == (now.dev(), now.ino()) {
+                    return Ok(file);
+                }
+            }
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(MusterError::Operational(format!(
+                    "another `muster self update` is replacing {}; try again when it finishes",
+                    exe.display()
+                )))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Save the outcome of a real run for `muster status` and `schedule status`.
@@ -543,6 +605,36 @@ mod tests {
         assert_eq!(parse_tag("v0.3.0").unwrap(), "v0.3.0");
         for bad in ["", "v", "latest", "../v1", "1.0/../x", "1.0 2"] {
             assert!(parse_tag(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_file_and_numeric_loopback_origins_are_accepted() {
+        let parse = |raw: &str| {
+            parse_origin(Some(raw.into()))
+                .map(|(_, policy)| policy)
+                .ok()
+        };
+        for ok in [
+            "http://127.0.0.1",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:8080/releases",
+            "http://[::1]",
+            "http://[::1]:9/x",
+        ] {
+            assert!(parse(ok) == Some(FetchPolicy::Loopback), "{ok}");
+        }
+        assert!(parse("file:///tmp/fixture") == Some(FetchPolicy::Release));
+        assert!(parse_origin(None).unwrap().0 == DEFAULT_ORIGIN);
+        for bad in [
+            "https://example.com",
+            "http://localhost",
+            "http://10.0.0.1",
+            "http://127.0.0.1.example.com",
+            "file://host/x",
+            "ftp://127.0.0.1",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
         }
     }
 

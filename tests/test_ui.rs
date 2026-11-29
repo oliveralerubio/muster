@@ -870,6 +870,18 @@ fn web_schedule_routes_report_enable_and_disable() {
     let (_, _, status_body) = ui.request("GET", "/api/schedule", Some(&cookie), None);
     let status_json: Value = serde_json::from_str(&status_body).unwrap();
     assert_eq!(status_json["result"]["enabled"], false);
+
+    // Self-update is opted into from this machine's terminal only (ADR 0006).
+    for key in ["self-update", "self_update"] {
+        let mut body = serde_json::json!({"backend": "manual", "confirm": true});
+        body[key] = Value::Bool(true);
+        let (status, refused) = ui_post(&mut ui, &cookie, "/api/schedule/enable", &body);
+        assert_eq!(status, 400, "{key}: {refused}");
+        assert!(
+            refused.to_string().contains("unknown parameter"),
+            "{refused}"
+        );
+    }
 }
 
 #[test]

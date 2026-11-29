@@ -242,16 +242,26 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         Backend::Systemd => {
             let [service, timer] = units.systemd_files();
             vec![
-                (service, systemd_service(update.as_deref(), &command)),
+                (
+                    service,
+                    with_state_env(
+                        Backend::Systemd,
+                        systemd_service(update.as_deref(), &command),
+                    )?,
+                ),
                 (timer, systemd_timer(minutes)),
             ]
         }
         Backend::Launchd => vec![(
             units.plist.clone(),
-            launchd_plist(update.as_deref(), &command, minutes, &ctx.state_dir),
+            with_state_env(
+                Backend::Launchd,
+                launchd_plist(update.as_deref(), &command, minutes, &ctx.state_dir),
+            )?,
         )],
     };
     let paths: Vec<&PathBuf> = files.iter().map(|(p, _)| p).collect();
+    let reload = backend == Backend::Launchd && units.plist.is_file();
     let result = |enabled: bool| {
         json!({
             "backend": backend.as_str(),
@@ -286,6 +296,18 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         ),
         Backend::Launchd => {
             let plist = units.plist.display().to_string();
+            // `load` keeps an already loaded job as it was: unload it first so
+            // the rewritten plist (for example without self-update) applies.
+            if reload {
+                if let Some(exe) = machine::find_executable("launchctl") {
+                    let _ = Command::new(exe)
+                        .args(["unload", &plist])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
             activate(ctx, "launchctl", &[&["load", "-w", &plist]]);
         }
         Backend::Manual => unreachable!("handled above"),
@@ -414,6 +436,47 @@ fn write_file(path: &Path, text: &str) -> Result<(), MusterError> {
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", path.display()));
     std::fs::create_dir_all(path.parent().expect("unit path has a parent")).map_err(io)?;
     std::fs::write(path, text).map_err(io)
+}
+
+/// Scheduled runs must use the state directory this shell uses, or their
+/// results (`sync-status.json`, `self-update-status.json`) land where
+/// `muster status` never looks. A scheduler does not inherit
+/// `XDG_STATE_HOME`, so a set value is written into the unit.
+fn with_state_env(backend: Backend, unit: String) -> Result<String, MusterError> {
+    let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) else {
+        return Ok(unit);
+    };
+    let state = std::path::absolute(&state)
+        .map_err(|e| MusterError::Operational(format!("XDG_STATE_HOME: {e}")))?
+        .display()
+        .to_string();
+    Ok(match backend {
+        Backend::Systemd => {
+            let escaped = format!("XDG_STATE_HOME={state}")
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%");
+            unit.replacen(
+                "Type=oneshot\n",
+                &format!("Type=oneshot\nEnvironment=\"{escaped}\"\n"),
+                1,
+            )
+        }
+        Backend::Launchd => unit.replacen(
+            "</dict>\n</plist>",
+            &format!(
+                "\x20 <key>EnvironmentVariables</key>\n\
+                 \x20 <dict>\n\
+                 \x20   <key>XDG_STATE_HOME</key>\n\
+                 \x20   <string>{}</string>\n\
+                 \x20 </dict>\n\
+                 </dict>\n</plist>",
+                xml_escape(&state)
+            ),
+            1,
+        ),
+        Backend::Manual => unit,
+    })
 }
 
 /// systemd `ExecStart`: every argument double-quoted, `%` doubled. A oneshot
