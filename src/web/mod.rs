@@ -192,6 +192,8 @@ const ROUTES: &[Route] = &[
     // The panel names an agent and a skill; the command resolves the folder
     // itself, so a request can never point it at an arbitrary directory.
     post("skills/import", "skill.import"),
+    // Reads only the agents' own user-scope files, never a path from the request.
+    post("import/agents", "import.agents"),
     get("skills/files", "skill.files"),
     get("skills/file", "skill.file.get"),
     post("skills/file", "skill.file.set"),
@@ -335,8 +337,8 @@ fn probe_muster(port: u16) -> bool {
 /// Leave a one-time login for the running server and print/open its URL.
 fn hand_off(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
     let token = random_hex()?;
-    std::fs::create_dir_all(&ctx.state_dir)
-        .and_then(|()| write_private(&ctx.state_dir.join(LOGIN_FILE), &token))
+    crate::lock::create_private_dir(&ctx.state_dir)?;
+    write_private(&ctx.state_dir.join(LOGIN_FILE), &token)
         .map_err(|e| MusterError::Operational(format!("cannot hand off the login: {e}")))?;
     let url = format!("http://127.0.0.1:{port}/?token={token}");
     announce(ctx, &url, port, &token, true);

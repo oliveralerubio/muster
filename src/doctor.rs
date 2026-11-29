@@ -472,8 +472,14 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
             .with_suggestion(crate::commands::init::RECOVERY_KEY_MOVE_SUGGESTION),
         );
     }
-    match crate::secret_leases::Store::open(&ctx.state_dir) {
-        Ok(store) if !store.data.requests.is_empty() => diags.push(
+    // Opening the store creates `state_dir`; a machine without one has no
+    // requests to report.
+    let store = ctx
+        .state_dir
+        .is_dir()
+        .then(|| crate::secret_leases::Store::open(&ctx.state_dir));
+    match store {
+        Some(Ok(store)) if !store.data.requests.is_empty() => diags.push(
             Diagnostic::new(
                 Severity::Info,
                 "secret_requests_pending",
@@ -484,7 +490,7 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
             )
             .with_suggestion("muster secret requests"),
         ),
-        Err(err) => diags.push(err.to_diagnostic()),
+        Some(Err(err)) => diags.push(err.to_diagnostic()),
         _ => {}
     }
     // Agent files holding resolved secrets (from the last generation).
@@ -554,6 +560,14 @@ fn check_agents(ctx: &Context, manifest: &Manifest) -> Check {
             None
         }
     };
+    // Without a muster.lock nothing is pinned yet, which is normal for a new
+    // fleet: say so as info. Once the file exists, an enabled agent missing
+    // from it is a gap worth a warning.
+    let unpinned_severity = if ctx.config_dir.join(crate::installer::LOCK_FILE).exists() {
+        Severity::Warning
+    } else {
+        Severity::Info
+    };
     for id in &declared {
         if pins
             .as_ref()
@@ -561,7 +575,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest) -> Check {
         {
             diags.push(
                 Diagnostic::new(
-                    Severity::Warning,
+                    unpinned_severity,
                     "agent_unpinned",
                     format!("agent `{id}` is configured but has no pin in muster.lock"),
                 )
