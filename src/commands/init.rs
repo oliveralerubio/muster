@@ -2,7 +2,8 @@
 //! recovery key and an empty vault.
 
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{json, Value};
@@ -16,16 +17,33 @@ use crate::output::{Diagnostic, Severity};
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
 use crate::signing::Signer;
 
+/// Default filename under `state_dir` when an agent triggers non-interactive `init`.
+pub const RECOVERY_KEY_FILE: &str = "recovery.key";
+
+/// Shared human-facing guidance for a recovery key written to disk.
+pub const RECOVERY_KEY_MOVE_SUGGESTION: &str =
+    "move this file to an offline password manager or printed copy, then delete it from disk, \
+     because it decrypts every secret in the fleet";
+
 pub const SPEC: CommandSpec = CommandSpec {
     name: "init",
     about: "Create the config repo, this machine's identity, a recovery key and an empty vault",
-    params: &[ParamSpec {
-        name: "machine",
-        about: "Name of this machine in the fleet [default: hostname]",
-        kind: ParamKind::String,
-        required: false,
-        positional: false,
-    }],
+    params: &[
+        ParamSpec {
+            name: "machine",
+            about: "Name of this machine in the fleet [default: hostname]",
+            kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "recovery-key-file",
+            about: "Write the recovery key to this new file (mode 0600) instead of printing it",
+            kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+    ],
     mutating: true,
     handler: run,
 };
@@ -39,7 +57,16 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     let config_dir = ctx.config_dir.clone();
     let state_dir = ctx.state_dir.clone();
+    let interactive = !ctx.yes;
+
+    let key_file_target = resolve_recovery_key_target(params, interactive, &state_dir)?;
+    if let Some((ref path, false)) = key_file_target {
+        ensure_recovery_key_file_absent(path)?;
+    }
     ensure_clean_for_init(&config_dir, &state_dir)?;
+    if let Some((ref path, _)) = key_file_target {
+        ensure_recovery_key_file_absent(path)?;
+    }
 
     let name = match params.get_string("machine") {
         Some(name) => machine::validate_name(name)?,
@@ -52,6 +79,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "config_path": config_dir,
             "machine": name,
             "detected_agents": agents,
+            "recovery_key_file": key_file_target.as_ref().map(|(p, _)| p.display().to_string()),
         }));
     }
 
@@ -59,9 +87,9 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let recovery = Identity::generate();
 
     // Interactive: show the key once on the terminal and require confirmation
-    // before anything is written. With --yes it is returned in the result.
-    let interactive = !ctx.yes;
-    if interactive {
+    // before anything is written. With --yes it is returned in the result,
+    // unless written to a file.
+    if interactive && key_file_target.is_none() {
         eprintln!(
             "Recovery key (shown only once; it is never saved anywhere by muster):\n\n  {}\n\n\
              What it is: the one offline key that can still administer this fleet when\n\
@@ -79,6 +107,20 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
     let _lock = crate::lock::acquire_for(&state_dir, crate::lock::wait_budget())?;
     ensure_clean_for_init(&config_dir, &state_dir)?;
+
+    let mut key_file_guard = match key_file_target {
+        Some((ref path, auto_saved)) => {
+            if auto_saved {
+                fs::create_dir_all(&state_dir).map_err(|e| {
+                    MusterError::Operational(format!("{}: {e}", state_dir.display()))
+                })?;
+                crate::identity::restrict(&state_dir, 0o700)?;
+            }
+            write_recovery_key_file(path, &recovery)?;
+            Some(CleanupOnDrop::new(path.clone()))
+        }
+        None => None,
+    };
 
     identity.save(&state_dir)?;
     machine::save_name(&state_dir, &name)?;
@@ -112,6 +154,10 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let _ = crate::fleet_state::seal(&config_dir, &state_dir, &manifest, &signer, true)?;
     let _ = crate::git::commit_if_configured(&config_dir, "chore(fleet): initialize fleet")?;
 
+    if let Some(guard) = key_file_guard.as_mut() {
+        guard.disarm();
+    }
+
     if !agents.is_empty() {
         ctx.diag(Diagnostic::new(
             Severity::Info,
@@ -122,20 +168,55 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             ),
         ));
     }
-    // The key itself is never repeated here (interactive showed it once,
-    // --yes returned it in the result); this is only how to use it later.
-    ctx.diag(Diagnostic::new(
-        Severity::Info,
-        "recovery_key_guide",
-        "keep the recovery key offline; to use it, pipe the saved key to a command with \
-         --recovery-key-stdin (e.g. `cat recovery.key | muster approve <machine> --member \
-         <you> --recovery-key-stdin`); it cannot be printed again",
-    ));
 
-    let recovery_key = if interactive {
-        Value::Null
+    let key_file_written = key_file_target
+        .as_ref()
+        .map(|(p, auto_saved)| (p.display().to_string(), *auto_saved));
+
+    if let Some((ref path_str, true)) = key_file_written {
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Warning,
+                "recovery_key_saved_to_file",
+                format!(
+                    "calling agent detected; wrote the recovery key to {path_str} instead of stdout"
+                ),
+            )
+            .with_path(path_str.clone())
+            .with_suggestion(RECOVERY_KEY_MOVE_SUGGESTION),
+        );
+    }
+
+    // The key itself is never repeated here (interactive showed it once,
+    // --yes returned it in the result or wrote it to a file); this is only how to use it later.
+    if let Some((ref path_str, _)) = key_file_written {
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Info,
+                "recovery_key_guide",
+                format!(
+                    "recovery key saved to {path_str}; keep it offline and delete the local file; \
+                     to use it, pipe the saved key to a command with --recovery-key-stdin \
+                     (e.g. `cat {path_str} | muster approve <machine> --member <you> --recovery-key-stdin`); \
+                     it cannot be printed again"
+                ),
+            )
+            .with_path(path_str.clone()),
+        );
     } else {
-        Value::from(recovery.secret_key().expose())
+        ctx.diag(Diagnostic::new(
+            Severity::Info,
+            "recovery_key_guide",
+            "keep the recovery key offline; to use it, pipe the saved key to a command with \
+             --recovery-key-stdin (e.g. `cat recovery.key | muster approve <machine> --member \
+             <you> --recovery-key-stdin`); it cannot be printed again",
+        ));
+    }
+
+    let (recovery_key, recovery_key_file) = match key_file_written {
+        Some((path_str, _)) => (Value::Null, Value::from(path_str)),
+        None if interactive => (Value::Null, Value::Null),
+        None => (Value::from(recovery.secret_key().expose()), Value::Null),
     };
     Ok(json!({
         "config_path": config_dir,
@@ -145,6 +226,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "platform": machine::platform(),
         },
         "recovery_key": recovery_key,
+        "recovery_key_file": recovery_key_file,
         "recovery_recipient": recovery.recipient(),
         "detected_agents": agents,
     }))
@@ -157,6 +239,7 @@ const STATE_ARTIFACTS: &[&str] = &[
     "signing.key",
     "generations",
     "secret-leases.json",
+    RECOVERY_KEY_FILE,
 ];
 
 fn ensure_clean_for_init(config_dir: &Path, state_dir: &Path) -> Result<(), MusterError> {
@@ -236,4 +319,124 @@ fn git_init(dir: &Path) -> Result<(), MusterError> {
         "git init failed: {}",
         String::from_utf8_lossy(&started.stderr).trim()
     )))
+}
+
+/// Returns `(absolute_path, auto_saved_for_agent)` when the recovery key should
+/// be written to disk instead of emitted on stdout.
+fn resolve_recovery_key_target(
+    params: &Params,
+    interactive: bool,
+    state_dir: &Path,
+) -> Result<Option<(PathBuf, bool)>, MusterError> {
+    if let Some(raw) = params.get_string("recovery-key-file") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(MusterError::Usage(
+                "--recovery-key-file must not be empty".into(),
+            ));
+        }
+        let abs = absolutize(Path::new(trimmed))?;
+        if abs.file_name().is_none() {
+            return Err(MusterError::Usage(format!(
+                "--recovery-key-file must point to a file path, got {}",
+                abs.display()
+            )));
+        }
+        return Ok(Some((abs, false)));
+    }
+    if !interactive && !crate::adapters::detect_calling_agents(|k| std::env::var(k).ok()).is_empty()
+    {
+        let abs = absolutize(&state_dir.join(RECOVERY_KEY_FILE))?;
+        return Ok(Some((abs, true)));
+    }
+    Ok(None)
+}
+
+fn absolutize(path: &Path) -> Result<PathBuf, MusterError> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| MusterError::Operational(format!("cannot read current directory: {e}")))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn ensure_recovery_key_file_absent(path: &Path) -> Result<(), MusterError> {
+    if path.symlink_metadata().is_ok() {
+        return Err(MusterError::Usage(format!(
+            "recovery key file already exists: {} (refusing to overwrite)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn write_recovery_key_file(path: &Path, recovery: &Identity) -> Result<(), MusterError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir(parent)?;
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            MusterError::Usage(format!(
+                "recovery key file already exists: {} (refusing to overwrite)",
+                path.display()
+            ))
+        } else {
+            MusterError::Operational(format!("{}: {e}", path.display()))
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| {
+                let _ = fs::remove_file(path);
+                MusterError::Security(format!("cannot set permissions on {}: {e}", path.display()))
+            })?;
+    }
+    if let Err(e) =
+        writeln!(file, "{}", recovery.secret_key().expose()).and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(path);
+        return Err(MusterError::Operational(format!("{}: {e}", path.display())));
+    }
+    Ok(())
+}
+
+struct CleanupOnDrop(Option<PathBuf>);
+
+impl CleanupOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CleanupOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }

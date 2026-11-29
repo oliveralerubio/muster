@@ -436,6 +436,24 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
     if leases.is_file() {
         expect_mode(&leases, 0o600, &mut diags, repairs);
     }
+    let recovery_key = ctx.state_dir.join(crate::commands::init::RECOVERY_KEY_FILE);
+    if recovery_key.symlink_metadata().is_ok() {
+        if recovery_key.is_file() {
+            expect_mode(&recovery_key, 0o600, &mut diags, repairs);
+        }
+        diags.push(
+            Diagnostic::new(
+                Severity::Warning,
+                "recovery_key_on_disk",
+                format!(
+                    "recovery key is still on disk at {}",
+                    recovery_key.display()
+                ),
+            )
+            .with_path(recovery_key.display().to_string())
+            .with_suggestion(crate::commands::init::RECOVERY_KEY_MOVE_SUGGESTION),
+        );
+    }
     match crate::secret_leases::Store::open(&ctx.state_dir) {
         Ok(store) if !store.data.requests.is_empty() => diags.push(
             Diagnostic::new(
