@@ -60,6 +60,9 @@ pub enum Approval {
     Pending {
         request_id: String,
     },
+    /// A human rejected this agent's use of the secret (stores that keep
+    /// rejections, such as Muster Cloud's).
+    Rejected,
 }
 
 /// Approvals and leases for `approval = "each"`.
@@ -410,6 +413,13 @@ impl Broker<'_> {
                 .map_err(|e| BrokerError::from_error(&e))?
             {
                 Approval::Granted => {}
+                Approval::Rejected => {
+                    return Err(BrokerError::denied(
+                        "secret_approval_rejected",
+                        format!("a human rejected {agent}'s use of {reference}"),
+                        None,
+                    ))
+                }
                 Approval::Pending { request_id } => {
                     return Err(BrokerError {
                         code: "secret_approval_required",
@@ -835,6 +845,11 @@ fn response(target: &Target, inbound: Inbound, scrubber: &scrub::Scrubber) -> Fe
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in &inbound.headers {
         if !keep_header(name) {
+            continue;
+        }
+        // A header whose NAME carries the value is dropped whole.
+        if scrubber.carries_ignoring_case(name) {
+            redacted = true;
             continue;
         }
         let (clean, hit) = scrubber.text(value);

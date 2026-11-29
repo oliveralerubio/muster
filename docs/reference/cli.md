@@ -934,6 +934,30 @@ Changes state: no.
 |---|---|---|---|
 | `<reference>` | `string` | no | Optional secret reference to verify |
 
+### `muster secret cloud-disable`
+
+Stop Muster Cloud from decrypting a secret's group (re-encrypts it without Cloud).
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<reference>` | `string` | yes | Secret reference in the native vault (e.g. native://work/api); its whole group is marked |
+| `--recovery-key` | `string` | no | Rejected: use --recovery-key-stdin or MUSTER_RECOVERY_KEY instead |
+| `--recovery-key-stdin` | `bool` | no | Read offline recovery key from standard input |
+
+### `muster secret cloud-enable`
+
+Let Muster Cloud decrypt a secret's group so agents connected to Cloud can use it.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<reference>` | `string` | yes | Secret reference in the native vault (e.g. native://work/api); its whole group is marked |
+| `--recovery-key` | `string` | no | Rejected: use --recovery-key-stdin or MUSTER_RECOVERY_KEY instead |
+| `--recovery-key-stdin` | `bool` | no | Read offline recovery key from standard input |
+
 ### `muster secret deny`
 
 Deny a pending secret request.

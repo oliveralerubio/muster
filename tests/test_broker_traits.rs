@@ -473,3 +473,99 @@ fn an_answer_after_the_budget_is_a_timeout() {
         .expect_err("late");
     assert_eq!(err.code, "fetch_timeout");
 }
+
+/// A store that keeps rejections (Muster Cloud's) refuses without sending.
+struct Rejects;
+impl ApprovalStore for Rejects {
+    fn check(&self, _reference: &str, _agent: &str, _ttl: i64) -> Result<Approval, MusterError> {
+        Ok(Approval::Rejected)
+    }
+}
+
+#[test]
+fn a_rejected_approval_is_a_denial_and_nothing_is_sent() {
+    let (policies, identities, audit, net) = (
+        policies(),
+        identities(),
+        Audit::default(),
+        FakeNet::default(),
+    );
+    let broker = Broker {
+        policies: &policies,
+        identities: &identities,
+        approvals: &Rejects,
+        audit: &audit,
+        credentials: &[&Vault],
+        transport: &net,
+        limits: Limits::default(),
+    };
+    let err = broker
+        .fetch(
+            "claude-web",
+            request("native://app/each", "https://api.github.com/user"),
+        )
+        .expect_err("rejected");
+    assert_eq!(err.code, "secret_approval_rejected");
+    assert!(err.denied);
+    assert!(net.0.lock().unwrap().is_empty());
+    let events = audit.0.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].reason.as_deref(),
+        Some("secret_approval_rejected")
+    );
+}
+
+/// An upstream that turns the credential into a response header NAME, under
+/// a family the broker keeps (`x-ratelimit-*`), in any case.
+struct EchoesIntoHeaderName;
+impl Transport for EchoesIntoHeaderName {
+    fn send(&self, _request: &Outbound, _limits: &Limits) -> Result<Inbound, TransportError> {
+        Ok(Inbound {
+            status: 200,
+            headers: vec![
+                (
+                    format!("x-ratelimit-{}", TOKEN.to_ascii_lowercase()),
+                    "1".into(),
+                ),
+                (
+                    format!("RateLimit-{}", TOKEN.to_ascii_uppercase()),
+                    "1".into(),
+                ),
+                ("x-ratelimit-remaining".into(), "41".into()),
+            ],
+            body: b"{}".to_vec(),
+        })
+    }
+}
+
+#[test]
+fn a_header_whose_name_carries_the_credential_is_dropped_whole() {
+    let (policies, identities, approvals, audit) = (
+        policies(),
+        identities(),
+        Approvals::default(),
+        Audit::default(),
+    );
+    let broker = broker_with(
+        &policies,
+        &identities,
+        &approvals,
+        &audit,
+        &EchoesIntoHeaderName,
+        Limits::default(),
+    );
+    let response = broker
+        .fetch(
+            "claude-web",
+            request("native://app/gh", "https://api.github.com/user"),
+        )
+        .expect("allowed");
+    let names: Vec<&String> = response.headers.keys().collect();
+    assert_eq!(names, vec!["x-ratelimit-remaining"], "{names:?}");
+    assert!(response.redacted);
+    let shown = serde_json::to_string(&response.to_json())
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(!shown.contains("gho_fakeinmemory"), "{shown}");
+}

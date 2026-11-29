@@ -69,6 +69,22 @@ fn extra_forms(material: &str) -> Vec<String> {
     forms
 }
 
+/// `application/x-www-form-urlencoded` form of `bytes`: like [`percent`],
+/// but a space is `+` (uppercase hex; matched in any hex case).
+fn form_percent(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if b == b' ' {
+            out.push(b'+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'*') {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
+        }
+    }
+    out
+}
+
 /// Percent-encoding of `bytes` (uppercase hex; matched in any hex case).
 fn percent(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
@@ -144,7 +160,17 @@ impl Scrubber {
             .chain(materials.iter().cloned())
             .collect();
         let mut extra: Vec<String> = all.iter().flat_map(|m| extra_forms(m)).collect();
-        let mut percent: Vec<Vec<u8>> = all.iter().map(|m| percent(m.as_bytes())).collect();
+        let mut percent: Vec<Vec<u8>> = all
+            .iter()
+            .flat_map(|m| [percent(m.as_bytes()), form_percent(m.as_bytes())])
+            .collect();
+        // A form without any escape (`a+b` for `a b`) is matched exactly.
+        for form in percent
+            .iter()
+            .filter(|f| !f.contains(&b'%') && f.len() >= 4)
+        {
+            extra.push(String::from_utf8(form.clone()).expect("ASCII form"));
+        }
         percent.sort_by_key(|f| std::cmp::Reverse(f.len()));
         percent.dedup();
         // Longest first, so a form is never left half-replaced by a shorter one.
@@ -176,6 +202,23 @@ impl Scrubber {
             }
         }
         (out, redacted)
+    }
+
+    /// Whether `text` carries any form of the value, ignoring ASCII case
+    /// (HTTP header names arrive lowercased).
+    pub fn carries_ignoring_case(&self, text: &str) -> bool {
+        let hay = text.to_ascii_lowercase();
+        let value = self.secrets.values().next().map_or("", SecretValue::expose);
+        crate::commands::secret::secret_redaction_forms(value)
+            .iter()
+            .chain(&self.extra)
+            .map(|f| f.to_ascii_lowercase())
+            .chain(
+                self.percent
+                    .iter()
+                    .map(|f| String::from_utf8_lossy(f).to_ascii_lowercase()),
+            )
+            .any(|f| !f.is_empty() && hay.contains(&f))
     }
 
     /// Scrub raw bytes (a non-UTF-8 body).
@@ -234,6 +277,26 @@ mod tests {
         }
         let (out, _) = scrub.bytes(b"\xff\xfetok_FAKE_0123456789abcdef\x00");
         assert!(!String::from_utf8_lossy(&out).contains("tok_FAKE"));
+    }
+
+    #[test]
+    fn removes_form_urlencoding_with_lowercase_escapes() {
+        let value = SecretValue::new("demo value/with+chars 42".into());
+        let scrub = Scrubber::new("native://a/b", &value, &[]);
+        for echoed in [
+            "demo+value%2Fwith%2Bchars+42",
+            "demo+value%2fwith%2bchars+42",
+            "demo%20value%2fwith%2bchars%2042",
+        ] {
+            let (out, redacted) = scrub.text(&format!("q={echoed}&x=1"));
+            assert!(redacted, "{echoed}: {out}");
+            assert_eq!(out, "q=<redacted:native://a/b>&x=1");
+            let (bytes, hit) = scrub.bytes(format!("\u{0}\u{ff}{echoed}").as_bytes());
+            assert!(
+                hit && !String::from_utf8_lossy(&bytes).contains("chars"),
+                "{echoed}"
+            );
+        }
     }
 
     #[test]
