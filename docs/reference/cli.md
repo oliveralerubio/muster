@@ -137,6 +137,64 @@ Changes state: no.
 
 Parameters: none.
 
+## `connection`
+
+### `muster connection add`
+
+Connect an account in the browser (OAuth with PKCE) and declare it as a secret.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<service>` | `string` | yes | Provider id (see `muster connection providers`) |
+| `--id` | `string` | no | Connection id, used in its reference oauth://&lt;id&gt; [default: the provider id] |
+| `--scope` | `list` | no | Scope to request (repeatable) [default: the provider's default scopes] |
+| `--allow` | `list` | no | Agent allowed to use the connection (repeatable): &lt;agent&gt; or &lt;agent&gt;@&lt;project&gt; |
+| `--approval` | `string` | no | `each` to require a human approval (lease) before an agent uses it |
+| `--no-browser` | `bool` | no | Print the authorization URL instead of opening the browser |
+| `--port` | `int` | no | Loopback port for the callback [default: any free port, or the provider's fixed port] |
+| `--redirect-uri` | `string` | no | Redirect URI to send instead of http://127.0.0.1:&lt;port&gt;/callback (an HTTPS forwarder to that port, for providers that refuse http) |
+| `--timeout` | `int` | no | Seconds to wait for the browser [default: 300] |
+
+### `muster connection app`
+
+Store the client id and client secret of your OAuth app for a provider (stdin or a graphical prompt, never arguments).
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<service>` | `string` | yes | Provider id (see `muster connection providers`) |
+| `--value-stdin` | `bool` | no | Read two lines from stdin: the client id, then the client secret |
+| `--prompt` | `bool` | no | Ask for the client id and secret in graphical dialogs |
+
+### `muster connection list`
+
+List connections and their state (active, expiring, needs_reconnect), never tokens.
+
+Changes state: no.
+
+Parameters: none.
+
+### `muster connection providers`
+
+List the OAuth providers Muster can connect and whether your app is configured.
+
+Changes state: no.
+
+Parameters: none.
+
+### `muster connection rm`
+
+Disconnect: revoke the grant at the provider when it can, delete the tokens and the declaration.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<id>` | `string` | yes | Connection id (the &lt;id&gt; of oauth://&lt;id&gt;) |
+
 ## `disable`
 
 ### `muster disable`
@@ -415,13 +473,17 @@ Changes state: yes.
 
 ### `muster mcp`
 
-Run the Muster MCP server over stdio.
+Run the Muster MCP server over stdio, or over Streamable HTTP with --http.
 
 Changes state: no.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `--agent` | `string` | no | Pin client agent identity (e.g. claude, codex) |
+| `--agent` | `string` | no | Pin client agent identity (e.g. claude, codex); stdio only |
+| `--http` | `string` | no | Serve remote agents over Streamable HTTP at &lt;addr&gt;/mcp, e.g. 127.0.0.1:8765 behind a TLS proxy |
+| `--allow-origin` | `list` | no | Browser Origin allowed to call the HTTP server (repeatable; default none) |
+| `--fetch-timeout` | `int` | no | Seconds a secret_fetch call may take (default 30, at most 300) |
+| `--max-response-bytes` | `int` | no | Largest upstream response secret_fetch accepts (default 1048576) |
 
 ## `mcp-server`
 
@@ -720,6 +782,38 @@ Changes state: yes.
 |---|---|---|---|
 | `<name>` | `string` | yes | Name of the machine whose request to reject |
 
+## `remote-agent`
+
+### `muster remote-agent add`
+
+Create a remote agent identity and print its bearer token once.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<id>` | `string` | yes | Identity id in kebab-case, e.g. claude-web |
+| `--label` | `string` | no | Human-readable label, e.g. "Claude web (sales)" |
+| `--rotate` | `bool` | no | Replace the token of an active identity (the old one stops working) |
+
+### `muster remote-agent list`
+
+List remote agent identities (never their tokens).
+
+Changes state: no.
+
+Parameters: none.
+
+### `muster remote-agent revoke`
+
+Revoke a remote agent identity; its next request is refused.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<id>` | `string` | yes | Identity id in kebab-case, e.g. claude-web |
+
 ## `revoke`
 
 ### `muster revoke`
@@ -863,6 +957,23 @@ Changes state: no.
 | `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
 
+### `muster secret fetch`
+
+Make an HTTP request with a secret attached by Muster; the response never contains the value.
+
+Changes state: no.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<reference>` | `string` | yes | Secret reference, e.g. native://app/github |
+| `--url` | `string` | yes | Absolute https:// URL allowed by the secret's usage rule |
+| `--method` | `string` | no | HTTP method (default GET) |
+| `--header` | `list` | no | Extra request header as "Name: value" (repeatable; never the credential header) |
+| `--body` | `string` | no | Request body text |
+| `--agent` | `string` | no | Agent identity the policy is checked for (adapter id or declared remote agent) |
+| `--timeout` | `int` | no | Seconds before the request is abandoned (default 30, at most 300) |
+| `--max-response-bytes` | `int` | no | Largest response body accepted (default 1048576) |
+
 ### `muster secret get`
 
 Resolve a secret reference; values require --reveal.
@@ -959,6 +1070,14 @@ Changes state: no.
 | `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `--stdin` | `string` | no | Secret reference to pipe to the command's stdin (e.g. native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
+
+### `muster secret services`
+
+List the known services a secret can name with `service = "<id>"`.
+
+Changes state: no.
+
+Parameters: none.
 
 ## `self`
 

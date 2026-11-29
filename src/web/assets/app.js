@@ -442,6 +442,45 @@ function restoreFocus(key) {
   if (main) main.focus();
 }
 
+// "Connect with ...": the panel opens the provider in a new tab, Muster waits
+// for the redirect on a loopback port, and this tab polls for the outcome.
+async function startConnect(service, id) {
+  // Open the tab inside the click so pop-up blockers allow it.
+  const tab = typeof window !== "undefined" && typeof window.open === "function" ? window.open("", "_blank") : null;
+  const body = { service };
+  if (id && id !== service) body.id = id;
+  const started = await api("connection/connect", body);
+  if (!started.ok) {
+    if (tab) tab.close();
+    toast(failMessage(started));
+    return;
+  }
+  const url = started.result.authorize_url;
+  if (tab) {
+    tab.opener = null;
+    tab.location.href = url;
+    toast("Authorize Muster in the new tab. This page updates when you are done.", "info", true);
+  } else {
+    // The browser blocked the new tab: offer a real link, which a click opens.
+    const link = el("a", { href: url, target: "_blank", rel: "noopener noreferrer", class: "btn primary", id: "connect-link" },
+      "Open the authorization page");
+    viewEl.prepend(el("div", { class: "callout callout-info", role: "status" },
+      el("strong", {}, "Authorize Muster"),
+      el("p", {}, "Your browser blocked the new tab. Open the provider's page to finish connecting:"), link));
+  }
+  const attempt = started.result.attempt;
+  for (let i = 0; i < 400; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const status = await api("connection/attempt?id=" + encodeURIComponent(attempt), undefined, true);
+    const result = status.result || {};
+    if (!status.ok || result.state !== "done") continue;
+    if (result.ok) toast(`Connected ${result.result.reference}.`, "info");
+    else toast(failMessage(result));
+    if (current === "connections") await show("connections");
+    return;
+  }
+}
+
 // Run a state-changing command after an explicit confirmation, then reload.
 async function act(question, path, body, trigger) {
   const ctx = trigger ? { node: trigger } : triggerCtx;
@@ -461,6 +500,43 @@ async function act(question, path, body, trigger) {
     return data;
   };
   return ctx ? busy(ctx.node, run, ctx.gate) : run();
+}
+
+// Create (or re-issue) a remote agent identity and show its token once.
+async function openRemoteAgentAdd(existing) {
+  const id = existing || await askPrompt("Identity id in kebab-case, for example claude-web or openclaw-sales.",
+    "", "New remote agent", "Next", { placeholder: "claude-web" });
+  if (!id) return;
+  const label = existing ? "" : await askPrompt("Optional label shown in this list.", "", "Label", "Create token");
+  if (label === null) return;
+  const body = { id: id.trim(), confirm: true };
+  if (label) body.label = label.trim();
+  if (existing) body.rotate = true;
+  const data = await api("remote-agent/add", body);
+  if (!data.ok) { toast(failMessage(data)); return; }
+  await showTokenOnce(data.result.id, data.result.token);
+  await show(current);
+  if (data.cli) showCli(data.cli);
+}
+
+function showTokenOnce(id, token) {
+  if (typeof document === "undefined" || !document.body || typeof document.body.appendChild !== "function") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const done = el("button", { type: "button", class: "btn primary", id: "token-done" }, "I copied it");
+    const dlg = el("dialog", { class: "confirm-dialog token-dialog", "aria-labelledby": "token-title" },
+      el("h2", { id: "token-title" }, `Token for ${id}`),
+      el("p", {}, "Shown once. Muster keeps only its hash. The agent sends it as an HTTP header:"),
+      commandBlock(`Authorization: Bearer ${token}`, "Copy header", "header"),
+      el("p", { class: "muted" }, `Grant it a secret with: muster secret allow <reference> --entry ${id}`),
+      el("div", { class: "actions confirm-actions" }, done));
+    done.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("close", () => { dlg.remove(); resolve(); });
+    document.body.appendChild(dlg);
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    done.focus();
+  });
 }
 
 // A labelled form control used by the inline admin forms.
@@ -485,6 +561,7 @@ const descriptions = {
   "Members & groups": "People who can read the vault, and the groups that scope access.",
   "AI providers": "Subscription sign-in status on this machine, and optional custom endpoints for agents.",
   "Secrets": "Vault entries by reference. Values stay encrypted until you reveal them.",
+  "Connections": "Accounts connected with OAuth. Muster keeps and renews the tokens; agents use them without ever seeing them.",
   "Skills": "Skills installed for your agents, their sources and update status.",
   "Effective": "The configuration each agent actually receives on this machine.",
   "Profiles & diff preview": "Agent profiles and MCP servers declared in muster.toml.",
@@ -1241,9 +1318,60 @@ const views = {
       diagnostics(members), diagnostics(groups));
   },
 
+  async connections(token) {
+    const [data, providers] = await Promise.all([api("connections"), api("connection/providers")]);
+    if (token !== undefined && token !== navToken) return;
+    showCli("muster connection list");
+    const connections = Array.isArray(data.result) ? data.result : [];
+    const catalog = Array.isArray(providers.result) ? providers.result : [];
+    const STATE = {
+      active: ["success", "Active"],
+      expiring: ["warning", "Expires soon"],
+      needs_reconnect: ["danger", "Needs reconnect"],
+      not_connected: ["", "Not connected here"],
+      unreadable: ["danger", "Unreadable"],
+    };
+    const stateCell = (c) => {
+      const [tone, label] = STATE[c.state] || ["", c.state || "unknown"];
+      return el("span", {},
+        el("span", { class: "badge " + tone, "data-state": c.state || "" }, label),
+        c.message ? el("p", { class: "muted" }, c.message) : null);
+    };
+    const connectionRows = connections.map((c) => [
+      el("code", {}, c.reference),
+      c.service || "",
+      stateCell(c),
+      timeCell(c.expires_at),
+      (c.allow || []).length ? (c.allow || []).join(", ") : el("span", { class: "muted" }, "no agent yet"),
+      el("div", { class: "actions" },
+        c.state !== "active" && c.service ? button("Reconnect", () => startConnect(c.service, c.id)) : null,
+        button("Disconnect", () => act(`Disconnect ${c.reference}? Muster revokes its access at the provider when it can and deletes the tokens.`, "connection/rm", { id: c.id }), "danger")),
+    ]);
+    const providerRows = catalog.map((p) => [
+      el("strong", {}, p.display_name),
+      p.app_configured
+        ? el("span", { class: "badge success" }, "App configured")
+        : el("span", {}, el("span", { class: "badge" }, "No app yet"),
+          el("p", { class: "muted" }, "Register an OAuth app, then pipe its client id and secret, one per line, to:"),
+          commandBlock(`muster connection app ${p.id} --value-stdin`)),
+      (p.default_scopes || []).join(" ") || el("span", { class: "muted" }, "—"),
+      el("div", { class: "actions" },
+        p.app_configured ? button("Connect", () => startConnect(p.id), "primary") : null,
+        p.setup_url ? el("a", { href: p.setup_url, target: "_blank", rel: "noopener noreferrer", class: "btn" }, "Register app") : null),
+    ]);
+    render("Connections", [],
+      el("p", {}, "Connect an account instead of pasting an API key. Muster stores the tokens encrypted on this machine, renews them, and agents use them through secret_fetch without seeing them."),
+      el("h2", {}, "Connected accounts"),
+      table(["Reference", "Service", "State", "Access token expires", "Allowed agents", ""], connectionRows,
+        emptyCard("No connections yet", "Press Connect next to a provider below.")),
+      el("h2", {}, "Providers"),
+      table(["Provider", "OAuth app", "Default scopes", ""], providerRows),
+      diagnostics(data), diagnostics(providers));
+  },
+
   async secrets(token) {
-    const [data, requests, leases] = await Promise.all([
-      api("secrets"), api("secret/requests"), api("secret/leases"),
+    const [data, requests, leases, remote] = await Promise.all([
+      api("secrets"), api("secret/requests"), api("secret/leases"), api("remote-agents"),
     ]);
     if (token !== undefined && token !== navToken) return;
     showCli("muster secret list");
@@ -1312,7 +1440,19 @@ const views = {
         (leases.result || []).map((l) => [l.reference, l.project ? `${l.agent}@${l.project}` : l.agent, timeCell(new Date(l.expires_at * 1000).toISOString()),
           button("Revoke", () => secretApproval("revoke", l.id))]),
         "No active approvals."),
-      diagnostics(data), diagnostics(requests), diagnostics(leases));
+      el("h2", { id: "remote-agents" }, "Remote agents"),
+      el("p", {}, "Agents outside this machine (Claude web, Hermes, OpenClaw) connect to `muster mcp --http` with a bearer token. "
+        + "They use secrets through secret_fetch and never receive the value. Revoking cuts the next request."),
+      el("div", { class: "actions" }, button("New remote agent", () => openRemoteAgentAdd(), "primary")),
+      table(["Identity", "Status", "Label", "Last used", ""],
+        ((remote.result && remote.result.agents) || []).map((a) => [a.id,
+          el("span", { class: "badge " + (a.status === "active" ? "success" : a.status === "revoked" ? "warning" : "") }, a.status),
+          a.label || "", a.last_used_at ? timeCell(a.last_used_at) : "never",
+          a.status === "active"
+            ? button("Revoke", () => act(`Revoke remote agent ${a.id}? Its next request is refused.`, "remote-agent/revoke", { id: a.id }), "danger")
+            : button("New token", () => openRemoteAgentAdd(a.id))]),
+        "No remote agents yet."),
+      diagnostics(data), diagnostics(requests), diagnostics(leases), diagnostics(remote));
   },
 
   async effective(token) {
@@ -1822,6 +1962,7 @@ const VIEW_CLI = {
   machines: "muster machine list",
   team: "muster member list",
   secrets: "muster secret list",
+  connections: "muster connection list",
   providers: "muster provider list",
   skills: "muster skill list",
   effective: "muster effective",

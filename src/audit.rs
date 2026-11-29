@@ -33,16 +33,41 @@ pub fn record_with_actor(
     record_event(state_dir, action, subject, Some(actor))
 }
 
+/// Append an event with extra fields (`secret.fetch`: method, host, path,
+/// status, outcome, reason). Callers never pass values or query strings.
+pub fn record_fields(
+    state_dir: &Path,
+    action: &str,
+    subject: &str,
+    actor: &str,
+    fields: serde_json::Map<String, Value>,
+) -> Result<(), MusterError> {
+    write_event(state_dir, action, subject, Some(actor), fields)
+}
+
 fn record_event(
     state_dir: &Path,
     action: &str,
     subject: &str,
     actor: Option<&str>,
 ) -> Result<(), MusterError> {
+    write_event(state_dir, action, subject, actor, serde_json::Map::new())
+}
+
+fn write_event(
+    state_dir: &Path,
+    action: &str,
+    subject: &str,
+    actor: Option<&str>,
+    fields: serde_json::Map<String, Value>,
+) -> Result<(), MusterError> {
     let at = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default();
-    let line = json!({ "at": at, "action": action, "subject": subject, "actor": actor });
+    let mut line = json!({ "at": at, "action": action, "subject": subject, "actor": actor });
+    for (key, value) in fields {
+        line[key] = value;
+    }
     let path = state_dir.join(FILE);
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", path.display()));
     crate::lock::create_private_dir(state_dir)?;

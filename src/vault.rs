@@ -643,7 +643,7 @@ pub(crate) fn decrypt_values(
     Ok(values)
 }
 
-fn encrypt(plaintext: &[u8], recipients: &[String]) -> Result<Vec<u8>, MusterError> {
+pub(crate) fn encrypt(plaintext: &[u8], recipients: &[String]) -> Result<Vec<u8>, MusterError> {
     if recipients.is_empty() {
         return Err(MusterError::Usage(
             "a secret group needs at least one recipient".into(),
@@ -672,7 +672,7 @@ fn encrypt(plaintext: &[u8], recipients: &[String]) -> Result<Vec<u8>, MusterErr
     Ok(out)
 }
 
-fn decrypt(armored: &[u8], id: &Identity) -> Result<Zeroizing<Vec<u8>>, MusterError> {
+pub(crate) fn decrypt(armored: &[u8], id: &Identity) -> Result<Zeroizing<Vec<u8>>, MusterError> {
     let decryptor =
         age::Decryptor::new(age::armor::ArmoredReader::new(armored)).map_err(crypto_err)?;
     let mut reader = decryptor

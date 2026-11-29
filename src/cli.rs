@@ -34,6 +34,16 @@ where
     let globals = globals(&matches);
     if spec.name == crate::mcp::SPEC.name {
         let p = params(spec, sub);
+        if p.get_string("http").is_some() {
+            return crate::mcp::http::serve(globals, &p);
+        }
+        let http_only = ["allow-origin", "fetch-timeout", "max-response-bytes"]
+            .into_iter()
+            .find(|flag| p.get_int(flag).is_some() || !p.get_list(flag).is_empty());
+        if let Some(flag) = http_only {
+            eprintln!("muster mcp: error[usage]: --{flag} needs --http <addr>");
+            return 2;
+        }
         let pinned = p.get_string("agent").map(str::to_owned);
         return crate::mcp::serve(globals, pinned);
     }
@@ -186,11 +196,15 @@ pub(crate) fn execute_with(
             // init never creates `state_dir` or `mutation.lock`.
             // `self update` changes no state under `state_dir`: it serializes
             // on a lock next to the executable instead (`self_update.rs`).
+            // `connection.add` takes it only to store the result, never while
+            // the person is in the browser (see `connection::finish`).
+            let deferred = spec.name == crate::commands::connection::ADD.name;
             let lock = if mutating
                 && !read_only
                 && !ctx.dry_run
                 && spec.name != "init"
                 && spec.name != crate::commands::self_update::UPDATE.name
+                && !deferred
             {
                 let wait = if spec.name == "sync" {
                     std::time::Duration::ZERO
@@ -221,7 +235,7 @@ pub(crate) fn execute_with(
                     } else {
                         match spec.scope() {
                             registry::CommandScope::Fleet => {
-                                crate::trust::guard(&mut ctx, spec.name, mutating)
+                                crate::trust::guard(&mut ctx, spec.name, mutating && !deferred)
                             }
                             registry::CommandScope::LocalAccount => Ok(()),
                         }
@@ -326,6 +340,10 @@ pub fn command() -> Command {
 /// path. `tests/test_cli_base.rs` checks every group has one.
 const GROUPS: &[(&str, &str)] = &[
     (
+        "connection",
+        "Connect accounts through OAuth so agents use them without copying API keys",
+    ),
+    (
         "cloud",
         "Link this fleet to Muster Cloud and manage the link",
     ),
@@ -352,6 +370,10 @@ const GROUPS: &[(&str, &str)] = &[
     (
         "mcp-server",
         "Manage the MCP servers rendered into every agent",
+    ),
+    (
+        "remote-agent",
+        "Issue and revoke tokens for agents that reach `muster mcp --http`",
     ),
     ("schedule", "Run `muster sync` on a timer"),
     ("self", "Update this Muster installation"),

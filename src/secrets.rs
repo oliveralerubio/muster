@@ -55,16 +55,20 @@ pub enum Scheme {
     /// `infisical://<project-id>/<environment>/[<folder>/...]<NAME>`.
     /// The environment is its slug; omitted folders select the root `/`.
     Infisical,
+    /// An OAuth connection: `oauth://<connection-id>`. Its access token
+    /// never leaves Muster; agents use it through `secret_fetch`.
+    Oauth,
 }
 
 impl Scheme {
-    pub const ALL: [Scheme; 6] = [
+    pub const ALL: [Scheme; 7] = [
         Self::Native,
         Self::Env,
         Self::Op,
         Self::Bws,
         Self::Doppler,
         Self::Infisical,
+        Self::Oauth,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -75,6 +79,7 @@ impl Scheme {
             Self::Bws => "bws",
             Self::Doppler => "doppler",
             Self::Infisical => "infisical",
+            Self::Oauth => "oauth",
         }
     }
 
@@ -87,6 +92,7 @@ impl Scheme {
             Self::Bws => "bws://<secret-id>[/<field>]",
             Self::Doppler => "doppler://<project>/<config>/<NAME>",
             Self::Infisical => "infisical://<project-id>/<environment>/[<folder>/...]<NAME>",
+            Self::Oauth => "oauth://<connection-id>",
         }
     }
 }
@@ -125,7 +131,7 @@ impl SecretRef {
             })?;
         let segments: Vec<String> = rest.split('/').map(str::to_owned).collect();
         let count_ok = match scheme {
-            Scheme::Native | Scheme::Env => true,
+            Scheme::Native | Scheme::Env | Scheme::Oauth => true,
             Scheme::Op => matches!(segments.len(), 3 | 4),
             Scheme::Bws => matches!(segments.len(), 1 | 2),
             Scheme::Doppler => segments.len() == 3,
@@ -135,6 +141,7 @@ impl SecretRef {
             && match scheme {
                 Scheme::Native => segments.len() == 2 && segments.iter().all(|s| is_name(s)),
                 Scheme::Env => segments.len() == 1 && is_env_var(&segments[0]),
+                Scheme::Oauth => segments.len() == 1 && is_name(&segments[0]),
                 // External segments become CLI arguments: no empty parts, no
                 // option-looking parts, no control characters.
                 _ => segments.iter().all(|s| {
