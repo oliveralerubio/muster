@@ -21,6 +21,8 @@ curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.
 
 The installer verifies the release tarball against `SHA256SUMS` and places `muster` in `~/.local/bin`. See [installation and pinned agent CLIs](docs/reference/installation.md) for `MUSTER_VERSION`, `MUSTER_INSTALL_DIR`, and `MUSTER_REPO` overrides, building from source with Cargo, and pinning agent CLIs in `muster.lock`.
 
+`muster self update` installs the latest release after checking its SHA-256 against the release's `SHA256SUMS`, and works while `muster` is running. `--check` only reports, and `--version <tag>` installs an exact (also older) release. `muster schedule enable --self-update` updates this machine before each scheduled sync. Muster never checks for updates on its own. See [Updating Muster](docs/guides/updating.md).
+
 ## Platforms
 
 Linux, WSL2 and macOS, on x86_64 and aarch64. Native Windows is not supported.
@@ -141,7 +143,7 @@ See the step-by-step guide in [Guía del Modo Equipo (Team Mode)](docs/guides/te
 - **Recovery key.** Generated once at `muster init`, a recipient of every group, never stored on any machine.
 - **Deny-by-default agent access.** A secret reaches an agent only if its `allow` list grants that agent; otherwise the reference is omitted from generated configs with a warning. The MCP server never reveals values unless a secret is explicitly allowed for the calling client.
 - **Localhost-only UI.** `muster ui` listens on `127.0.0.1` on a random free port and requires a one-time login token from your terminal.
-- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, explicit `muster cloud` commands and linked Cloud sync, asking a subscribed skill upstream for updates, opt-in `muster doctor --check-keys`, and approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs.
+- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, explicit `muster cloud` commands and linked Cloud sync, asking a subscribed skill upstream for updates, opt-in `muster doctor --check-keys`, approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs, and `muster self update` (run by you, or by a schedule you enabled on that machine with `--self-update`) downloading a Muster release.
 
 For threat models and outbound network audits, see [Security verification](docs/security/verification.md) and [Network use and API key checks](docs/security/network.md).
 
@@ -923,6 +925,7 @@ Changes state: yes.
 | `--interval` | `int` | no | Minutes between syncs (default 60) |
 | `--pull` | `bool` | no | Only pull from the remote during scheduled sync (no push) |
 | `--backend` | `string` | no | auto (default), systemd, launchd or manual |
+| `--self-update` | `bool` | no | Before each sync, run `muster self update` on this machine (off by default) |
 
 ### `muster schedule status`
 
@@ -1114,6 +1117,19 @@ Changes state: no.
 | `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `--stdin` | `string` | no | Secret reference to pipe to the command's stdin (e.g. native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
+
+## `self`
+
+### `muster self update`
+
+Install the latest Muster release for this machine (or the one given by --version).
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--check` | `bool` | no | Only report the current and latest version; change nothing |
+| `--version` | `string` | no | Install this exact release (e.g. 0.3.0 or v0.3.0), also to go back to an older one |
 
 ## `skill`
 
@@ -1805,7 +1821,8 @@ agent, the diagnostic code is `secret_not_allowed_for_agent`.
 
 ## Scheduled sync and adding machines
 
-- `muster schedule enable [--pull]` installs the systemd timer / launchd agent. With `--pull` the scheduled command is `sync --pull --quiet` (fetch and apply, never push). Scheduled runs never pass `--yes`, so new hooks and declared MCP servers wait for a human. `schedule status` reports `pull`.
+- `muster schedule enable [--pull]` installs the systemd timer / launchd agent. With `--pull` the scheduled command is `sync --pull --quiet` (fetch and apply, never push). Scheduled runs never pass `--yes`, so new hooks and declared MCP servers wait for a human. `schedule status` reports `pull`, `self_update` and `last_self_update`.
+- `muster self update [--check] [--version <tag>]` (CLI only, not an MCP tool or web route) installs the latest Muster release for this machine, or the exact `--version` (also older). Without `--version` it never downgrades. Result: `current`, `latest`, `target_version`, `update_available`, `updated` (false when already current, exit 0), `asset`, `sha256`, `path`, `check`, `dry_run`. Checksum mismatch exits 5; a missing build for this platform exits 4; a binary that does not start, an unwritable directory or a package-manager path (`/Cellar/`, `/homebrew/`, `/nix/store/`) fail without changing anything. `muster schedule enable --self-update` runs it before each scheduled sync on this machine; a failed update never stops the sync and is recorded in `status.self_update`. See [Updating Muster](docs/guides/updating.md).
 - `muster machine add <ssh-host> [--name N] [--role R] [--profile P] [--recovery-key-stdin]` enrolls a remote machine in one go (mutating; needs `--yes` without a terminal). It runs, over `ssh -o BatchMode=yes`: probe platform/hostname, ensure `muster` exists on the host (copied to `~/.local/bin/muster` only if OS and architecture match this machine, else it fails with an install hint), `sync --remote <origin> --pull` on the host (skipped if it already has a config repo), `enroll`, then here: pull, approve, push; finally `sync --pull` on the host.
 - Requirements: the config repo has a git remote, this machine is a fleet member (or gives the recovery key), a clean config repo, and the host has its own git access to the remote (read, plus write for the enrollment request). Muster never copies credentials, and refuses remote URLs with embedded passwords.
 - The host sync runs without `--yes`: agent installs stay pending and new hooks and declared MCP servers make it exit 2. The result then has `status: "enrolled_needs_approval"`, `applied: false` and `pending_approvals`; the human runs `muster sync` on the host. Nothing is auto-approved.
@@ -2579,6 +2596,9 @@ muster trust resign    # after an intentional hand edit of muster.toml
 Muster sends no telemetry: no analytics, crash uploads, background update
 checks, usage reports or machine identifiers to a Muster service. Story 71
 does not prohibit the network operations requested by the user below.
+Muster updates its own binary only through `muster self update` or a
+`muster schedule enable --self-update` schedule that the person on that
+machine enabled; no command checks for updates when it starts.
 
 ## Opt-in key health (story 39)
 
@@ -2634,6 +2654,7 @@ paths and related local operations:
 | `src/git.rs` (`push`, `pull`, `shallow_fetch`) | Config transport on `sync`; enrollment/approval/rejection/revocation and team changes can push to a configured remote. Skill add by URL, check and update shallow-clone/fetch explicitly configured sources through `src/skills/upstream.rs`. An enabled schedule runs sync. | User-selected Git remotes, via Git's configured transport (including HTTPS/SSH). Config repository and encrypted vault; skills use their selected upstreams. |
 | `src/installer.rs` (`fetch`) | `agents install` downloads missing/changed artifacts pinned in `muster.lock` and checks SHA-256 before installing. Dry-run may download for verification. | User-pinned HTTPS URLs via curl, including redirects. `file://` is read locally. |
 | `src/providers/cli.rs` (`Cli::run`, `bws_list`) | Optional `op`, `bws`, `doppler` and `infisical` commands resolve explicitly configured secret references; `import bws` imports secrets. Resolution can occur during plan, apply, sync, doctor or explicit secret reads. | Vendor CLIs control their own endpoints, authentication, caching and network behavior. Native and environment providers are local. |
+| `src/commands/self_update.rs` (`update`, through `src/installer.rs` `fetch_with`) | Explicit `self update` (`--check` reports only), or each scheduled run on a machine where `schedule enable --self-update` was run. Never at startup, never by default, not exposed through MCP or the web panel. | `SHA256SUMS` and the platform tarball from `https://github.com/oliveralerubio/muster/releases/` via curl, HTTPS only (also after redirects). Trust is HTTPS plus that release's `SHA256SUMS`. `MUSTER_RELEASE_BASE_URL` may point at `file://` or a numeric-loopback `http://` URL for tests; other values are rejected before curl starts. |
 | `src/doctor/api_keys.rs` (`check`) | Explicit `doctor --check-keys`, unless `--offline`. | OpenRouter key metadata, as described above; no telemetry. |
 | `src/web/mod.rs`; `src/web/assets/app.js` | `ui` binds to `127.0.0.1`; browser fetches relative `/api/` routes. `--open` launches the browser on the local URL. Routes call the same commands and may trigger the operations listed above. | Local HTTP only for the panel itself; embedded HTML, CSS and JS have no remote asset or analytics imports. |
 | `src/commands/secret.rs` (`prompt_secret_gui`, `run_with_secrets`) | `secret prompt` (and `--prompt` on `secret add`, `secret rotate`, `provider add`) opens a local graphical password dialog or binds an ephemeral `127.0.0.1:0` prompt page for a single write-only submission; `secret run` executes a user-specified command with authorized secrets injected. | Local GUI / `127.0.0.1` loopback only for secret capture; `secret run` executes the caller-supplied local command. |
@@ -2652,7 +2673,8 @@ latest release and download `SHA256SUMS` and then the platform tarball from
 GitHub (`MUSTER_REPO`/`MUSTER_VERSION` select the repository/version). On
 Linux it reads `SHA256SUMS` to choose the static `-musl` tarball when the
 release lists one, else the `-gnu` tarball. It runs only when invoked and
-installs after checking the checksum. It does not add a background updater.
+installs after checking the checksum. It does not add a background updater;
+the opt-in schedule above is the only unattended update path.
 `.github/workflows/` downloads build tools/dependencies/actions and container
 images for smoke tests, exchanges GitHub caches/artifacts, runs the secret
 scanner, publishes releases and provenance, installs each new release from
@@ -2662,6 +2684,8 @@ build/release operations, not runtime reporting from users' installations.
 
 ## Regression checks
 
+`tests/test_self_update.rs` checks that rejected release-origin overrides
+never start curl and that a failed scheduled update still lets the sync run.
 `tests/test_doctor_api_keys.rs` guards the default/offline paths against
 network requests and curl execution, tests local provider responses,
 rejected endpoint overrides, timeouts and credential redaction. These
@@ -2701,6 +2725,113 @@ encoded project paths, so skips are reported as per-reason counts only. Prompt
 text, assistant responses, tool inputs/arguments, and tool results are never
 included in stdout, stderr, or stored on disk. Source coverage is incomplete,
 so an unused suggestion is not proof that an item is safe to disable.
+
+---
+
+# docs/guides/updating.md
+
+# Updating Muster
+
+Muster updates its own binary only when you ask it to: with `muster self update`,
+or with a schedule you enable on that machine. It never checks for updates on its
+own. [ADR 0006](docs/adr/0006-self-update.md) explains why.
+
+## Commands
+
+```sh
+muster self update --check            # show the current and latest version; change nothing
+muster self update                    # install the latest release for this machine
+muster self update --version 0.3.0    # install exactly this release (v0.3.0 also works)
+```
+
+`muster self update` downloads the release's `SHA256SUMS` file, picks the tarball
+for this machine, downloads it, checks its SHA-256 against `SHA256SUMS`, unpacks
+only the `muster` file, runs `muster --version` on the new file, and then renames
+it over the running executable. The rename works while other `muster` processes
+run, such as `muster mcp` sessions held open by agents or `muster ui`. They keep
+the old version until they restart.
+
+On Linux it installs the static `-unknown-linux-musl` build when the release has
+one, and the `-unknown-linux-gnu` build otherwise. On macOS it installs the
+`-apple-darwin` build for your CPU.
+
+Two updates of the same file run one after the other. Each compares the release
+with the version installed on disk, so the second never undoes the first.
+
+Plain `muster self update` never installs a version older than the one installed.
+When you already have the latest release, it reports `updated: false` and exits 0.
+
+`--dry-run` downloads and verifies the release but does not replace anything.
+`--format json` returns `current`, `latest`, `target_version`,
+`update_available`, `updated`, `asset`, `sha256`, `path`, `check` and `dry_run`.
+
+## Going back to an older version
+
+Name the release you want:
+
+```sh
+muster self update --version 0.2.0
+```
+
+`--version` installs that exact release even when it is older. Your config repo
+and state do not change, but an older Muster may not understand settings or
+commands that a newer one added.
+
+## Where Muster refuses to update itself
+
+- The binary is in a directory you cannot write, or that has no write
+  permission set. Reinstall with `install.sh` into a directory you own
+  (`MUSTER_INSTALL_DIR`, default `~/.local/bin`), or ask whoever installed it
+  there to update it.
+- The path belongs to a package manager (it contains `/Cellar/`, `/homebrew/` or
+  `/nix/store/`). Update Muster with that package manager instead.
+
+In both cases nothing is downloaded or changed.
+
+## Unattended updates
+
+```sh
+muster schedule enable --self-update
+```
+
+This adds a self-update step to the scheduled sync on this machine (systemd user
+timer on Linux, launchd agent on macOS). Each scheduled run first runs
+`muster self update`, then starts `muster sync` as a new process, so the sync
+runs with the new binary when an update happened. A failed update (offline,
+missing release, checksum mismatch) never stops the sync.
+
+The setting lives in this machine's scheduler files only. It is not in
+`muster.toml`, so no admin can turn it on for someone else's machine, and the
+web panel cannot turn it on either. `muster schedule enable` without
+`--self-update` schedules the sync alone, as before. Run it again without the
+flag to turn self-update off.
+
+`muster schedule status` reports `self_update` (on or off) and
+`last_self_update`. `muster status` reports `self_update`. Both read the same
+record of the last real run: its time, the result (`updated`, `current` or
+`error`), the version, and the error message when it failed. `--check` and
+`--dry-run` are not recorded.
+
+## What is verified, and what is not
+
+Muster trusts the same things `install.sh` trusts: HTTPS to
+`https://github.com/oliveralerubio/muster` and the `SHA256SUMS` file published
+with that release. The checksum proves that the tarball is the one listed in
+`SHA256SUMS`. It does not prove who published the release: someone who can
+publish releases in that repository, or who controls the HTTPS connection, can
+publish a matching tarball and `SHA256SUMS`. Muster does not check signatures or
+build attestations.
+
+Running `--version` on the new binary proves that it starts on this machine and
+reports the expected version. It is not a security check.
+
+## Tests
+
+`MUSTER_RELEASE_BASE_URL` replaces the release origin for tests. It accepts a
+`file://` directory laid out like GitHub's download URLs
+(`releases/latest/download/` and `releases/download/<tag>/`) or an `http://` URL
+whose host is a numeric loopback address such as `127.0.0.1`. Muster rejects
+any other value before it starts a download.
 
 ---
 

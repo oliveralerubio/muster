@@ -3,6 +3,9 @@
 Muster sends no telemetry: no analytics, crash uploads, background update
 checks, usage reports or machine identifiers to a Muster service. Story 71
 does not prohibit the network operations requested by the user below.
+Muster updates its own binary only through `muster self update` or a
+`muster schedule enable --self-update` schedule that the person on that
+machine enabled; no command checks for updates when it starts.
 
 ## Opt-in key health (story 39)
 
@@ -58,6 +61,7 @@ paths and related local operations:
 | `src/git.rs` (`push`, `pull`, `shallow_fetch`) | Config transport on `sync`; enrollment/approval/rejection/revocation and team changes can push to a configured remote. Skill add by URL, check and update shallow-clone/fetch explicitly configured sources through `src/skills/upstream.rs`. An enabled schedule runs sync. | User-selected Git remotes, via Git's configured transport (including HTTPS/SSH). Config repository and encrypted vault; skills use their selected upstreams. |
 | `src/installer.rs` (`fetch`) | `agents install` downloads missing/changed artifacts pinned in `muster.lock` and checks SHA-256 before installing. Dry-run may download for verification. | User-pinned HTTPS URLs via curl, including redirects. `file://` is read locally. |
 | `src/providers/cli.rs` (`Cli::run`, `bws_list`) | Optional `op`, `bws`, `doppler` and `infisical` commands resolve explicitly configured secret references; `import bws` imports secrets. Resolution can occur during plan, apply, sync, doctor or explicit secret reads. | Vendor CLIs control their own endpoints, authentication, caching and network behavior. Native and environment providers are local. |
+| `src/commands/self_update.rs` (`update`, through `src/installer.rs` `fetch_with`) | Explicit `self update` (`--check` reports only), or each scheduled run on a machine where `schedule enable --self-update` was run. Never at startup, never by default, not exposed through MCP or the web panel. | `SHA256SUMS` and the platform tarball from `https://github.com/oliveralerubio/muster/releases/` via curl, HTTPS only (also after redirects). Trust is HTTPS plus that release's `SHA256SUMS`. `MUSTER_RELEASE_BASE_URL` may point at `file://` or a numeric-loopback `http://` URL for tests; other values are rejected before curl starts. |
 | `src/doctor/api_keys.rs` (`check`) | Explicit `doctor --check-keys`, unless `--offline`. | OpenRouter key metadata, as described above; no telemetry. |
 | `src/web/mod.rs`; `src/web/assets/app.js` | `ui` binds to `127.0.0.1`; browser fetches relative `/api/` routes. `--open` launches the browser on the local URL. Routes call the same commands and may trigger the operations listed above. | Local HTTP only for the panel itself; embedded HTML, CSS and JS have no remote asset or analytics imports. |
 | `src/commands/secret.rs` (`prompt_secret_gui`, `run_with_secrets`) | `secret prompt` (and `--prompt` on `secret add`, `secret rotate`, `provider add`) opens a local graphical password dialog or binds an ephemeral `127.0.0.1:0` prompt page for a single write-only submission; `secret run` executes a user-specified command with authorized secrets injected. | Local GUI / `127.0.0.1` loopback only for secret capture; `secret run` executes the caller-supplied local command. |
@@ -76,7 +80,8 @@ latest release and download `SHA256SUMS` and then the platform tarball from
 GitHub (`MUSTER_REPO`/`MUSTER_VERSION` select the repository/version). On
 Linux it reads `SHA256SUMS` to choose the static `-musl` tarball when the
 release lists one, else the `-gnu` tarball. It runs only when invoked and
-installs after checking the checksum. It does not add a background updater.
+installs after checking the checksum. It does not add a background updater;
+the opt-in schedule above is the only unattended update path.
 `.github/workflows/` downloads build tools/dependencies/actions and container
 images for smoke tests, exchanges GitHub caches/artifacts, runs the secret
 scanner, publishes releases and provenance, installs each new release from
@@ -86,6 +91,8 @@ build/release operations, not runtime reporting from users' installations.
 
 ## Regression checks
 
+`tests/test_self_update.rs` checks that rejected release-origin overrides
+never start curl and that a failed scheduled update still lets the sync run.
 `tests/test_doctor_api_keys.rs` guards the default/offline paths against
 network requests and curl execution, tests local provider responses,
 rejected endpoint overrides, timeouts and credential redaction. These

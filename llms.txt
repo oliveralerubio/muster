@@ -34,6 +34,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 ## Guides and reference
 
 - [Connect a machine to Muster Cloud](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/cloud.md): Optional hosted transport (`muster cloud` login, workspaces, link, verified sync, export, and local cleanup).
+- [Updating Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/updating.md): `muster self update` (`--check`, `--version`), the opt-in `muster schedule enable --self-update`, SHA256SUMS verification and rollback to an older release.
 - [Releasing Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/releasing.md): Automatic releases after CI on `main`, static Linux builds, and the prerelease install gate.
 - [Team mode guide](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/team-mode.md): Multi-user GitOps setup, roles (`admin`/`member`), secret groups, and quorum approvals.
 - [Installation and pinned agent CLIs](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/installation.md): Installer environment variables, Cargo builds, and `muster.lock` binary pins.
@@ -55,6 +56,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 - [ADR 0003: Toggle evaluation by layer](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0003-toggles.md): Precedence rules for `[agents.toggles]`.
 - [ADR 0004: Skill auto-update](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0004-skill-auto-update.md): Opt-in unattended updates for subscribed skills during `muster sync`.
 - [ADR 0005: Signed fleet state](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0005-signed-fleet-state.md): Ed25519 signed fleet state and quorum governance.
+- [ADR 0006: Self-update](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0006-self-update.md): Why `muster self update` is CLI-only, opt-in when scheduled, and verified against `SHA256SUMS`.
 
 ## Optional
 

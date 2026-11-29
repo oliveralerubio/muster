@@ -184,7 +184,14 @@ pub(crate) fn execute_with(
             // never clobber a live revocation stage or a half-written commit.
             // `init` acquires the lock after its preflight checks so a refused
             // init never creates `state_dir` or `mutation.lock`.
-            let lock = if mutating && !read_only && !ctx.dry_run && spec.name != "init" {
+            // `self update` changes no state under `state_dir`: it serializes
+            // on a lock next to the executable instead (`self_update.rs`).
+            let lock = if mutating
+                && !read_only
+                && !ctx.dry_run
+                && spec.name != "init"
+                && spec.name != crate::commands::self_update::UPDATE.name
+            {
                 let wait = if spec.name == "sync" {
                     std::time::Duration::ZERO
                 } else {
@@ -347,6 +354,7 @@ const GROUPS: &[(&str, &str)] = &[
         "Manage the MCP servers rendered into every agent",
     ),
     ("schedule", "Run `muster sync` on a timer"),
+    ("self", "Update this Muster installation"),
     (
         "import",
         "Import secrets, dotfiles or config from other tools",

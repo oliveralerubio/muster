@@ -198,7 +198,11 @@ const ROUTES: &[Route] = &[
     get("skills/file", "skill.file.get"),
     post("skills/file", "skill.file.set"),
     get("secret/check", "secret.check"),
-    post("schedule/enable", "schedule.enable"),
+    // Self-update is opted into from this machine's terminal only (ADR 0006).
+    Route {
+        hidden: &["self-update"],
+        ..post("schedule/enable", "schedule.enable")
+    },
     post("schedule/disable", "schedule.disable"),
     // `--project` would let the panel edit any directory's `muster.toml`;
     // the panel toggles only the shared configuration.

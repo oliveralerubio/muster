@@ -4,6 +4,7 @@ Index of documentation, references, guides, security notes, and architectural de
 
 ## Guides
 
+- [Updating Muster](guides/updating.md). `muster self update`, the opt-in scheduled update, what is verified and how to go back to an older version.
 - [Connect a machine to Muster Cloud](guides/cloud.md). Account login, linking, verified sync, export, and local cleanup on the CLI side.
 - [Releasing Muster](guides/releasing.md). How a merge to `main` becomes a tested release, and the prerelease gate before the installer serves it.
 - [Guía del Modo Equipo (Team Mode)](guides/team-mode.md). Guía paso a paso para configurar repositorios compartidos, flujos de invitación, enrolamiento de máquinas, quórum de administradores, revocación y rotación de secretos.
@@ -50,3 +51,4 @@ Index of documentation, references, guides, security notes, and architectural de
 - [ADR 0003: Toggle evaluation by layer](adr/0003-toggles.md)
 - [ADR 0004: Skill auto-update](adr/0004-skill-auto-update.md)
 - [ADR 0005: Signed fleet state](adr/0005-signed-fleet-state.md)
+- [ADR 0006: Self-update](adr/0006-self-update.md)

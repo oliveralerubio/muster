@@ -767,6 +767,7 @@ Changes state: yes.
 | `--interval` | `int` | no | Minutes between syncs (default 60) |
 | `--pull` | `bool` | no | Only pull from the remote during scheduled sync (no push) |
 | `--backend` | `string` | no | auto (default), systemd, launchd or manual |
+| `--self-update` | `bool` | no | Before each sync, run `muster self update` on this machine (off by default) |
 
 ### `muster schedule status`
 
@@ -958,6 +959,19 @@ Changes state: no.
 | `--env` | `list` | no | Environment variable binding as VAR=&lt;reference&gt; (repeatable, e.g. API_KEY=native://app/api) |
 | `--stdin` | `string` | no | Secret reference to pipe to the command's stdin (e.g. native://app/api) |
 | `<command>` | `list` | yes | Command and arguments to execute (pass after --) |
+
+## `self`
+
+### `muster self update`
+
+Install the latest Muster release for this machine (or the one given by --version).
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--check` | `bool` | no | Only report the current and latest version; change nothing |
+| `--version` | `string` | no | Install this exact release (e.g. 0.3.0 or v0.3.0), also to go back to an older one |
 
 ## `skill`
 

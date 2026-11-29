@@ -17,6 +17,8 @@ curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.
 
 The installer verifies the release tarball against `SHA256SUMS` and places `muster` in `~/.local/bin`. See [installation and pinned agent CLIs](docs/reference/installation.md) for `MUSTER_VERSION`, `MUSTER_INSTALL_DIR`, and `MUSTER_REPO` overrides, building from source with Cargo, and pinning agent CLIs in `muster.lock`.
 
+`muster self update` installs the latest release after checking its SHA-256 against the release's `SHA256SUMS`, and works while `muster` is running. `--check` only reports, and `--version <tag>` installs an exact (also older) release. `muster schedule enable --self-update` updates this machine before each scheduled sync. Muster never checks for updates on its own. See [Updating Muster](docs/guides/updating.md).
+
 ## Platforms
 
 Linux, WSL2 and macOS, on x86_64 and aarch64. Native Windows is not supported.

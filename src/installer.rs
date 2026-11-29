@@ -344,8 +344,25 @@ pub fn installed_version(
     }))
 }
 
+/// How `fetch_with` may reach a URL.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchPolicy {
+    /// Agent artifacts pinned in `muster.lock`: `https://` with redirects.
+    Pinned,
+    /// Muster releases: `https://` only, also after redirects, ignoring curlrc.
+    Release,
+    /// Test-only release origin on a numeric loopback address: plain HTTP,
+    /// no proxy, no redirects.
+    Loopback,
+}
+
 /// `file://` is read directly; `https://` goes through `curl` (exit 4 if missing).
 fn fetch(url: &str) -> Result<Vec<u8>, MusterError> {
+    fetch_with(url, FetchPolicy::Pinned)
+}
+
+/// [`fetch`] with a policy; shared with `muster self update`.
+pub(crate) fn fetch_with(url: &str, policy: FetchPolicy) -> Result<Vec<u8>, MusterError> {
     const MAX_BYTES: u64 = 512 * 1024 * 1024;
     if let Some(path) = url.strip_prefix("file://") {
         let file = std::fs::File::open(path)
@@ -361,19 +378,34 @@ fn fetch(url: &str) -> Result<Vec<u8>, MusterError> {
         }
         return Ok(bytes);
     }
-    if !url.starts_with("https://") {
+    let scheme = if policy == FetchPolicy::Loopback {
+        "http://"
+    } else {
+        "https://"
+    };
+    if !url.starts_with(scheme) {
         return Err(MusterError::Usage(format!(
-            "unsupported artifact URL {url}: use https:// or file://"
+            "unsupported artifact URL {url}: use {scheme} or file://"
         )));
     }
     let curl = crate::machine::find_executable("curl").ok_or_else(|| {
         MusterError::Unavailable(format!("downloading {url} needs `curl` on PATH"))
     })?;
-    let mut child = std::process::Command::new(curl)
+    let policy_args: &[&str] = match policy {
+        FetchPolicy::Pinned => &["--location"],
+        FetchPolicy::Release => &["--location", "--proto", "=https", "--proto-redir", "=https"],
+        FetchPolicy::Loopback => &["--proto", "=http", "--noproxy", "*"],
+    };
+    let mut command = std::process::Command::new(curl);
+    if policy != FetchPolicy::Pinned {
+        // `-q` must come first: it stops curl reading the user's ~/.curlrc.
+        command.arg("-q");
+    }
+    let mut child = command
+        .args(policy_args)
         .args([
             "--fail",
             "--silent",
-            "--location",
             "--connect-timeout",
             "10",
             "--max-time",
