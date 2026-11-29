@@ -337,8 +337,8 @@ fn probe_muster(port: u16) -> bool {
 /// Leave a one-time login for the running server and print/open its URL.
 fn hand_off(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
     let token = random_hex()?;
-    std::fs::create_dir_all(&ctx.state_dir)
-        .and_then(|()| write_private(&ctx.state_dir.join(LOGIN_FILE), &token))
+    crate::lock::create_private_dir(&ctx.state_dir)?;
+    write_private(&ctx.state_dir.join(LOGIN_FILE), &token)
         .map_err(|e| MusterError::Operational(format!("cannot hand off the login: {e}")))?;
     let url = format!("http://127.0.0.1:{port}/?token={token}");
     announce(ctx, &url, port, &token, true);

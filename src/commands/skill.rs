@@ -1243,6 +1243,7 @@ fn prepare_import(
     adapter: Option<&str>,
     dir: &Path,
     lock: &SkillsLock,
+    screen_secrets: bool,
 ) -> Result<Prepared, MusterError> {
     if dir.join(name).exists() || lock.get(name).is_some() {
         return Err(MusterError::Usage(format!("skill '{name}' already exists")));
@@ -1281,6 +1282,18 @@ fn prepare_import(
         return Err(MusterError::Usage(format!(
             "cannot import '{name}': {problem}"
         )));
+    }
+    if screen_secrets {
+        if let Some(file) = files
+            .iter()
+            .find(|(_, text)| crate::importers::agents::text_has_secret(text))
+            .map(|(file, _)| file)
+        {
+            return Err(MusterError::Usage(format!(
+                "cannot import '{name}': {file} contains what looks like a credential; \
+                 remove it and import again"
+            )));
+        }
     }
     Ok(Prepared { adapter, files })
 }
@@ -1360,7 +1373,16 @@ fn import_from(
     let mut skipped: Vec<Value> = Vec::new();
     for name in wanted {
         let places = found.remove(&name).unwrap_or_default();
-        match prepare_import(&name, places, params.get_string("adapter"), &dir, &lock) {
+        // `import agents` copies whole folders unattended: refuse credentials.
+        let screen = only.is_some();
+        match prepare_import(
+            &name,
+            places,
+            params.get_string("adapter"),
+            &dir,
+            &lock,
+            screen,
+        ) {
             Ok(p) => prepared.push((name, p)),
             Err(e) if all => {
                 ctx.diag(Diagnostic::new(

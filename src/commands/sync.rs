@@ -61,7 +61,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let _lock = if ctx.dry_run {
         None
     } else {
-        std::fs::create_dir_all(&ctx.state_dir).map_err(sync_io)?;
+        crate::lock::create_private_dir(&ctx.state_dir)?;
         let mut options = std::fs::OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]

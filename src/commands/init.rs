@@ -39,8 +39,9 @@ pub const SPEC: CommandSpec = CommandSpec {
         },
         ParamSpec {
             name: "only-detected",
-            about: "Enable only the agents installed here ([agents] enabled), so \
-                    `agents apply` does not create folders for agents you do not use",
+            about: "Enable only the agents installed here, or else the ones with \
+                    configuration here ([agents] enabled), so `agents apply` does not create \
+                    folders for agents you do not use",
             kind: ParamKind::Bool,
             required: false,
             positional: false,
@@ -74,6 +75,13 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .collect();
     let roots = Roots::from_env()?;
     let configured = crate::importers::agents::present(&roots);
+    // No CLI on PATH (a wrapper, a custom install): the agents whose
+    // configuration is here are the ones in use.
+    let enabled = if enabled.is_empty() {
+        configured.iter().map(|id| id.to_string()).collect()
+    } else {
+        enabled
+    };
     if ctx.dry_run {
         return Ok(json!({
             "dry_run": true,
@@ -161,8 +169,8 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         ctx.diag(Diagnostic::new(
             Severity::Info,
             "no_agents_detected",
-            "no installed agent was found on PATH, so [agents] enabled was left unset \
-             (every stable agent stays enabled)",
+            "no installed agent or agent configuration was found, so [agents] enabled was \
+             left unset (every stable agent stays enabled)",
         ));
     }
     let imported = if import {

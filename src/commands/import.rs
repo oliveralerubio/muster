@@ -584,7 +584,8 @@ pub(crate) fn import_agent_configs(
     // keep that access, and only that, for the references it now uses.
     let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in &mcp {
-        if entry["action"] != "add" {
+        // A server several agents share counts for each of them.
+        if entry["action"] != "add" && entry["action"] != "unchanged" {
             continue;
         }
         let (Some(name), Some(agent)) = (entry["name"].as_str(), entry["agent"].as_str()) else {
@@ -672,8 +673,9 @@ pub(crate) fn import_agent_configs(
 }
 
 /// `found` is what Muster renders from `current`: same command line and URL,
-/// and no variable `current` lacks. Values may differ because a rendered file
-/// holds resolved references, and unresolved ones are left out.
+/// and no variable `current` lacks. A rendered file holds the resolved value
+/// of a reference (or leaves it out), so a literal may stand for a declared
+/// reference; a reference must match exactly.
 fn already_managed(
     current: &crate::adapters::config::McpServer,
     found: &crate::adapters::config::McpServer,
@@ -682,7 +684,7 @@ fn already_managed(
         rendered.iter().all(|(k, v)| {
             declared
                 .get(k)
-                .is_some_and(|d| d == v || secrets::is_reference(d))
+                .is_some_and(|d| d == v || (!secrets::is_reference(v) && secrets::is_reference(d)))
         })
     };
     current.command == found.command
@@ -852,6 +854,18 @@ fn plan_instructions(
             .into_owned();
         let text = format!("{extra}\n");
         let action = match read(&overlay)? {
+            _ if overlay == path => {
+                conflict(
+                    ctx,
+                    format!(
+                        "{rel} is the shared instructions source; the instructions of {} \
+                         were not imported",
+                        found.agent
+                    ),
+                    rel.clone(),
+                );
+                "conflict"
+            }
             Some(current) if current.trim_end() == extra => "unchanged",
             Some(_) => {
                 conflict(

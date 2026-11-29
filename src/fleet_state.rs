@@ -148,8 +148,7 @@ impl TrustAnchor {
     }
 
     pub fn save(&self, state_dir: &Path) -> Result<(), MusterError> {
-        fs::create_dir_all(state_dir)
-            .map_err(|e| MusterError::Operational(format!("{}: {e}", state_dir.display())))?;
+        crate::lock::create_private_dir(state_dir)?;
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| MusterError::Operational(format!("cannot serialize trust pin: {e}")))?;
         write_atomic(&Self::path(state_dir), &bytes)

@@ -45,7 +45,7 @@ fn record_event(
     let line = json!({ "at": at, "action": action, "subject": subject, "actor": actor });
     let path = state_dir.join(FILE);
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", path.display()));
-    std::fs::create_dir_all(state_dir).map_err(io)?;
+    crate::lock::create_private_dir(state_dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]

@@ -245,7 +245,7 @@ impl StatusCache {
     pub fn save(&self, state_dir: &Path) -> Result<(), MusterError> {
         let io =
             |e: std::io::Error| MusterError::Operational(format!("{}: {e}", state_dir.display()));
-        std::fs::create_dir_all(state_dir).map_err(io)?;
+        crate::lock::create_private_dir(state_dir)?;
         let text = serde_json::to_string_pretty(self).expect("status cache serializes");
         std::fs::write(state_dir.join(STATUS_FILE), text).map_err(io)
     }

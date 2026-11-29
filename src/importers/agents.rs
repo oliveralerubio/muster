@@ -6,7 +6,7 @@
 //! `${VAR}` into `env://VAR` and drop literals under secret-looking keys or
 //! that look like tokens (see [`super::cuartel::sanitize`]). A server, hook or
 //! permission that embeds a literal token elsewhere is skipped whole. AI
-//! providers come from [`super::ai_providers::scan`], which only proposes
+//! providers come from [`super::ai_providers::detect`], which only proposes
 //! placeholder references and never reads login stores.
 
 use std::collections::BTreeMap;
@@ -54,8 +54,7 @@ struct Layout {
     /// Files holding the model and other settings.
     settings: &'static [(Base, &'static str)],
     subagents: (Base, &'static str, SubagentFormat),
-    /// Skills folder that marks the agent as present (Codex shares
-    /// `~/.agents/skills` with other tools, so it is not a sign of Codex).
+    /// Skills folder, which also marks the agent as present.
     skills: Option<(Base, &'static str)>,
 }
 
@@ -74,7 +73,7 @@ const LAYOUTS: &[Layout] = &[
         mcp: Some((Base::Home, ".codex/config.toml", McpFormat::Codex)),
         settings: &[(Base::Home, ".codex/config.toml")],
         subagents: (Base::Home, ".codex/agents", SubagentFormat::CodexToml),
-        skills: None,
+        skills: Some((Base::Home, ".agents/skills")),
     },
     Layout {
         id: "opencode",
@@ -217,22 +216,46 @@ pub fn scan(roots: &Roots, agents: &[&str]) -> Scan {
         let (base, dir, format) = layout.subagents;
         read_subagents(layout.id, &roots.base(base).join(dir), format, &mut scan);
     }
-    if agents
-        .iter()
-        .any(|a| matches!(*a, "claude" | "codex" | "opencode"))
-    {
-        match super::ai_providers::scan(roots.base(Base::Home)) {
-            Ok(found) => scan.ai_providers = found,
-            Err(e) => scan.diagnostics.push(Diagnostic::new(
-                Severity::Warning,
-                "import_unreadable",
-                format!("AI provider settings were not imported: {e}"),
-            )),
+    // Provider endpoints, only from the agents being imported and from the
+    // file each one really reads (OpenCode's honours $XDG_CONFIG_HOME).
+    for (agent, native, base, rel) in [
+        (
+            "claude",
+            ".claude/settings.json",
+            Base::Home,
+            ".claude/settings.json",
+        ),
+        (
+            "codex",
+            ".codex/config.toml",
+            Base::Home,
+            ".codex/config.toml",
+        ),
+        (
+            "opencode",
+            ".config/opencode/opencode.json",
+            Base::XdgConfig,
+            "opencode/opencode.json",
+        ),
+    ] {
+        if !agents.contains(&agent) {
+            continue;
         }
-        // Only providers of the agents being imported.
-        scan.ai_providers.retain(|id, _| {
-            !matches!(id.as_str(), "claude" | "codex" | "opencode") || agents.contains(&id.as_str())
-        });
+        let path = roots.base(base).join(rel);
+        let Some(text) = read_text(&path, &mut scan) else {
+            continue;
+        };
+        match super::ai_providers::detect(native, &text) {
+            Ok(found) => scan.ai_providers.extend(found),
+            Err(_) => scan.warn(
+                "import_unreadable",
+                format!(
+                    "{} is not valid; its AI providers were not imported",
+                    path.display()
+                ),
+                &path,
+            ),
+        }
     }
     scan
 }
@@ -336,6 +359,20 @@ fn read_instructions(roots: &Roots, layout: &Layout, scan: &mut Scan) {
     if text.trim().is_empty() {
         return;
     }
+    if text_has_secret(&text) {
+        let path = files.first().map(|(_, p, _)| p.clone()).unwrap_or_default();
+        scan.diagnostics.push(literal_dropped(
+            format!(
+                "the instructions of {} contain what looks like a credential; they were not \
+                 imported. Remove it from {} (store it with `muster secret add`) and run the \
+                 import again",
+                layout.id,
+                path.display()
+            ),
+            path.display().to_string(),
+        ));
+        return;
+    }
     scan.instructions.push(FoundInstructions {
         agent: layout.id,
         text: format!("{}\n", text.trim_end()),
@@ -379,13 +416,33 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
                 url: string(entry, "url").or_else(|| string(entry, "serverUrl")),
                 headers: string_map(entry.get("headers")),
             },
-            McpFormat::Codex => McpServer {
-                command: string(entry, "command"),
-                args: strings(entry.get("args")),
-                env: string_map(entry.get("env")),
-                url: string(entry, "url"),
-                headers: string_map(entry.get("http_headers")),
-            },
+            McpFormat::Codex => {
+                if entry.get("bearer_token_env_var").is_some() {
+                    scan.warn(
+                        "import_untranslated",
+                        format!(
+                            "Codex MCP server `{name}` sends its token from \
+                             `bearer_token_env_var`, which Muster cannot express; it was not \
+                             imported and stays as it is in {}",
+                            path.display()
+                        ),
+                        path,
+                    );
+                    continue;
+                }
+                let mut headers = string_map(entry.get("http_headers"));
+                // `env_http_headers` names the variable holding each value.
+                for (header, var) in string_map(entry.get("env_http_headers")) {
+                    headers.insert(header, format!("${{{var}}}"));
+                }
+                McpServer {
+                    command: string(entry, "command"),
+                    args: strings(entry.get("args")),
+                    env: string_map(entry.get("env")),
+                    url: string(entry, "url"),
+                    headers,
+                }
+            }
             McpFormat::OpenCode => {
                 let mut argv = strings(entry.get("command")).into_iter();
                 McpServer {
@@ -422,17 +479,45 @@ fn scrub_server(
     mut server: McpServer,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<McpServer> {
+    // A credential built around a variable (`Bearer $TOKEN`) cannot become a
+    // reference, and dropping it would break the server's authentication on
+    // the next apply: leave the server where it is. Other values keep their
+    // text as written.
+    let embedded = server
+        .env
+        .iter()
+        .map(|kv| ("env", kv))
+        .chain(server.headers.iter().map(|kv| ("headers", kv)))
+        .find(|(_, (key, value))| {
+            secret_key(key) && !is_placeholder(value) && mentions_variable(value)
+        });
+    if let Some((field, (key, _))) = embedded {
+        diagnostics.push(
+            Diagnostic::new(
+                Severity::Warning,
+                "import_untranslated",
+                format!(
+                    "MCP server `{name}` {field} `{key}` builds its value around a variable; \
+                     Muster references must be the whole value, so the server was not \
+                     imported and stays in the agent's own file"
+                ),
+            )
+            .with_path(format!("mcp.{name}.{field}.{key}")),
+        );
+        return None;
+    }
     sanitize(name, "env", &mut server.env, diagnostics);
     sanitize(name, "headers", &mut server.headers, diagnostics);
     for (field, values) in [("env", &mut server.env), ("headers", &mut server.headers)] {
         values.retain(|key, value| {
-            if !looks_like_token(value) {
+            let secret_key = !is_placeholder(value) && secret_key(key);
+            if !secret_key && !looks_like_token(value) {
                 return true;
             }
             diagnostics.push(literal_dropped(
                 format!(
-                    "MCP server `{name}` {field} `{key}` holds what looks like a token; it \
-                     was not imported. Store it with `muster secret add <group>/<name> \
+                    "MCP server `{name}` {field} `{key}` holds what looks like a credential; \
+                     it was not imported. Store it with `muster secret add <group>/<name> \
                      --value-stdin` and reference it as native://<group>/<name>"
                 ),
                 format!("mcp.{name}.{field}.{key}"),
@@ -475,10 +560,16 @@ fn secret_in_args(args: &[String]) -> bool {
             Some((flag, value)) => (flag, Some(value)),
             None => (flag, None),
         };
+        let value = inline.or_else(|| args.get(i + 1).map(String::as_str));
+        // `curl -u user:password`, `--user=user:password`.
+        if matches!(flag, "u" | "user" | "proxy-user")
+            && value.is_some_and(|v| v.contains(':') && !is_placeholder(v))
+        {
+            return true;
+        }
         if !looks_secret(&flag.replace('-', "_")) {
             return false;
         }
-        let value = inline.or_else(|| args.get(i + 1).map(String::as_str));
         value.is_some_and(|v| !v.is_empty() && !v.starts_with('-') && !is_placeholder(v))
     })
 }
@@ -499,6 +590,43 @@ fn url_has_secret(url: &str) -> bool {
                 || looks_like_token(value)
         })
     })
+}
+
+/// Header and variable names that carry credentials, `X-Api-Key` and
+/// `Cookie` included.
+fn secret_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase().replace('-', "_");
+    looks_secret(&upper) || upper.contains("COOKIE") || upper.contains("SESSION")
+}
+
+/// `$VAR` or `${VAR}` somewhere inside a longer value.
+fn mentions_variable(value: &str) -> bool {
+    value.match_indices('$').any(|(i, _)| {
+        let rest = value[i + 1..].strip_prefix('{').unwrap_or(&value[i + 1..]);
+        rest.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    })
+}
+
+/// Free text (instructions, prompts, skill files, shell commands) holding a
+/// literal credential: a known token shape, a URL with credentials, or a
+/// secret flag with its value.
+pub(crate) fn text_has_secret(text: &str) -> bool {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| {
+                !c.is_ascii_alphanumeric()
+                    && !matches!(c, '-' | '_' | '/' | ':' | '@' | '=' | '?' | '&' | '%' | '+')
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    words
+        .iter()
+        .any(|w| looks_like_token(w) || url_has_secret(w))
+        || secret_in_args(&words)
 }
 
 fn is_placeholder(value: &str) -> bool {
@@ -603,24 +731,37 @@ fn read_settings(agent: &'static str, path: &Path, scan: &mut Scan) {
                 _ => {}
             }
             if let Some(entries) = value.get("packages").and_then(Value::as_array) {
-                let mut packages = Vec::new();
-                for entry in entries {
-                    match entry.as_str() {
-                        Some(source) if !looks_like_token(source) && !url_has_secret(source) => {
-                            packages.push(source.to_string())
-                        }
-                        _ => scan.warn(
-                            "import_untranslated",
-                            "a Pi package entry is not a plain source string (or embeds a \
-                             credential); it was not imported, add it to \
-                             [agents.packages] by hand"
-                                .into(),
-                            path,
-                        ),
+                // Muster owns the whole list once declared, so one entry it
+                // cannot carry over would be lost on apply: then the list
+                // stays Pi's own. Local paths resolve against the config repo
+                // in Muster but against ~/.pi/agent in Pi.
+                let packages: Option<Vec<String>> = entries
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .as_str()
+                            .filter(|s| {
+                                !text_has_secret(s)
+                                    && !s.starts_with("./")
+                                    && !s.starts_with("../")
+                                    && !s.starts_with('/')
+                                    && !s.starts_with('~')
+                            })
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                match packages {
+                    Some(packages) if !packages.is_empty() => {
+                        scan.packages.insert(agent.into(), packages);
                     }
-                }
-                if !packages.is_empty() {
-                    scan.packages.insert(agent.into(), packages);
+                    Some(_) => {}
+                    None => scan.warn(
+                        "import_untranslated",
+                        "Pi packages include a local path, a filtered entry or a credential; \
+                         the list was not imported and stays in Pi's own settings"
+                            .into(),
+                        path,
+                    ),
                 }
             }
         }
@@ -644,7 +785,7 @@ fn read_claude_permissions(value: &Value, path: &Path, scan: &mut Scan) {
     let mut list = |key: &str| -> Vec<String> {
         let rules = strings(native.get(key));
         let before = rules.len();
-        let rules: Vec<String> = rules.into_iter().filter(|r| !looks_like_token(r)).collect();
+        let rules: Vec<String> = rules.into_iter().filter(|r| !text_has_secret(r)).collect();
         leaked |= rules.len() != before;
         rules
     };
@@ -698,7 +839,7 @@ fn read_claude_hooks(value: &Value, path: &Path, scan: &mut Scan) {
             );
             continue;
         };
-        if looks_like_token(&hook.command) {
+        if text_has_secret(&hook.command) {
             scan.diagnostics.push(literal_dropped(
                 format!(
                     "Claude Code hook `{event}` embeds what looks like a token; it was not \
@@ -765,6 +906,13 @@ fn read_subagents(agent: &'static str, dir: &Path, format: SubagentFormat, scan:
         };
         let checked = translated.and_then(|(name, text)| {
             crate::engine::parse_subagent(&name, &text).map(|_| (name, text))
+        });
+        let checked = checked.and_then(|(name, text)| {
+            if text_has_secret(&text) {
+                Err("it contains what looks like a credential; remove it and import again".into())
+            } else {
+                Ok((name, text))
+            }
         });
         match checked {
             Ok((name, text)) => scan.subagents.push(FoundSubagent {
@@ -902,6 +1050,14 @@ mod tests {
         assert!(url_has_secret("https://example.com/mcp?api_key=abc"));
         assert!(!url_has_secret("https://example.com/mcp?region=eu"));
         assert!(!url_has_secret("npm:pi-tools@1.0.0"));
+        assert!(text_has_secret("curl --user demo:pw https://x"));
+        assert!(text_has_secret("Use key sk-live-test-123456 here."));
+        assert!(text_has_secret("Call with sk-live-test-123456."));
+        assert!(text_has_secret("{\"key\": \"sk-live-test-123456\"}"));
+        assert!(!text_has_secret("Always answer in Spanish."));
+        assert!(secret_key("Cookie") && secret_key("X-Api-Key"));
+        assert!(mentions_variable("Bearer $TOKEN") && mentions_variable("Bearer ${TOKEN}"));
+        assert!(!mentions_variable("cost: $5"));
     }
 
     #[test]

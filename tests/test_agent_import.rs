@@ -226,18 +226,15 @@ fn codex_configuration_is_translated_back_to_canonical() {
     );
     assert_eq!(toml["mcp"]["docs"]["env"]["REGION"].as_str(), Some("eu"));
     assert!(toml["mcp"]["docs"]["env"].get("DOCS_TOKEN").is_none());
-    // `Bearer $VAR` is not a bare variable, so it cannot become a reference:
-    // the header is dropped with a warning, the server is kept.
-    assert_eq!(
-        toml["mcp"]["remote"]["url"].as_str(),
-        Some("https://mcp.example.com")
-    );
-    assert!(toml["mcp"]["remote"].get("headers").is_none());
+    // `Bearer $VAR` cannot become a reference: the server stays Codex's own
+    // instead of losing its authentication on the next apply.
+    assert!(toml["mcp"].get("remote").is_none());
+    assert!(codes(&envelope).contains(&"import_untranslated".to_string()));
     let dropped = codes(&envelope)
         .iter()
         .filter(|c| *c == "literal_secret_dropped")
         .count();
-    assert_eq!(dropped, 2, "{}", envelope.raw);
+    assert_eq!(dropped, 1, "{}", envelope.raw);
     let planner = read(&config.join("subagents/planner.md"));
     assert!(planner.starts_with("---\n"), "{planner}");
     assert!(planner.contains("name: planner"));
@@ -610,4 +607,223 @@ fn a_lock_that_omits_an_enabled_agent_still_warns() {
         .cloned()
         .expect("agent_unpinned");
     assert_eq!(unpinned["severity"], "warning", "{}", envelope.raw);
+}
+
+#[test]
+fn credentials_in_headers_commands_and_free_text_never_reach_git() {
+    let env = machine();
+    let home = env.path();
+    write(
+        &home.join(".claude/CLAUDE.md"),
+        &format!("Use the key {LITERAL_KEY} for the API.\n"),
+    );
+    write(
+        &home.join(".claude.json"),
+        r#"{"mcpServers": {"web": {"url": "https://mcp.example.com",
+            "headers": {"Cookie": "session=abc123", "X-Api-Key": "plain-value", "Accept": "json"}}}}"#,
+    );
+    write(
+        &home.join(".claude/settings.json"),
+        r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "curl --user demo:pw123 https://x"}]}]}}"#,
+    );
+    write(
+        &home.join(".claude/agents/leaky.md"),
+        &format!("---\nname: leaky\ndescription: Leaks\n---\n\nCall with {LITERAL_KEY}.\n"),
+    );
+    write(
+        &home.join(".claude/skills/leaky/SKILL.md"),
+        "---\nname: leaky\ndescription: Leaks\n---\n\nSee config.json.\n",
+    );
+    write(
+        &home.join(".claude/skills/leaky/config.json"),
+        &format!("{{\"key\": \"{LITERAL_KEY}\"}}\n"),
+    );
+    init(&env);
+
+    let envelope = run(&env, &["import", "agents"]);
+    assert_no_literal_key(&env, &envelope);
+    let history = git(&env, &["log", "-p", "--all"]);
+    for leaked in ["abc123", "plain-value", "pw123"] {
+        assert!(!history.contains(leaked), "{leaked} reached git");
+    }
+    let config = env.config_dir();
+    assert!(!config.join("AGENTS.md").exists());
+    assert!(!config.join("subagents/leaky.md").exists());
+    assert!(!config.join("skills/leaky").exists());
+    let toml = manifest(&env);
+    assert_eq!(
+        toml["mcp"]["web"]["headers"],
+        toml::Value::Table(toml::toml! { Accept = "json" })
+    );
+    // The native instructions were not adopted either.
+    assert!(!read(&home.join(".claude/CLAUDE.md")).contains("MUSTER MANAGED"));
+}
+
+#[test]
+fn codex_header_variables_become_references() {
+    let env = machine();
+    write(
+        &env.path().join(".codex/config.toml"),
+        "[mcp_servers.api]\nurl = \"https://api.example.com/mcp\"\n\
+         env_http_headers = { \"X-Token\" = \"API_TOKEN\" }\n\n\
+         [mcp_servers.bearer]\nurl = \"https://b.example.com/mcp\"\n\
+         bearer_token_env_var = \"B_TOKEN\"\n",
+    );
+    init(&env);
+    let envelope = run(&env, &["import", "agents"]);
+    let toml = manifest(&env);
+    assert_eq!(
+        toml["mcp"]["api"]["headers"]["X-Token"].as_str(),
+        Some("env://API_TOKEN")
+    );
+    assert!(toml["mcp"].get("bearer").is_none());
+    assert!(codes(&envelope).contains(&"import_untranslated".to_string()));
+}
+
+#[test]
+fn a_server_shared_by_two_agents_keeps_access_for_both() {
+    let env = machine();
+    let home = env.path();
+    write(
+        &home.join(".claude.json"),
+        r#"{"mcpServers": {"gh": {"command": "gh-mcp", "env": {"GH_TOKEN": "${GH_TOKEN}"}}}}"#,
+    );
+    write(
+        &home.join(".codex/config.toml"),
+        "[mcp_servers.gh]\ncommand = \"gh-mcp\"\nenv = { GH_TOKEN = \"$GH_TOKEN\" }\n",
+    );
+    init(&env);
+    run(&env, &["import", "agents"]);
+    assert_eq!(
+        manifest(&env)["secrets"]["env://GH_TOKEN"]["allow"],
+        toml::Value::Array(vec!["claude".into(), "codex".into()])
+    );
+}
+
+#[test]
+fn a_changed_reference_is_a_conflict_on_reimport() {
+    let env = machine();
+    let path = env.path().join(".claude.json");
+    write(
+        &path,
+        r#"{"mcpServers": {"api": {"command": "api-mcp", "env": {"API_KEY": "$FIRST_TOKEN"}}}}"#,
+    );
+    init(&env);
+    run(&env, &["import", "agents"]);
+    write(
+        &path,
+        r#"{"mcpServers": {"api": {"command": "api-mcp", "env": {"API_KEY": "$SECOND_TOKEN"}}}}"#,
+    );
+    let envelope = run(&env, &["import", "agents"]);
+    assert_eq!(envelope.result()["mcp"][0]["action"], "conflict");
+    assert!(codes(&envelope).contains(&"import_conflict".to_string()));
+    assert_eq!(
+        manifest(&env)["mcp"]["api"]["env"]["API_KEY"].as_str(),
+        Some("env://FIRST_TOKEN")
+    );
+}
+
+#[test]
+fn providers_follow_the_selected_agents_and_their_config_roots() {
+    let env = machine();
+    let home = env.path();
+    write(
+        &home.join(".codex/config.toml"),
+        "[model_providers.corp]\nbase_url = \"https://llm.example.com/v1\"\nenv_key = \"CORP_KEY\"\n",
+    );
+    write(
+        &home.join(".config/opencode/opencode.json"),
+        r#"{"provider": {"local": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "http://localhost:11434/v1"}}}}"#,
+    );
+    init(&env);
+    let envelope = run(&env, &["--dry-run", "import", "agents", "--agent", "codex"]);
+    let providers = envelope.result()["providers"].as_object().unwrap();
+    assert!(providers.contains_key("corp"));
+    assert!(!providers.contains_key("local"), "{providers:?}");
+
+    let envelope = run(
+        &env,
+        &["--dry-run", "import", "agents", "--agent", "opencode"],
+    );
+    assert!(envelope.result()["providers"]
+        .as_object()
+        .unwrap()
+        .contains_key("local"));
+}
+
+#[test]
+fn an_overlay_never_replaces_the_shared_instructions() {
+    let env = machine();
+    write(&env.path().join(".claude/CLAUDE.md"), "Claude text.\n");
+    write(&env.path().join(".codex/AGENTS.md"), "Codex text.\n");
+    init(&env);
+    let config = env.config_dir();
+    let mut text = read(&config.join("muster.toml"));
+    text.push_str("\n[agents.instructions]\nsource = \"AGENTS.codex.md\"\n");
+    write(&config.join("muster.toml"), &text);
+    run(&env, &["--yes", "trust", "resign"]);
+
+    let envelope = run(&env, &["import", "agents", "--no-skills"]);
+    assert_eq!(read(&config.join("AGENTS.codex.md")), "Claude text.\n");
+    assert!(codes(&envelope).contains(&"import_conflict".to_string()));
+}
+
+#[test]
+fn pi_packages_that_cannot_round_trip_stay_with_pi() {
+    let env = machine();
+    write(
+        &env.path().join(".pi/agent/settings.json"),
+        r#"{"packages": ["./local-extension", {"source": "npm:example", "skills": []}]}"#,
+    );
+    init(&env);
+    let envelope = run(&env, &["import", "agents"]);
+    assert!(codes(&envelope).contains(&"import_untranslated".to_string()));
+    let toml = manifest(&env);
+    assert!(toml.get("agents").and_then(|a| a.get("packages")).is_none());
+}
+
+#[test]
+fn shared_agent_skills_are_found_by_default() {
+    let env = machine();
+    write(
+        &env.path().join(".agents/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n\nDemo.\n",
+    );
+    init(&env);
+    let envelope = run(&env, &["import", "agents"]);
+    assert_eq!(envelope.result()["agents"], serde_json::json!(["codex"]));
+    assert!(env.config_dir().join("skills/demo/SKILL.md").is_file());
+}
+
+#[test]
+fn only_detected_falls_back_to_configured_agents() {
+    let env = machine();
+    write(&env.path().join(".claude/CLAUDE.md"), "Rules.\n");
+    let envelope = run(&env, &["--yes", "init", "--only-detected", "--import"]);
+    assert_eq!(
+        envelope.result()["enabled_agents"],
+        serde_json::json!(["claude"])
+    );
+    run(&env, &["--yes", "agents", "apply"]);
+    assert!(!env.path().join(".codex").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trust_pin_written_by_doctor_lives_in_a_private_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = machine();
+    init(&env);
+    let state = env.path().join(".local/state/muster");
+    std::fs::remove_dir_all(&state).unwrap();
+    // Not pinned and signed: the helper passes the fleet signer, so doctor
+    // records the pin it was told to expect.
+    let mut doctor = env.run(&["--format", "json", "doctor", "--offline"]);
+    doctor.env("PATH", &env.bin);
+    let (_, envelope) = support::json(doctor);
+    assert!(!codes(&envelope).contains(&"insecure_permissions".to_string()));
+    if state.exists() {
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "{}", envelope.raw);
+    }
 }
