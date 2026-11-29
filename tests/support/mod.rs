@@ -2,46 +2,88 @@
 
 use assert_cmd::Command;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use tempfile::TempDir;
 
-/// The test runner's `PATH` without the directories that hold a real agent CLI
-/// or a mise shim. Muster runs `<agent> --version` to detect agents; with the
-/// fake HOME, a developer's mise-managed agent wrappers would otherwise
-/// bootstrap a fresh mise data dir under the temp HOME on every run (hundreds
-/// of MB each, often outliving the `TempDir`), and the tests would depend on
-/// which agents the developer has installed. System directories stay so `git`
-/// and `sh` keep working. Tests that need an agent put a fake one in the bin
-/// dir.
+/// Agent CLIs Muster runs `--version` on to detect agents.
+pub fn agent_binaries() -> Vec<&'static str> {
+    muster::adapters::ADAPTERS
+        .iter()
+        .map(|adapter| adapter.binary)
+        .collect()
+}
+
+/// Fill `dest` with a symlink to the first executable of each name on `path`,
+/// skipping the agent CLIs and anything that runs mise (its shims and command
+/// wrappers are symlinks to the `mise` binary). Returns the linked names.
+pub fn link_host_tools(path: &std::ffi::OsStr, dest: &Path) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let agents = agent_binaries();
+    let mut linked = std::collections::BTreeSet::new();
+    for dir in std::env::split_paths(path) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if linked.contains(&name) || agents.contains(&name.as_str()) {
+                continue;
+            }
+            let source = entry.path();
+            let Ok(meta) = std::fs::metadata(&source) else {
+                continue;
+            };
+            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            let runs_mise = std::fs::canonicalize(&source)
+                .ok()
+                .and_then(|target| target.file_name().map(|n| n == "mise"))
+                .unwrap_or(false);
+            if runs_mise && name != "mise" {
+                continue;
+            }
+            std::os::unix::fs::symlink(&source, dest.join(&name)).expect("link host tool");
+            linked.insert(name);
+        }
+    }
+    linked.into_iter().collect()
+}
+
+/// A directory with the test runner's tools but none of its agent CLIs, to put
+/// on `PATH` after the temp bin dir. Muster runs `<agent> --version` to detect
+/// agents; with the fake HOME, a developer's mise-managed agents would
+/// otherwise bootstrap a fresh mise data dir under the temp HOME on every run
+/// (hundreds of MB, often outliving the `TempDir`), and results would depend on
+/// which agents the developer has installed. Tests that need an agent put a
+/// fake one in the bin dir. Built once per inherited `PATH` and shared by the
+/// test processes.
 pub fn host_path() -> String {
-    const SYSTEM: &[&str] = &[
-        "/bin",
-        "/sbin",
-        "/usr/bin",
-        "/usr/sbin",
-        "/usr/local/bin",
-        "/usr/local/sbin",
-    ];
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let kept: Vec<PathBuf> = std::env::split_paths(&inherited)
-        .filter(|dir| {
-            if SYSTEM.iter().any(|s| dir == std::path::Path::new(s)) {
-                return true;
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        inherited.hash(&mut hasher);
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("host-path");
+        let dir = root.join(format!("{:016x}", hasher.finish()));
+        if !dir.is_dir() {
+            std::fs::create_dir_all(&root).expect("host path root");
+            let staging = tempfile::Builder::new()
+                .prefix(".staging-")
+                .tempdir_in(&root)
+                .expect("host path staging dir");
+            link_host_tools(&inherited, staging.path());
+            // Another test process may have won the race: keep its copy.
+            if std::fs::rename(staging.path(), &dir).is_ok() {
+                std::mem::forget(staging);
             }
-            let text = dir.to_string_lossy();
-            if text.contains("/mise/shims") || text.contains("/mise/command-wrappers") {
-                return false;
-            }
-            !muster::adapters::ADAPTERS
-                .iter()
-                .any(|adapter| dir.join(adapter.binary).exists())
-        })
-        .collect();
-    std::env::join_paths(kept)
-        .expect("PATH entries stay joinable")
-        .to_string_lossy()
-        .into_owned()
+        }
+        dir
+    })
+    .display()
+    .to_string()
 }
 
 /// Isolated, simulated machine: fake HOME, XDG dirs, PATH with a bin dir.

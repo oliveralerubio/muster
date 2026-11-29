@@ -1,0 +1,63 @@
+//! The test PATH keeps the runner's tools but none of its agent CLIs.
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+fn executable(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn host_tools_skip_agents_and_mise_but_keep_their_neighbours() {
+    let root = tempfile::tempdir().unwrap();
+    // A system directory where an agent sits next to git and sh.
+    let system = root.path().join("usr-bin");
+    // A later directory: a second git (shadowed) and a mise shim for node.
+    let later = root.path().join("later");
+    let dest = root.path().join("dest");
+    for dir in [&system, &later, &dest] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for name in ["git", "sh"] {
+        executable(&system.join(name), "#!/bin/sh\n");
+    }
+    for agent in support::agent_binaries() {
+        executable(&system.join(agent), "#!/bin/sh\necho 9.9.9\n");
+        executable(&later.join(agent), "#!/bin/sh\necho 9.9.9\n");
+    }
+    executable(&later.join("git"), "#!/bin/sh\n");
+    executable(&later.join("mise"), "#!/bin/sh\n");
+    std::os::unix::fs::symlink(later.join("mise"), later.join("node")).unwrap();
+    std::fs::write(system.join("README"), "not executable").unwrap();
+
+    let path = std::env::join_paths([&system, &later]).unwrap();
+    let linked = support::link_host_tools(&path, &dest);
+
+    assert_eq!(linked, ["git", "mise", "sh"]);
+    assert_eq!(
+        std::fs::read_link(dest.join("git")).unwrap(),
+        system.join("git")
+    );
+    for agent in support::agent_binaries() {
+        assert!(
+            !dest.join(agent).exists(),
+            "{agent} leaked onto the test PATH"
+        );
+    }
+}
+
+#[test]
+fn simulated_machine_detects_no_host_agent() {
+    let env = support::MusterEnv::new();
+    let (out, envelope) = env.run_json(&["--format", "json", "--yes", "init"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(
+        envelope.result()["detected_agents"],
+        serde_json::json!([]),
+        "{}",
+        envelope.raw
+    );
+}
