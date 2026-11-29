@@ -61,9 +61,11 @@ paths and related local operations:
 | `src/doctor/api_keys.rs` (`check`) | Explicit `doctor --check-keys`, unless `--offline`. | OpenRouter key metadata, as described above; no telemetry. |
 | `src/web/mod.rs`; `src/web/assets/app.js` | `ui` binds to `127.0.0.1`; browser fetches relative `/api/` routes. `--open` launches the browser on the local URL. Routes call the same commands and may trigger the operations listed above. | Local HTTP only for the panel itself; embedded HTML, CSS and JS have no remote asset or analytics imports. |
 | `src/commands/secret.rs` (`prompt_secret_gui`, `run_with_secrets`) | `secret prompt` (and `--prompt` on `secret add`, `secret rotate`, `provider add`) opens a local graphical password dialog or binds an ephemeral `127.0.0.1:0` prompt page for a single write-only submission; `secret run` executes a user-specified command with authorized secrets injected. | Local GUI / `127.0.0.1` loopback only for secret capture; `secret run` executes the caller-supplied local command. |
+| `src/mcp/http.rs` | `mcp --http <addr>` binds the given address and serves `/mcp` and `/healthz` to callers that present a remote agent token. Runs only when started explicitly. | Inbound HTTP on the chosen address, meant to sit behind a TLS proxy. Never started by another command. |
+| `src/broker/net.rs` (`HttpTransport`) | `secret fetch` and the HTTP-only `secret_fetch` MCP tool send one request chosen by the caller, only to a destination the secret's usage rule allows, with the credential attached. Same-origin redirects only, at most five. | The rule's HTTPS hosts (ureq, DNS pinned to checked addresses, system proxies ignored). Private addresses only with `private_network = true`; metadata and link-local always refused. Response returned to the caller with the value scrubbed. |
 | `src/machine.rs`; `src/commands/init.rs`; `src/commands/schedule.rs` | Local hostname, agent `--version`, Git initialization, systemctl/launchctl activation. | No intentional outbound request; third-party executables govern their own behavior. |
 
-`src/mcp.rs` uses stdio, not a network listener. MCP callers can explicitly
+`src/mcp.rs` uses stdio, not a network listener, unless `--http` is given. MCP callers can explicitly
 opt in to the registered doctor key check. Agent MCP URLs/hooks and the
 OpenCode schema URL are written into agent configuration; Muster does not
 fetch them or execute hooks. The launchd DTD URL is a format declaration.

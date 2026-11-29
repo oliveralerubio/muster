@@ -295,6 +295,10 @@ const GROUPS: &[(&str, &str)] = &[
         "mcp-server",
         "Manage the MCP servers rendered into every agent",
     ),
+    (
+        "remote-agent",
+        "Issue and revoke tokens for agents that reach `muster mcp --http`",
+    ),
     ("schedule", "Run `muster sync` on a timer"),
     (
         "import",

@@ -1,6 +1,6 @@
 # Muster
 
-> Local-first, team-ready sync for AI coding agent configurations, Agent Skills, subagents, MCP servers, AI providers, and age-encrypted secrets across Linux, WSL2, and macOS. Single Rust binary with a scriptable CLI (`--format json`), localhost web UI (`muster ui`), and stdio MCP server (`muster mcp`).
+> Local-first, team-ready sync for AI coding agent configurations, Agent Skills, subagents, MCP servers, AI providers, and age-encrypted secrets across Linux, WSL2, and macOS. Single Rust binary with a scriptable CLI (`--format json`), localhost web UI (`muster ui`), and MCP server (`muster mcp`, over stdio or Streamable HTTP).
 
 Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skills/`, `subagents/`, `skills.lock`, `muster.lock`, and an `age`-encrypted vault) and renders native configuration files for each supported AI coding agent without overwriting unmanaged local edits. Secrets are encrypted per machine with `age`, gated deny-by-default per agent (`allow`), and leave a machine only encrypted to your own Git remote or optional Muster Cloud workspace. Muster collects no telemetry and requires no account or third-party server.
 
@@ -34,6 +34,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 ## Guides and reference
 
 - [Connect a machine to Muster Cloud](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/cloud.md): Optional hosted transport (`muster cloud` login, workspaces, link, verified sync, export, and local cleanup).
+- [Connect remote agents to a self-hosted Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/remote-agents.md): `muster mcp --http`, remote agent identities and bearer tokens, usage rules (`service` or `fetch`), `secret_fetch`, Caddy, and setup for Claude web, Hermes and OpenClaw.
 - [Team mode guide](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/team-mode.md): Multi-user GitOps setup, roles (`admin`/`member`), secret groups, and quorum approvals.
 - [Installation and pinned agent CLIs](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/installation.md): Installer environment variables, Cargo builds, and `muster.lock` binary pins.
 - [Importing what your agents already use](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/reference/import.md): `muster import agents` for existing instructions, MCP servers, models, subagents and skills.
@@ -54,6 +55,8 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 - [ADR 0003: Toggle evaluation by layer](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0003-toggles.md): Precedence rules for `[agents.toggles]`.
 - [ADR 0004: Skill auto-update](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0004-skill-auto-update.md): Opt-in unattended updates for subscribed skills during `muster sync`.
 - [ADR 0005: Signed fleet state](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0005-signed-fleet-state.md): Ed25519 signed fleet state and quorum governance.
+
+- [ADR 0006: Remote MCP server and secret_fetch](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0006-remote-mcp-and-secret-fetch.md): Streamable HTTP in both protocol eras, bearer identities, usage rules, check order, SSRF and scrubbing, pluggable stores, and rejected approaches.
 
 ## Optional
 

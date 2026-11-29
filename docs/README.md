@@ -5,6 +5,7 @@ Index of documentation, references, guides, security notes, and architectural de
 ## Guides
 
 - [Connect a machine to Muster Cloud](guides/cloud.md). Account login, linking, verified sync, export, and local cleanup on the CLI side.
+- [Connect remote agents to a self-hosted Muster](guides/remote-agents.md). `muster mcp --http`, remote agent tokens, usage rules and `secret_fetch`, with setup for Claude web, Hermes and OpenClaw.
 - [Guía del Modo Equipo (Team Mode)](guides/team-mode.md). Guía paso a paso para configurar repositorios compartidos, flujos de invitación, enrolamiento de máquinas, quórum de administradores, revocación y rotación de secretos.
 
 ## Reference
@@ -29,6 +30,7 @@ Index of documentation, references, guides, security notes, and architectural de
 ## Research
 
 - [Local session transcript investigation](research/session-transcripts.md). Observed local transcript schemas for Claude Code, Codex, OpenCode, and Antigravity.
+- [Agent credential brokers](research/agent-credential-brokers.md). How Infisical Agent Vault, Composio and Arcade attach credentials for agents, and what Muster took.
 
 ## Specifications and concepts
 
@@ -49,3 +51,4 @@ Index of documentation, references, guides, security notes, and architectural de
 - [ADR 0003: Toggle evaluation by layer](adr/0003-toggles.md)
 - [ADR 0004: Skill auto-update](adr/0004-skill-auto-update.md)
 - [ADR 0005: Signed fleet state](adr/0005-signed-fleet-state.md)
+- [ADR 0006: Remote MCP server and `secret_fetch`](adr/0006-remote-mcp-and-secret-fetch.md)
