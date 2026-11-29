@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::audit;
+use crate::commands::secret::shell_quote;
 use crate::context::Context;
 use crate::errors::MusterError;
-use crate::manifest::{Manifest, SecretApproval};
-use crate::output::Diagnostic;
+use crate::manifest::{Manifest, SecretApproval, SecretPolicy};
 
 pub const FILE: &str = "secret-leases.json";
 
@@ -163,6 +163,29 @@ impl Store {
     }
 }
 
+pub(crate) fn not_allowed(
+    reference: &str,
+    agent: &str,
+    policy: Option<&SecretPolicy>,
+) -> MusterError {
+    let allowed = policy.map_or_else(|| "none".to_owned(), SecretPolicy::allowed_text);
+    let mut command = format!(
+        "muster secret allow {} --entry {}",
+        shell_quote(reference),
+        shell_quote(agent)
+    );
+    for entry in policy.into_iter().flat_map(SecretPolicy::allow_list) {
+        command.push_str(&format!(" --entry {}", shell_quote(entry)));
+    }
+    MusterError::Security(format!(
+        "{reference} is not allowed for {agent}; allowed: {allowed}"
+    ))
+    .with_diagnostic(
+        "secret_not_allowed_for_agent",
+        Some(format!("Ask the user to run `{command}`.")),
+    )
+}
+
 /// Returns the held lock for lease-protected reveals, preventing a revoke from
 /// completing between the lease check and the audited delivery of the value.
 pub fn authorize(
@@ -189,12 +212,7 @@ pub(crate) fn authorize_many<'a>(
     for reference in references {
         let policy = manifest.secrets.get(reference);
         let Some(policy) = policy.filter(|p| p.allows(agent, project)) else {
-            let allowed = policy.map_or_else(|| "none".to_owned(), |p| p.allowed_text());
-            ctx.diag(Diagnostic::error(
-                "secret_not_allowed_for_agent",
-                format!("{reference} is not allowed for {caller}; allowed: {allowed}"),
-            ));
-            return Err(MusterError::Security("secret not allowed for agent".into()));
+            return Err(not_allowed(reference, &caller, policy));
         };
         if policy.approval == SecretApproval::Each {
             protected.push(reference);
@@ -211,8 +229,9 @@ pub(crate) fn authorize_many<'a>(
                 && l.project.as_deref() == project
                 && l.expires_at > now()
         }) {
-            request_approval(ctx, &mut store, reference, agent, project, &caller)?;
-            return Err(MusterError::Security("secret_approval_required".into()));
+            return Err(request_approval(
+                ctx, &mut store, reference, agent, project, &caller,
+            )?);
         }
     }
     Ok(Some(store))
@@ -225,7 +244,7 @@ fn request_approval(
     agent: &str,
     project: Option<&str>,
     caller: &str,
-) -> Result<(), MusterError> {
+) -> Result<MusterError, MusterError> {
     let pending =
         store.data.requests.iter().find(|r| {
             r.reference == reference && r.agent == agent && r.project.as_deref() == project
@@ -253,12 +272,11 @@ fn request_approval(
         }
         request_id
     };
-    ctx.diag(
-        Diagnostic::error(
-            "secret_approval_required",
-            format!("human approval required for {caller} to use {reference}"),
-        )
-        .with_suggestion(format!("muster secret approve {request_id}")),
-    );
-    Ok(())
+    Ok(MusterError::Security(format!(
+        "human approval required for {caller} to use {reference}"
+    ))
+    .with_diagnostic(
+        "secret_approval_required",
+        Some(format!("muster secret approve {request_id}")),
+    ))
 }

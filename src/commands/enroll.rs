@@ -28,7 +28,18 @@ pub const SPEC: CommandSpec = CommandSpec {
 };
 
 fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
-    let name = match params.get_string("name") {
+    let result = request(ctx, params.get_string("name"))?;
+    let has_remote = git::has_remote(&ctx.config_dir);
+    Ok(super::text::human(ctx, result, |r| {
+        super::text::enroll(r, has_remote)
+    }))
+}
+
+/// Creates (or keeps) this machine's enrollment request as `name` (default:
+/// the hostname), commits it and publishes it to the remote. Shared by
+/// `enroll` and `join`; returns the JSON result.
+pub(crate) fn request(ctx: &mut Context, name: Option<&str>) -> Result<Value, MusterError> {
+    let name = match name {
         Some(n) => machine::validate_name(n)?,
         None => machine::default_name(),
     };

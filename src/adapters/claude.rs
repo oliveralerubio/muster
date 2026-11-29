@@ -15,8 +15,8 @@ use serde_json::{Map, Value};
 
 use super::{
     child_object, json_object, json_text, markdown_block, pascal_case, push_skills,
-    push_subagents_raw, render_stdio, resolve_mcp_map, transport, Adapter, Base, Capability,
-    Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
+    push_subagents_raw, render_json_mcp, Adapter, Base, Capability, Current, Desired, FileFormat,
+    ManagedFile, RenderPlan, RenderedFile, Scope, SHARED_PROJECT_MCP,
 };
 use crate::errors::MusterError;
 
@@ -35,7 +35,7 @@ const SETTINGS: ManagedFile = ManagedFile {
 const MCP: ManagedFile = ManagedFile {
     base: Base::Home,
     path: ".claude.json",
-    project: Some(".mcp.json"),
+    project: Some(SHARED_PROJECT_MCP),
     scope: Scope::User,
     format: FileFormat::Json,
     purpose: "User-scoped MCP servers",
@@ -103,10 +103,10 @@ pub static ADAPTER: Adapter = Adapter {
 
 fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result<(), MusterError> {
     render_settings(desired, current.get(SETTINGS.path), plan)?;
-    render_mcp(desired, current.get(MCP.path), plan)?;
+    render_json_mcp(&ADAPTER, &MCP, Some("http"), desired, current, plan)?;
     render_instructions(desired, current, plan);
     push_skills(desired, Base::Home, SKILLS_DIR, SKILLS_DIR, plan);
-    push_subagents_raw(desired, Base::Home, AGENTS_DIR, AGENTS_DIR, plan);
+    push_subagents_raw(desired, Base::Home, AGENTS_DIR, AGENTS_DIR, ".md", plan);
     Ok(())
 }
 
@@ -207,56 +207,6 @@ fn render_settings(
 
     plan.files.push(RenderedFile {
         file: &SETTINGS,
-        contents: json_text(object),
-    });
-    Ok(())
-}
-
-fn render_mcp(
-    desired: &Desired,
-    current: Option<&String>,
-    plan: &mut RenderPlan,
-) -> Result<(), MusterError> {
-    let mut object = json_object(current, MCP.path)?;
-    let servers = child_object(&mut object, "mcpServers");
-
-    for (name, server) in desired.mcp {
-        let mut entry = Map::new();
-        match transport(name, server)? {
-            Transport::Stdio { command } => {
-                let super::StdioCommand { command, args, env } =
-                    render_stdio(name, server, command, desired, &ADAPTER, plan);
-                entry.insert("command".into(), Value::String(command.to_string()));
-                if !args.is_empty() {
-                    let args: Vec<Value> = args.iter().cloned().map(Value::String).collect();
-                    entry.insert("args".into(), Value::Array(args));
-                }
-                if !env.is_empty() {
-                    let map: Map<String, Value> = env
-                        .into_iter()
-                        .map(|(k, v)| (k, Value::String(v)))
-                        .collect();
-                    entry.insert("env".into(), Value::Object(map));
-                }
-            }
-            Transport::Remote { url } => {
-                entry.insert("type".into(), Value::String("http".into()));
-                entry.insert("url".into(), Value::String(url.to_string()));
-                let headers = resolve_mcp_map(&server.headers, desired, &ADAPTER, name, plan);
-                if !headers.is_empty() {
-                    let map: Map<String, Value> = headers
-                        .into_iter()
-                        .map(|(k, v)| (k, Value::String(v)))
-                        .collect();
-                    entry.insert("headers".into(), Value::Object(map));
-                }
-            }
-        }
-        servers.insert(name.clone(), Value::Object(entry));
-    }
-
-    plan.files.push(RenderedFile {
-        file: &MCP,
         contents: json_text(object),
     });
     Ok(())

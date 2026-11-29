@@ -72,15 +72,18 @@ Enroll a second machine via SSH in one command:
 ```sh
 muster machine add <ssh-host> [--name <alias>] [--profile <profile>]
 ```
-Or from the second machine directly:
+Or from the second machine directly, over your own Git remote:
 ```sh
-muster sync --remote <git-url> --pull
-muster enroll
-# Approve on an existing admin machine:
+# On an enrolled machine: prints the exact join command with the fleet signer
+muster trust show
+# On the new machine: pull and pin the fleet, then publish the enrollment request
+muster join <git-url> --name <machine-name> --expect-signer SHA256:<fingerprint>
+# Back on the enrolled machine (pulls the request from the remote itself):
 muster approve <machine-name>
 # Pull & apply on the new machine:
 muster sync
 ```
+`muster join` is the same as `muster sync --remote <git-url> --pull` followed by `muster enroll`.
 Scheduled background sync (`systemd` user timer on Linux/WSL2, `launchd` on macOS):
 ```sh
 muster schedule enable [--pull]

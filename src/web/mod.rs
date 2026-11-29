@@ -510,6 +510,13 @@ impl Ui {
     }
 
     fn api(&mut self, name: &str, post: bool, body: Map<String, Value>) -> Reply {
+        if name == "onboarding" {
+            return if !post {
+                self.onboarding()
+            } else {
+                Reply::error(405, "wrong method for /api/onboarding")
+            };
+        }
         if name == "secret/reveal" && post {
             return self.reveal(body);
         }
@@ -595,6 +602,92 @@ impl Ui {
             vec![err.to_diagnostic()],
             cli,
             status,
+        )
+    }
+
+    /// Read-only onboarding metadata that works before and after `muster init`.
+    /// Never exposes private keys, recovery keys, or embedded remote credentials.
+    fn onboarding(&self) -> Reply {
+        let manifest_path = self.config_dir.join(crate::manifest::FILE_NAME);
+        let initialized = manifest_path.is_file();
+        let config_path = self.config_dir.display().to_string();
+        let schedule_enabled = crate::commands::schedule::is_enabled();
+
+        if !initialized {
+            return envelope(
+                "onboarding",
+                true,
+                json!({
+                    "initialized": false,
+                    "config_path": config_path,
+                    "has_remote": false,
+                    "remote_url": Value::Null,
+                    "signer_fingerprint": Value::Null,
+                    "machine_count": 0,
+                    "team_mode": false,
+                    "has_synced": false,
+                    "schedule_enabled": schedule_enabled,
+                    "unmanaged_skills_count": 0,
+                    "has_agent_config": false,
+                }),
+                Vec::new(),
+                "muster init",
+                200,
+            );
+        }
+
+        let remote_url = crate::git::remote_url(&self.config_dir)
+            .ok()
+            .map(|u| scrub_remote_url(&u))
+            .filter(|u| !u.is_empty());
+        let has_remote = remote_url.is_some();
+        let signer_fingerprint = crate::fleet_state::FleetState::load(&self.config_dir)
+            .ok()
+            .flatten()
+            .map(|state| crate::signing::fingerprint(&state.payload.signer));
+        let has_synced = sync_status_succeeded(&self.state_dir)
+            || crate::engine::generations(&self.state_dir).is_ok_and(|g| !g.is_empty());
+
+        let (machine_count, team_mode, unmanaged_skills_count, has_agent_config) =
+            match crate::manifest::Manifest::load(&self.config_dir) {
+                Ok(manifest) => {
+                    let (has_managed_skills, unmanaged_count) =
+                        crate::commands::skill::onboarding_skill_stats(
+                            &self.config_dir,
+                            &self.state_dir,
+                            &manifest,
+                        );
+                    let has_agent_config =
+                        has_managed_skills || has_agent_config(&self.config_dir, &manifest);
+                    (
+                        manifest.machines.len(),
+                        !manifest.members.is_empty(),
+                        unmanaged_count,
+                        has_agent_config,
+                    )
+                }
+                Err(_) => (0, false, 0, false),
+            };
+
+        envelope(
+            "onboarding",
+            true,
+            json!({
+                "initialized": true,
+                "config_path": config_path,
+                "has_remote": has_remote,
+                "remote_url": remote_url,
+                "signer_fingerprint": signer_fingerprint,
+                "machine_count": machine_count,
+                "team_mode": team_mode,
+                "has_synced": has_synced,
+                "schedule_enabled": schedule_enabled,
+                "unmanaged_skills_count": unmanaged_skills_count,
+                "has_agent_config": has_agent_config,
+            }),
+            Vec::new(),
+            "muster status",
+            200,
         )
     }
 
@@ -1017,9 +1110,157 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
+fn has_agent_config(config_dir: &Path, manifest: &crate::manifest::Manifest) -> bool {
+    if !manifest.mcp.is_empty()
+        || !manifest.ai_providers.is_empty()
+        || !manifest.profiles.is_empty()
+    {
+        return true;
+    }
+    let instructions_source = manifest
+        .agents
+        .as_ref()
+        .and_then(|a| a.instructions.as_ref())
+        .map(|i| i.source.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::adapters::config::DEFAULT_INSTRUCTIONS_SOURCE);
+    if config_dir.join(instructions_source).is_file() {
+        return true;
+    }
+    manifest.agents.as_ref().is_some_and(|a| {
+        !a.models.is_empty()
+            || !a.packages.is_empty()
+            || !a.ai_providers.is_empty()
+            || !a.settings.is_empty()
+            || !a.hooks.is_empty()
+            || a.permissions.is_some()
+            || a.subagents.is_some()
+            || a.skills
+                .as_ref()
+                .is_some_and(|s| !s.remote.is_empty() || !s.customize.is_empty())
+    })
+}
+
+fn sync_status_succeeded(state_dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(state_dir.join("sync-status.json")) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("result").and_then(Value::as_str).map(str::to_owned))
+        .is_some_and(|r| r == "ok")
+}
+
+/// Remove embedded credentials (passwords, tokens, query params) from a Git
+/// remote URL before exposing it to the UI.
+///
+/// Handles Git remote-helper prefixes (`<helper>::<url>`) and all `scheme://`
+/// URLs. SCP-like remotes (`[user@]host:path`) have no password syntax in Git
+/// (everything after the first `:` is the repository path) and are kept intact.
+fn scrub_remote_url(raw: &str) -> String {
+    let url = raw.trim();
+    // Git remote-helper syntax: `<helper>::<inner>` (e.g. `https::https://...`).
+    if let Some((helper, inner)) = url.split_once("::") {
+        if !helper.is_empty() && !helper.contains('/') && !helper.contains("://") {
+            return format!("{helper}::{}", scrub_remote_url(inner));
+        }
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(split_at);
+        let is_file = scheme.eq_ignore_ascii_case("file");
+        let is_ssh = scheme.eq_ignore_ascii_case("ssh")
+            || scheme.eq_ignore_ascii_case("git+ssh")
+            || scheme.eq_ignore_ascii_case("ssh+git");
+        // Drop query and fragment parameters on network remotes so `?token=...` never leaks.
+        let clean_tail = if is_file {
+            tail
+        } else {
+            tail.split(['?', '#']).next().unwrap_or("")
+        };
+        if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+            if is_ssh {
+                if let Some((user, _pass)) = userinfo.split_once(':') {
+                    return if user.is_empty() {
+                        format!("{scheme}://{hostport}{clean_tail}")
+                    } else {
+                        format!("{scheme}://{user}@{hostport}{clean_tail}")
+                    };
+                }
+                return format!("{scheme}://{userinfo}@{hostport}{clean_tail}");
+            }
+            // For HTTP(S), FTP(S), and all other non-SSH schemes, drop userinfo completely
+            // so PAT-as-username (`https://ghp_xxx@...`) or FTP credentials never leak.
+            return format!("{scheme}://{hostport}{clean_tail}");
+        }
+        return format!("{scheme}://{authority}{clean_tail}");
+    }
+    url.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_remote_url_strips_embedded_credentials() {
+        assert_eq!(
+            scrub_remote_url("https://user:s3cr3t@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("https://ghp_secretToken123@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("https://user:p@ss:word@github.com:443/org/repo.git?token=abc"),
+            "https://github.com:443/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("https::https://user:pass@github.com/org/repo.git?token=secret"),
+            "https::https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ftp://secret_user@files.example.com/fleet.git?auth=1"),
+            "ftp://files.example.com/fleet.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh://git:pass:word@example.com/org/repo.git"),
+            "ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh://git@example.com/org/repo.git"),
+            "ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git+ssh://git@example.com/org/repo.git"),
+            "git+ssh://git@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh+git://git@example.invalid/org/repo.git"),
+            "ssh+git://git@example.invalid/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("ssh+git://git:p@ss:word@example.invalid/org/repo.git?x=1"),
+            "ssh+git://git@example.invalid/org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git@github.com:org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            scrub_remote_url("git@example.invalid:repo@release.git"),
+            "git@example.invalid:repo@release.git"
+        );
+        assert_eq!(
+            scrub_remote_url("example.invalid:repo@release:tag.git"),
+            "example.invalid:repo@release:tag.git"
+        );
+        assert_eq!(
+            scrub_remote_url("/tmp/fleet-remote.git"),
+            "/tmp/fleet-remote.git"
+        );
+    }
 
     #[test]
     fn percent_decoding_handles_escapes_and_stray_percent() {

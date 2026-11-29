@@ -69,6 +69,9 @@ pub fn run(
                 .into(),
         ));
     }
+    if fix {
+        engine::recover(ctx)?;
+    }
     let mut checkup = examine(ctx);
     let mut fixes: Vec<Value> = checkup
         .repairs
@@ -394,11 +397,26 @@ fn check_config(ctx: &Context, initialized: bool) -> (Check, Option<Manifest>) {
             format!("no Muster configuration at {}", path.display()),
         )
         .with_path(path.display().to_string())
-        .with_suggestion("run `muster init` (new fleet) or `muster sync --remote <url> --pull` then `muster enroll` (join an existing fleet)");
+        .with_suggestion(
+            "run `muster init` (new fleet) or `muster join <url>` (join an existing fleet)",
+        );
         return (Check::new("config", vec![diag]), None);
     }
     match Manifest::load(&ctx.config_dir) {
-        Ok(manifest) => (Check::new("config", Vec::new()), Some(manifest)),
+        Ok(manifest) => {
+            let diagnostics = (!manifest.registers_builtin_mcp())
+                .then(|| {
+                    Diagnostic::new(
+                        Severity::Info,
+                        "mcp_builtin_not_registered",
+                        "Muster's built-in MCP server is disabled",
+                    )
+                    .with_suggestion("muster mcp-server builtin --on")
+                })
+                .into_iter()
+                .collect();
+            (Check::new("config", diagnostics), Some(manifest))
+        }
         Err(e) => {
             let diag = Diagnostic::error("config_invalid", e.to_string())
                 .with_path(path.display().to_string())
@@ -428,13 +446,31 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
             Diagnostic::error("identity_missing", "this machine has no identity")
                 .with_path(identity.display().to_string())
                 .with_suggestion(
-                    "run `muster init` (new fleet) or `muster sync --remote <url> --pull` then `muster enroll` (join an existing fleet)",
+                    "run `muster init` (new fleet) or `muster join <url>` (join an existing fleet)",
                 ),
         );
     }
     let leases = ctx.state_dir.join(crate::secret_leases::FILE);
     if leases.is_file() {
         expect_mode(&leases, 0o600, &mut diags, repairs);
+    }
+    let recovery_key = ctx.state_dir.join(crate::commands::init::RECOVERY_KEY_FILE);
+    if let Ok(meta) = recovery_key.symlink_metadata() {
+        if meta.file_type().is_file() {
+            expect_mode(&recovery_key, 0o600, &mut diags, repairs);
+        }
+        diags.push(
+            Diagnostic::new(
+                Severity::Warning,
+                "recovery_key_on_disk",
+                format!(
+                    "recovery key is still on disk at {}",
+                    recovery_key.display()
+                ),
+            )
+            .with_path(recovery_key.display().to_string())
+            .with_suggestion(crate::commands::init::RECOVERY_KEY_MOVE_SUGGESTION),
+        );
     }
     match crate::secret_leases::Store::open(&ctx.state_dir) {
         Ok(store) if !store.data.requests.is_empty() => diags.push(

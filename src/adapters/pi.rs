@@ -144,7 +144,14 @@ fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result
         });
     }
     push_skills(desired, Base::Home, ".pi/agent/skills", ".pi/skills", plan);
-    push_subagents_raw(desired, Base::Home, ".pi/agent/agents", ".pi/agents", plan);
+    push_subagents_raw(
+        desired,
+        Base::Home,
+        ".pi/agent/agents",
+        ".pi/agents",
+        ".md",
+        plan,
+    );
     Ok(())
 }
 

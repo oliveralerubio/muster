@@ -42,6 +42,8 @@ fn healthy_machine() -> MusterEnv {
     env.fake_exe("opencode", "echo '0.5.0'");
     env.fake_exe("agy", "echo 'agy 1.3.0'");
     env.fake_exe("pi", "echo '1.5.0'");
+    env.fake_exe("cursor", "echo '2026.11.22'");
+    env.fake_exe("copilot", "echo 'GitHub Copilot CLI 1.0.117'");
     env.run_isolated(&["--format", "json", "--yes", "init"])
         .assert()
         .code(0);

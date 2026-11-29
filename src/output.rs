@@ -128,6 +128,46 @@ pub fn render(envelope: &Envelope, format: Format, quiet: bool) {
                         );
                     }
                 }
+            } else if envelope.command == "skill.add"
+                && envelope.result["skills"].as_array().is_some_and(|skills| {
+                    skills.first().is_some_and(|item| {
+                        item.as_object()
+                            .is_some_and(|obj| obj.contains_key("description"))
+                    })
+                })
+            {
+                let source = envelope.result["source"].as_str().unwrap_or_default();
+                let path = envelope.result["path"].as_str().unwrap_or(".");
+                let commit = envelope.result["commit"].as_str().unwrap_or_default();
+                let short_commit = &commit[..commit.len().min(7)];
+                let _ = writeln!(
+                    stdout,
+                    "Source: {source} (path: {path}, commit: {short_commit})"
+                );
+                if let Some(skills) = envelope.result["skills"].as_array() {
+                    for item in skills {
+                        let name = item["name"].as_str().unwrap_or_default();
+                        let version = item["version"]
+                            .as_str()
+                            .map(|v| format!(" ({v})"))
+                            .unwrap_or_default();
+                        let desc = item["description"]
+                            .as_str()
+                            .map(|d| format!(" - {d}"))
+                            .unwrap_or_default();
+                        let dep = item["deprecated"]
+                            .as_str()
+                            .map(|r| {
+                                if r.is_empty() {
+                                    " [deprecated]".to_string()
+                                } else {
+                                    format!(" [deprecated: {r}]")
+                                }
+                            })
+                            .unwrap_or_default();
+                        let _ = writeln!(stdout, "  {name}{version}{desc}{dep}");
+                    }
+                }
             } else if envelope.command == "secret.run" && envelope.result["stdout"].is_string() {
                 if let Some(out) = envelope.result["stdout"].as_str() {
                     let _ = write!(stdout, "{out}");

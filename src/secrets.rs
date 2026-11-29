@@ -236,6 +236,7 @@ pub fn is_reference(value: &str) -> bool {
 pub struct SecretAccess {
     policies: std::collections::BTreeMap<String, crate::manifest::SecretPolicy>,
     project: Option<String>,
+    shared_mcp_readers: Vec<&'static str>,
 }
 
 impl SecretAccess {
@@ -243,7 +244,11 @@ impl SecretAccess {
         policies: std::collections::BTreeMap<String, crate::manifest::SecretPolicy>,
         project: Option<String>,
     ) -> Self {
-        Self { policies, project }
+        Self {
+            policies,
+            project,
+            shared_mcp_readers: Vec::new(),
+        }
     }
 
     pub(crate) fn project(&self) -> Option<&str> {
@@ -265,6 +270,17 @@ impl SecretAccess {
         self.policies
             .get(reference)
             .is_some_and(|p| p.allows(agent, self.project.as_deref()))
+    }
+
+    pub(crate) fn with_shared_mcp_readers(mut self, readers: Vec<&'static str>) -> Self {
+        self.shared_mcp_readers = readers;
+        self
+    }
+
+    pub(crate) fn mcp_denied_agent<'a>(&self, agent: &'a str, reference: &str) -> Option<&'a str> {
+        std::iter::once(agent)
+            .chain(self.shared_mcp_readers.iter().copied())
+            .find(|reader| !self.allows(reader, reference))
     }
 
     /// The allow entries of `reference` for messages (`none` when empty).

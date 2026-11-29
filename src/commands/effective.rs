@@ -30,7 +30,7 @@ pub const SPEC: CommandSpec = CommandSpec {
 fn effective(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     // The skills domain owns the skill views; the engine adds the effective
     // state on top of them.
-    let skill_listing = (crate::commands::skill::LIST.handler)(ctx, &Params::default())?;
+    let skill_listing = crate::commands::skill::listing(ctx)?;
     let project = match crate::commands::plan::target(params)? {
         crate::engine::Target::Project(dir) => Some(dir),
         crate::engine::Target::Global => None,
