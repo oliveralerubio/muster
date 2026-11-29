@@ -50,9 +50,6 @@ fn extra_forms(material: &str) -> Vec<String> {
         base64(bytes, STD, false),
         base64(bytes, URL, true),
         base64(bytes, URL, false),
-        // `scrub_secrets` covers percent-encoding with uppercase hex; an
-        // upstream may echo it with lowercase hex, which decodes the same.
-        percent_lower(bytes),
     ];
     // Inside a longer base64 blob the material can start at any of three
     // byte offsets; the characters that depend only on it are stable.
@@ -72,16 +69,62 @@ fn extra_forms(material: &str) -> Vec<String> {
     forms
 }
 
-fn percent_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+/// Percent-encoding of `bytes` (uppercase hex; matched in any hex case).
+fn percent(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
     for &b in bytes {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
+            out.push(b);
         } else {
-            out.push_str(&format!("%{b:02x}"));
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
         }
     }
     out
+}
+
+/// Does `needle` (a percent form) start `hay`, with the two hex digits after
+/// each `%` compared in any case? `%2f`, `%2F` and `%2f%3D` decode the same.
+fn percent_match(hay: &[u8], needle: &[u8]) -> bool {
+    if hay.len() < needle.len() {
+        return false;
+    }
+    let mut hex = 0;
+    for (h, n) in hay.iter().zip(needle) {
+        let same = if hex > 0 {
+            hex -= 1;
+            h.eq_ignore_ascii_case(n)
+        } else {
+            h == n
+        };
+        if !same {
+            return false;
+        }
+        if *n == b'%' {
+            hex = 2;
+        }
+    }
+    true
+}
+
+/// Replace every occurrence of a percent form, in any hex case.
+fn replace_percent(hay: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+    if needle.is_empty() || !needle.contains(&b'%') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hay.len());
+    let mut i = 0;
+    let mut hit = false;
+    while i < hay.len() {
+        if percent_match(&hay[i..], needle) {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+            hit = true;
+        } else {
+            out.push(hay[i]);
+            i += 1;
+        }
+    }
+    hit.then_some(out)
 }
 
 /// Scrubs text and bytes for one fetch.
@@ -89,16 +132,21 @@ pub struct Scrubber {
     secrets: BTreeMap<String, SecretValue>,
     replacement: String,
     extra: Vec<String>,
+    /// Percent forms, matched with the hex digits in any case.
+    percent: Vec<Vec<u8>>,
 }
 
 impl Scrubber {
     /// `materials` are the strings actually sent (the header value, the
     /// Basic auth pair), each removed in its own forms too.
     pub fn new(reference: &str, value: &SecretValue, materials: &[String]) -> Self {
-        let mut extra: Vec<String> = std::iter::once(value.expose().to_owned())
+        let all: Vec<String> = std::iter::once(value.expose().to_owned())
             .chain(materials.iter().cloned())
-            .flat_map(|m| extra_forms(&m))
             .collect();
+        let mut extra: Vec<String> = all.iter().flat_map(|m| extra_forms(m)).collect();
+        let mut percent: Vec<Vec<u8>> = all.iter().map(|m| percent(m.as_bytes())).collect();
+        percent.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        percent.dedup();
         // Longest first, so a form is never left half-replaced by a shorter one.
         extra.sort_by_key(|f| std::cmp::Reverse(f.len()));
         extra.dedup();
@@ -106,6 +154,7 @@ impl Scrubber {
             secrets: BTreeMap::from([(reference.to_owned(), value.clone())]),
             replacement: format!("<redacted:{reference}>"),
             extra,
+            percent,
         }
     }
 
@@ -115,6 +164,14 @@ impl Scrubber {
         for form in &self.extra {
             if out.contains(form.as_str()) {
                 out = out.replace(form.as_str(), &self.replacement);
+                redacted = true;
+            }
+        }
+        for form in &self.percent {
+            // The needle is ASCII, so only ASCII spans are replaced and the
+            // text stays valid UTF-8.
+            if let Some(next) = replace_percent(out.as_bytes(), form, self.replacement.as_bytes()) {
+                out = String::from_utf8(next).expect("ASCII-only replacement");
                 redacted = true;
             }
         }
@@ -151,6 +208,12 @@ impl Scrubber {
                 redacted = true;
             }
         }
+        for form in &self.percent {
+            if let Some(next) = replace_percent(&out, form, self.replacement.as_bytes()) {
+                out = next;
+                redacted = true;
+            }
+        }
         (out, redacted)
     }
 }
@@ -177,10 +240,22 @@ mod tests {
     fn removes_percent_encoding_in_either_hex_case() {
         let value = SecretValue::new("demo/key+FAKE=".into());
         let scrub = Scrubber::new("native://a/b", &value, &[]);
-        for echoed in ["demo%2Fkey%2BFAKE%3D", "demo%2fkey%2bFAKE%3d"] {
+        for echoed in [
+            "demo%2Fkey%2BFAKE%3D",
+            "demo%2fkey%2bFAKE%3d",
+            "demo%2fkey%2BFAKE%3d",
+        ] {
             let (out, redacted) = scrub.text(&format!("q={echoed}&x=1"));
             assert!(redacted, "{echoed}: {out}");
             assert_eq!(out, "q=<redacted:native://a/b>&x=1");
+            let (bytes, hit) = scrub.bytes(format!("\u{0}\u{ff}{echoed}").as_bytes());
+            assert!(
+                hit && !String::from_utf8_lossy(&bytes).contains("FAKE"),
+                "{echoed}"
+            );
         }
+        // Values outside percent-encoding still have to match exactly.
+        let (out, _) = scrub.text("DEMO%2Fkey%2BFAKE%3D");
+        assert_eq!(out, "DEMO%2Fkey%2BFAKE%3D");
     }
 }
