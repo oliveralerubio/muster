@@ -1,5 +1,5 @@
 use crate::output::Diagnostic;
-use crate::providers::ProviderError;
+use crate::providers::{ProviderError, ProviderErrorKind};
 
 /// Every failure a command can report. The variant decides the exit code.
 #[derive(Debug, thiserror::Error)]
@@ -31,9 +31,41 @@ pub enum MusterError {
     /// A typed secret-provider failure; its kind decides code and exit code.
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    #[error("{source}")]
+    Reported {
+        source: Box<Self>,
+        code: &'static str,
+        suggestion: Option<String>,
+    },
 }
 
 impl MusterError {
+    pub(crate) fn with_diagnostic(self, code: &'static str, suggestion: Option<String>) -> Self {
+        Self::Reported {
+            source: Box::new(self),
+            code,
+            suggestion,
+        }
+    }
+
+    pub(crate) fn map_source(self, map: impl FnOnce(Self) -> Self) -> Self {
+        match self {
+            Self::Reported {
+                source,
+                code,
+                suggestion,
+            } => source.map_source(map).with_diagnostic(code, suggestion),
+            other => map(other),
+        }
+    }
+
+    pub(crate) fn unreported(&self) -> &Self {
+        match self {
+            Self::Reported { source, .. } => source.unreported(),
+            other => other,
+        }
+    }
+
     /// Exit code from the spec table.
     pub fn exit_code(&self) -> i32 {
         match self {
@@ -46,6 +78,7 @@ impl MusterError {
             Self::RateLimited(_) => 1,
             Self::Interrupted => 130,
             Self::Provider(e) => e.exit_code(),
+            Self::Reported { source, .. } => source.exit_code(),
         }
     }
 
@@ -61,15 +94,30 @@ impl MusterError {
             Self::RateLimited(_) => "cloud_rate_limited",
             Self::Interrupted => "interrupted",
             Self::Provider(e) => e.code(),
+            Self::Reported { code, .. } => code,
         }
     }
 
     pub fn to_diagnostic(&self) -> Diagnostic {
+        if let Self::Reported {
+            source,
+            code,
+            suggestion,
+        } = self
+        {
+            let mut diagnostic = source.to_diagnostic();
+            diagnostic.code = (*code).into();
+            diagnostic.suggestion = suggestion.clone();
+            return diagnostic;
+        }
         let diag = Diagnostic::error(self.code(), self.to_string());
         match self {
             Self::InvalidConfig {
                 path: Some(path), ..
             } => diag.with_path(path.clone()),
+            Self::Provider(error) if error.kind == ProviderErrorKind::NotFound => {
+                diag.with_suggestion("muster secret list")
+            }
             _ => diag,
         }
     }

@@ -38,6 +38,7 @@ use crate::manifest::{self, Manifest};
 use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::secrets::{self, SecretValue};
+use store::recovery::{Applying, Effect, Staged};
 use store::{Approved, Record, State};
 
 /// Where the rendered files go.
@@ -187,7 +188,19 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     } else {
         Vec::new()
     };
+    let roots = Roots::from_env()?;
+    let base = store::latest(&ctx.state_dir)?;
+    let key = options.target.key();
+    let empty = BTreeMap::new();
+    let records = base.as_ref().map_or(&empty, |(_, s)| &s.files);
+    let ours = |path: &Path| {
+        records
+            .get(&path.display().to_string())
+            .filter(|r| r.target == key)
+    };
     let instructions = read_instructions(ctx, &merged)?;
+    // A declared source that is missing keeps what it installed last time.
+    let keep_instructions = instructions.is_none() && merged.instructions_path()?.1;
     let source = merged.instructions_path()?.0;
     if let Some(dir) = source.parent() {
         if let Ok(entries) = std::fs::read_dir(dir) {
@@ -212,8 +225,20 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
-    let (skills, skipped_skills) = read_skills(ctx, &merged, &options.target)?;
-    let (subagents, skipped_subagents) = read_subagents(ctx, &merged)?;
+    let installed = installed_items(records, &key, &options.target, &roots, Kind::Skill);
+    let (skills, skipped_skills) = read_skills(ctx, &merged, &options.target, &installed)?;
+    let (subagents, mut skipped_subagents, subagents_missing) = read_subagents(ctx, &merged)?;
+    if subagents_missing {
+        skipped_subagents.extend(installed_items(
+            records,
+            &key,
+            &options.target,
+            &roots,
+            Kind::Subagent,
+        ));
+        skipped_subagents.sort();
+        skipped_subagents.dedup();
+    }
     let mut disabled = Vec::new();
     let known: BTreeSet<(&str, &str)> = skills
         .keys()
@@ -298,17 +323,6 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         subagents: &subagents,
     };
 
-    let roots = Roots::from_env()?;
-    let base = store::latest(&ctx.state_dir)?;
-    let key = options.target.key();
-    let empty = BTreeMap::new();
-    let records = base.as_ref().map_or(&empty, |(_, s)| &s.files);
-    let ours = |path: &Path| {
-        records
-            .get(&path.display().to_string())
-            .filter(|r| r.target == key)
-    };
-
     // Render only a sentinel file for skipped skills to discover their adapter-
     // specific directories. Keep all previous files there, including files no
     // longer present in the unverified source, and retain their ownership.
@@ -330,11 +344,12 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let mut protected = BTreeSet::new();
     let mut visited = BTreeSet::new();
     if !skipped.is_empty() {
-        for adapter in selected
-            .iter()
-            .copied()
-            .chain(records.values().filter_map(|r| adapters::find(&r.agent)))
-        {
+        for adapter in selected.iter().copied().chain(
+            records
+                .values()
+                .filter(|r| r.target == key)
+                .filter_map(|r| adapters::find(&r.agent)),
+        ) {
             if !visited.insert(adapter.id) {
                 continue;
             }
@@ -404,11 +419,12 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             ..desired
         };
         let mut visited = BTreeSet::new();
-        for adapter in selected
-            .iter()
-            .copied()
-            .chain(records.values().filter_map(|r| adapters::find(&r.agent)))
-        {
+        for adapter in selected.iter().copied().chain(
+            records
+                .values()
+                .filter(|r| r.target == key)
+                .filter_map(|r| adapters::find(&r.agent)),
+        ) {
             if !visited.insert(adapter.id) {
                 continue;
             }
@@ -447,6 +463,46 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
+    // Instruction files of a declared but missing source: the files (and the
+    // managed blocks in them) that Muster installed stay exactly as they are.
+    // An agent with `skip_instructions` still drops them as before.
+    let mut frozen = BTreeSet::new();
+    if keep_instructions {
+        let no_skills = adapters::Skills::new();
+        let no_subagents = adapters::Subagents::new();
+        let bare = Desired {
+            instructions: None,
+            skills: &no_skills,
+            subagents: &no_subagents,
+            ..desired
+        };
+        let probe = Desired {
+            instructions: Some(""),
+            ..bare
+        };
+        for adapter in &selected {
+            if skips_instructions(&merged, &options.target, adapter.id) {
+                continue;
+            }
+            let (Ok(with), Ok(without)) = (
+                adapter.render(&probe, &Current::new()),
+                adapter.render(&bare, &Current::new()),
+            ) else {
+                continue;
+            };
+            for file in with.files {
+                if without.files.iter().any(|f| f.file.path == file.file.path) {
+                    continue;
+                }
+                if let Some(path) = roots.locate(file.file, &options.target) {
+                    if ours(&path).is_some() {
+                        frozen.insert(path);
+                    }
+                }
+            }
+        }
+        protected.extend(frozen.iter().cloned());
+    }
     let preserve = |path: &Path| protected.iter().any(|dir| path.starts_with(dir));
     let shared_mcp_access = (shared_readers.len() > 1).then(|| {
         access
@@ -457,12 +513,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let mut agents = BTreeMap::new();
     for adapter in &selected {
         let ctx_target = &options.target;
-        let skip_instructions = matches!(ctx_target, Target::Global)
-            && merged
-                .agents
-                .skip_instructions
-                .as_ref()
-                .is_some_and(|ids| ids.iter().any(|id| id == adapter.id));
+        let skip_instructions = skips_instructions(&merged, ctx_target, adapter.id);
         let overlay_path = merged
             .instructions_path()?
             .0
@@ -529,7 +580,14 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             },
             subagents: &agent_subagents,
             skills: &agent_skills,
-            instructions: if skip_instructions {
+            // An overlay alone must not replace kept instructions.
+            instructions: if skip_instructions
+                || adapter
+                    .files
+                    .iter()
+                    .filter_map(|f| roots.locate(f, ctx_target))
+                    .any(|path| frozen.contains(&path))
+            {
                 None
             } else {
                 combined.as_deref()
@@ -541,7 +599,9 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             &agent_desired,
             &roots,
             ctx_target,
-            &ours,
+            // Kept instruction files look unowned here, so they get no
+            // entry: their bytes and records stay untouched.
+            &|path: &Path| ours(path).filter(|_| !frozen.contains(path)),
             &entries,
             if project_overlay && !adapter.shared_project_instructions {
                 overlay.as_deref()
@@ -1239,6 +1299,15 @@ impl Plan {
     }
 }
 
+/// Finish an interrupted application before planning another mutation. Callers
+/// hold the mutation lock. Read-only commands leave recovery for a later sync.
+pub(crate) fn recover(ctx: &Context) -> Result<(), MusterError> {
+    if !ctx.dry_run {
+        store::recovery::recover(&ctx.state_dir)?;
+    }
+    Ok(())
+}
+
 /// Apply a plan: approvals, backups, atomic writes, ownership records and a
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
@@ -1255,10 +1324,13 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             .iter()
             .map(|a| format!("{} `{}` ({})", a.kind.replace('_', " "), a.name, a.detail))
             .collect();
-        ctx.confirm(&format!(
-            "Install new or changed code that runs on this machine: {}",
-            list.join(", ")
-        ))?;
+        ctx.confirm_approval(
+            &format!(
+                "Install new or changed code that runs on this machine: {}",
+                list.join(", ")
+            ),
+            "Ask the user to run `muster sync` in a terminal or approve in `muster ui`.",
+        )?;
     }
 
     if unattended {
@@ -1318,20 +1390,38 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         Target::Project(dir) => Some(dir.as_path()),
         Target::Global => None,
     };
-    let mut pending = store::begin(&ctx.state_dir)?;
+    let mut pending = Applying::begin(&ctx.state_dir, &key, &plan.approved)?;
     let mut failed: BTreeSet<&'static str> = BTreeSet::new();
-    for entry in &plan.entries {
+    for (index, entry) in plan.entries.iter().enumerate() {
+        let path = entry.path.to_string_lossy();
+        let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
+            if record != base_state.files.get(path.as_ref()) {
+                let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
+                change.ready()?;
+                change.complete()?;
+            }
             continue;
         }
         if entry.agents.iter().any(|a| failed.contains(a)) {
             restore_record(&mut next, &base_state, entry);
             continue;
         }
+        let mut staged = None;
         let result = (|| {
-            if let Some(before) = &entry.before {
-                pending.backup(&entry.path, before)?;
-            }
+            check_symlinks(&entry.path, confine)?;
+            let effect = if entry.after.is_some() {
+                Effect::replace(&entry.path)?
+            } else {
+                Effect::remove(&entry.path)?
+            };
+            let change = staged.insert(pending.stage(
+                index,
+                &entry.path,
+                effect,
+                record,
+                entry.before.as_deref(),
+            )?);
             match &entry.after {
                 Some(after) => write_file_with_permissions(
                     &entry.path,
@@ -1344,8 +1434,10 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                         .as_ref()
                         .filter(|mode| mode.changed && entry.before == entry.after)
                         .map(|mode| mode.permissions.clone()),
+                    Some(change),
                 ),
                 None => {
+                    change.ready()?;
                     std::fs::remove_file(&entry.path).map_err(|e| io_error(&entry.path, e))?;
                     // Whole files (skills) leave no empty skill directories.
                     if entry.format == FileFormat::Text {
@@ -1355,6 +1447,13 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                 }
             }
         })();
+        if let Some(change) = staged {
+            if result.is_ok() {
+                change.complete()?;
+            } else {
+                change.cancel(confine)?;
+            }
+        }
         match result {
             Ok(Written::ReplacedSymlink { target }) => {
                 ctx.diag(
@@ -1381,7 +1480,8 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             }
         }
     }
-    let generation = pending.commit("sync", None, &next)?;
+    interrupt_sync("before-commit");
+    let generation = pending.commit(&next)?;
     ctx.progress(&format!("Applied generation {generation}"));
     Ok(plan.to_json(false, true, Some(generation)))
 }
@@ -1418,6 +1518,14 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
     };
 }
 
+fn interrupt_sync(point: &str) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref() == Some(std::ffi::OsStr::new(point)) {
+        std::process::exit(86);
+    }
+    let _ = point;
+}
+
 /// Metadata of every generation (for history views); no file contents.
 pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterError> {
     store::summaries(state_dir)
@@ -1427,6 +1535,7 @@ pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterErro
 /// generation. Files Muster created after `n` are removed; files it only
 /// adopted later are left as they are.
 pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
+    recover(ctx)?;
     let wanted = store::load(&ctx.state_dir, n)?;
     let note = "Rollback restores managed files; agent binaries are not downgraded.";
     ctx.diag(Diagnostic::new(
@@ -1561,7 +1670,7 @@ fn shared_project_mcp_readers(enabled: &[&Adapter], selected: &[&Adapter]) -> Ve
 
 fn single_adapter(id: &str) -> Result<&'static Adapter, MusterError> {
     let adapter = adapters::find(id).ok_or_else(|| {
-        MusterError::Usage(format!(
+        adapters::unknown_agent_error(format!(
             "unknown agent `{id}`; run `muster agents` to list adapters"
         ))
     })?;
@@ -1777,8 +1886,86 @@ fn resolve_secrets(
     resolved
 }
 
+/// Whether `skip_instructions` turns instructions off for this agent here.
+fn skips_instructions(merged: &layer::Merged, target: &Target, agent: &str) -> bool {
+    matches!(target, Target::Global)
+        && merged
+            .agents
+            .skip_instructions
+            .as_ref()
+            .is_some_and(|ids| ids.iter().any(|id| id == agent))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Skill,
+    Subagent,
+}
+
+/// Names of the skills or subagents Muster installed for `target` last time,
+/// from the owned files under each agent's skills or subagents directory: a
+/// skill is the first directory below it, a subagent the stem of a file
+/// directly inside it.
+fn installed_items(
+    records: &BTreeMap<String, Record>,
+    key: &str,
+    target: &Target,
+    roots: &Roots,
+    kind: Kind,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (path, record) in records {
+        if record.target != key {
+            continue;
+        }
+        let Some(adapter) = adapters::find(&record.agent) else {
+            continue;
+        };
+        let context = adapter.context_roots;
+        let dir = match (target, kind) {
+            (Target::Global, Kind::Skill) => Some(roots.base(context.base).join(context.skills)),
+            (Target::Global, Kind::Subagent) => context
+                .subagents
+                .map(|dir| roots.base(context.base).join(dir)),
+            (Target::Project(project), Kind::Skill) => Some(project.join(context.project_skills)),
+            (Target::Project(project), Kind::Subagent) => {
+                context.project_subagents.map(|dir| project.join(dir))
+            }
+        };
+        let Some(relative) = dir.and_then(|dir| Path::new(path).strip_prefix(dir).ok()) else {
+            continue;
+        };
+        let parts: Vec<_> = relative.components().collect();
+        let name = match (kind, parts.as_slice()) {
+            (Kind::Skill, [name, rest @ ..]) if !rest.is_empty() => {
+                let name = name.as_os_str().to_str();
+                // A built-in's own copy is not an installed own skill.
+                let file = rest
+                    .iter()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let builtin = name.is_some_and(|name| {
+                    crate::skills::builtin::builtin_skills()
+                        .get(name)
+                        .and_then(|files| files.get(&file))
+                        == Some(&record.contents)
+                });
+                name.filter(|_| !builtin)
+            }
+            (Kind::Subagent, [_]) => relative.file_stem().and_then(|s| s.to_str()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            names.insert(name.to_string());
+        }
+    }
+    names
+}
+
 /// Canonical AGENTS.md text. A declared but missing source is a warning
-/// (instructions are skipped); an absent default source is silent.
+/// (the instructions installed last time are kept); an absent default
+/// source is silent.
 fn read_instructions(
     ctx: &mut Context,
     merged: &layer::Merged,
@@ -1793,7 +1980,7 @@ fn read_instructions(
                         Severity::Warning,
                         "instructions_missing",
                         format!(
-                            "instructions source {} does not exist; instructions were not written",
+                            "instructions source {} does not exist; the installed instructions were kept unchanged",
                             path.display()
                         ),
                     )
@@ -1849,8 +2036,9 @@ fn read_skills(
     ctx: &mut Context,
     merged: &layer::Merged,
     target: &Target,
+    installed: &BTreeSet<String>,
 ) -> Result<(adapters::Skills, Vec<String>), MusterError> {
-    let (mut skills, skipped) = read_user_skills(ctx, merged)?;
+    let (mut skills, skipped) = read_user_skills(ctx, merged, installed)?;
     if matches!(target, Target::Global) {
         // Built-ins are trusted (embedded); a user skill of the same name wins.
         for (name, files) in crate::skills::builtin::builtin_skills() {
@@ -1878,9 +2066,12 @@ pub fn stitch_skill_append(base: &str, append: &str) -> String {
     }
 }
 
+/// `installed`: skill names Muster installed for this target last time; when
+/// the declared folder is missing, the own (pinned) ones among them are kept.
 fn read_user_skills(
     ctx: &mut Context,
     merged: &layer::Merged,
+    installed: &BTreeSet<String>,
 ) -> Result<(adapters::Skills, Vec<String>), MusterError> {
     let mut skills = adapters::Skills::new();
     let mut skipped = Vec::new();
@@ -1896,12 +2087,21 @@ fn read_user_skills(
                     Severity::Warning,
                     "skills_missing",
                     format!(
-                        "skills source {} does not exist; skills were not installed",
+                        "skills source {} does not exist; the installed skills were kept unchanged",
                         dir.display()
                     ),
                 )
                 .with_path(dir.display().to_string()),
             );
+            // Every installed own skill has a pin: keep each one as if it
+            // were unreadable, so a built-in of the same name cannot replace it.
+            skipped.extend(
+                lock.skills
+                    .iter()
+                    .filter(|entry| installed.contains(&entry.name))
+                    .map(|entry| entry.name.clone()),
+            );
+            skipped.sort();
             return Ok((skills, skipped));
         }
         Err(e) => return Err(io_error(&dir, e)),
@@ -1985,14 +2185,15 @@ fn read_optional(path: &Path) -> Result<Option<String>, MusterError> {
 
 /// Every declared subagent under `[agents.subagents] source`: one Markdown
 /// file per subagent (`<name>.md`), validated frontmatter, keyed by file stem.
+/// The flag is true when the declared directory does not exist.
 fn read_subagents(
     ctx: &mut Context,
     merged: &layer::Merged,
-) -> Result<(adapters::Subagents, Vec<String>), MusterError> {
+) -> Result<(adapters::Subagents, Vec<String>, bool), MusterError> {
     let mut subagents = adapters::Subagents::new();
     let mut skipped = Vec::new();
     let Some(dir) = merged.subagents_path()? else {
-        return Ok((subagents, skipped));
+        return Ok((subagents, skipped, false));
     };
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -2002,13 +2203,13 @@ fn read_subagents(
                     Severity::Warning,
                     "subagents_missing",
                     format!(
-                        "subagents source {} does not exist; subagents were not installed",
+                        "subagents source {} does not exist; the installed subagents were kept unchanged",
                         dir.display()
                     ),
                 )
                 .with_path(dir.display().to_string()),
             );
-            return Ok((subagents, skipped));
+            return Ok((subagents, skipped, true));
         }
         Err(e) => return Err(io_error(&dir, e)),
     };
@@ -2043,7 +2244,7 @@ fn read_subagents(
             subagents.insert(name, subagent);
         }
     }
-    Ok((subagents, skipped))
+    Ok((subagents, skipped, false))
 }
 
 /// Parse and validate one canonical subagent file; `None` (with a
@@ -2369,7 +2570,7 @@ fn write_file(
     executable: bool,
     confine: Option<&Path>,
 ) -> Result<Written, MusterError> {
-    write_file_with_permissions(path, contents, private, executable, confine, None)
+    write_file_with_permissions(path, contents, private, executable, confine, None, None)
 }
 
 fn write_file_with_permissions(
@@ -2379,6 +2580,7 @@ fn write_file_with_permissions(
     executable: bool,
     confine: Option<&Path>,
     permissions: Option<std::fs::Permissions>,
+    staged: Option<&Staged>,
 ) -> Result<Written, MusterError> {
     check_symlinks(path, confine)?;
     let symlink_target = std::fs::symlink_metadata(path)
@@ -2389,10 +2591,15 @@ fn write_file_with_permissions(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".muster-tmp.{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = if let Some(temporary) = staged.and_then(Staged::temporary) {
+        temporary.to_path_buf()
+    } else {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".muster-tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        tmp
+    };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2442,10 +2649,19 @@ fn write_file_with_permissions(
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode | exec))
             .map_err(|e| io_error(&tmp, e))?;
     }
+    if let Some(change) = staged {
+        change.ready()?;
+        interrupt_sync("before-file-rename");
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+        if staged.is_none() {
+            let _ = std::fs::remove_file(&tmp);
+        }
         io_error(path, e)
     })?;
+    if staged.is_some() {
+        interrupt_sync("after-file-rename");
+    }
     Ok(match symlink_target {
         Some(target) => Written::ReplacedSymlink { target },
         None => Written::File,

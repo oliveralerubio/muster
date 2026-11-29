@@ -146,6 +146,11 @@ fn enrolled(ctx: &Context) -> bool {
 /// The lock file remains in place: unlinking it would allow a second inode
 /// to be locked while a waiting process still owns the first one.
 fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    // A merge, rebase or cherry-pick the user left unfinished in the config
+    // repo (or an index with conflicts) stops the sync before it commits,
+    // changes the remote, pulls, pushes or applies anything: committing would
+    // conclude the operation and applying would install conflicted files.
+    git::ensure_no_pending_operation(&ctx.config_dir)?;
     // A machine with no config yet can join a fleet with `--remote <url> --pull`:
     // it only fetches the repo. Nothing is applied until it is enrolled, since
     // it cannot read the fleet's secrets before that.
@@ -205,6 +210,7 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     } else {
         None
     };
+    engine::recover(ctx)?;
     let plan = engine::plan(
         ctx,
         &Options {

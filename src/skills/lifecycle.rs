@@ -9,17 +9,19 @@
 //! rules live here and nowhere else.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::errors::MusterError;
 use crate::manifest::{Manifest, SkillRemote};
 
 use super::lock::{LockEntry, SkillsLock};
 use super::upstream::{
-    classify, CachedStatus, Checkout, SkillStatus, StatusCache, Upstream, UpstreamFetcher,
+    classify, single_skill_parent, CachedStatus, Checkout, SkillStatus, StatusCache, Upstream,
+    UpstreamFetcher,
 };
 use super::{
     contained, content_hash, parse_frontmatter, read_skill_files, validate_skill_name, write_skill,
+    FrontmatterMetadata,
 };
 
 /// One skill as fetched from its upstream source.
@@ -27,6 +29,7 @@ use super::{
 pub struct UpstreamSkill {
     pub files: BTreeMap<String, String>,
     pub hash: String,
+    pub description: Option<String>,
     pub version: Option<String>,
     pub deprecated: Option<String>,
 }
@@ -41,22 +44,77 @@ impl UpstreamSkill {
     }
 }
 
-/// Read skill `name` from `checkout`. `Ok(None)` when upstream no longer has it
-/// (no `SKILL.md`).
+fn resolve_upstream_skill(
+    checkout: &Checkout,
+    remote: &SkillRemote,
+    name: &str,
+) -> Result<Option<(PathBuf, FrontmatterMetadata)>, MusterError> {
+    let root = checkout.contained_skills_root(remote)?;
+    let valid_single_component = !name.is_empty()
+        && !name.contains(['/', '\\'])
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if !valid_single_component {
+        return Ok(None);
+    }
+
+    if single_skill_parent(remote.path.as_deref()).is_some() {
+        // Single-skill source (`SKILL.md` or `<dir>/SKILL.md`): never fall back
+        // to or switch to a `<name>/SKILL.md` child directory.
+        let root_md = root.join("SKILL.md");
+        if std::fs::symlink_metadata(&root_md).is_ok_and(|m| m.file_type().is_file()) {
+            if let Ok(skill_md) = std::fs::read_to_string(&root_md) {
+                if let Some(meta) = parse_frontmatter(&skill_md) {
+                    if meta.name.as_deref() == Some(name) && validate_skill_name(name).is_ok() {
+                        return Ok(Some((root, meta)));
+                    }
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    let child_dir = root.join(name);
+    if std::fs::symlink_metadata(&child_dir).is_ok_and(|m| m.file_type().is_dir())
+        && std::fs::symlink_metadata(child_dir.join("SKILL.md"))
+            .is_ok_and(|m| m.file_type().is_file())
+    {
+        if let Ok(skill_md) = std::fs::read_to_string(child_dir.join("SKILL.md")) {
+            let meta = parse_frontmatter(&skill_md).unwrap_or_default();
+            return Ok(Some((child_dir, meta)));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Read only `SKILL.md` frontmatter metadata for `name` from `checkout`,
+/// without reading companion files (so binary assets never fail `--list`).
+pub fn read_upstream_metadata(
+    checkout: &Checkout,
+    remote: &SkillRemote,
+    name: &str,
+) -> Result<Option<FrontmatterMetadata>, MusterError> {
+    Ok(resolve_upstream_skill(checkout, remote, name)?.map(|(_, meta)| meta))
+}
+
+/// Read skill `name` from `checkout`. Supports both standard `<root>/<name>/SKILL.md`
+/// layouts and single-skill repositories marked with `path = "SKILL.md"` (or
+/// `"<dir>/SKILL.md"`). Returns `Ok(None)` when upstream no longer has it.
 pub fn read_upstream(
     checkout: &Checkout,
     remote: &SkillRemote,
     name: &str,
 ) -> Result<Option<UpstreamSkill>, MusterError> {
-    let dir = checkout.contained_skills_root(remote)?.join(name);
-    let Ok(skill_md) = std::fs::read_to_string(dir.join("SKILL.md")) else {
+    let Some((dir, meta)) = resolve_upstream_skill(checkout, remote, name)? else {
         return Ok(None);
     };
-    let meta = parse_frontmatter(&skill_md).unwrap_or_default();
     let files = read_skill_files(&dir)?;
     Ok(Some(UpstreamSkill {
         hash: content_hash(&files),
         files,
+        description: meta.description,
         version: meta.version,
         deprecated: meta.deprecated,
     }))

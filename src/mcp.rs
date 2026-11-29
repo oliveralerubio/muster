@@ -19,9 +19,9 @@ use crate::cli;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
 use crate::manifest::Manifest;
-use crate::output::{self, Envelope};
+use crate::output::{self, Envelope, Format};
 use crate::registry::{self, CommandSpec, ParamKind, ParamSpec, Params};
-use crate::secrets::{SecretAccess, SecretRef};
+use crate::secrets::SecretRef;
 
 /// Newest protocol revision first; a client asking for another one gets this.
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -240,8 +240,16 @@ pub fn serve(globals: Globals, pinned: Option<String>) -> i32 {
         match client_agent(a).or_else(|| crate::adapters::resolve_agent_id(a)) {
             Some(id) => Some(id),
             None => {
-                let err = MusterError::Usage(format!("unknown agent `{a}` for --agent"));
-                eprintln!("muster mcp: error[{}]: {err}", err.code());
+                let err = crate::adapters::unknown_agent_error(format!(
+                    "unknown agent `{a}` for --agent"
+                ));
+                if globals.format == Some(Format::Json) {
+                    let envelope =
+                        Envelope::new(SPEC.name, false, Value::Null, vec![err.to_diagnostic()]);
+                    output::render(&envelope, Format::Json, globals.quiet);
+                } else {
+                    eprintln!("muster mcp: error[usage]: {err}");
+                }
                 return err.exit_code();
             }
         }
@@ -414,21 +422,20 @@ impl Server {
                 "{reference} may not be revealed over MCP; list it in muster.toml [mcp_server] reveal to allow it"
             )));
         }
-        let agent = *self.agent.borrow();
-        let granted = agent.is_some_and(|agent| {
-            SecretAccess::new(manifest.secrets.clone(), None).allows(agent, reference.as_str())
-        });
-        if granted {
-            Ok(())
-        } else {
-            Err(MusterError::Security(format!(
-                "{reference} may not be revealed to {} over MCP; add the agent to muster.toml \
-                 [secrets.\"{reference}\"] allow",
-                agent.map_or("an unidentified client".to_string(), |a| format!(
-                    "agent `{a}`"
-                ))
-            )))
+        let Some(agent) = *self.agent.borrow() else {
+            return Err(MusterError::Security(format!(
+                "{reference} may not be revealed to an unidentified client over MCP"
+            )));
+        };
+        let policy = manifest.secrets.get(reference.as_str());
+        if !policy.is_some_and(|p| p.allows(agent, None)) {
+            return Err(crate::secret_leases::not_allowed(
+                reference.as_str(),
+                agent,
+                policy,
+            ));
         }
+        Ok(())
     }
 }
 

@@ -69,6 +69,9 @@ pub fn run(
                 .into(),
         ));
     }
+    if fix {
+        engine::recover(ctx)?;
+    }
     let mut checkup = examine(ctx);
     let mut fixes: Vec<Value> = checkup
         .repairs
@@ -435,6 +438,24 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
     let leases = ctx.state_dir.join(crate::secret_leases::FILE);
     if leases.is_file() {
         expect_mode(&leases, 0o600, &mut diags, repairs);
+    }
+    let recovery_key = ctx.state_dir.join(crate::commands::init::RECOVERY_KEY_FILE);
+    if let Ok(meta) = recovery_key.symlink_metadata() {
+        if meta.file_type().is_file() {
+            expect_mode(&recovery_key, 0o600, &mut diags, repairs);
+        }
+        diags.push(
+            Diagnostic::new(
+                Severity::Warning,
+                "recovery_key_on_disk",
+                format!(
+                    "recovery key is still on disk at {}",
+                    recovery_key.display()
+                ),
+            )
+            .with_path(recovery_key.display().to_string())
+            .with_suggestion(crate::commands::init::RECOVERY_KEY_MOVE_SUGGESTION),
+        );
     }
     match crate::secret_leases::Store::open(&ctx.state_dir) {
         Ok(store) if !store.data.requests.is_empty() => diags.push(
