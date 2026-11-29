@@ -363,7 +363,7 @@ Comandos de primer nivel:
 | Comando | Para qué |
 |---|---|
 | `init` | Crear repo, identidad y bóveda |
-| `import` | Traer configuración desde BWS o chezmoi |
+| `import` | Traer configuración desde los agentes ya instalados (`import agents`), BWS, chezmoi o Cuartel |
 | `enroll` / `approve` / `reject` / `revoke` | Altas y bajas de máquinas (`reject` descarta una solicitud de alta pendiente, sin revocar) |
 | `machine` | Gestionar máquinas; `machine add <host-ssh>` da de alta una máquina remota por SSH en un solo paso (une al repo, `enroll`, `approve`, `sync --pull`) |
 | `schedule` | Sincronización periódica (`enable [--pull]`: solo bajar y aplicar, nunca subir) |

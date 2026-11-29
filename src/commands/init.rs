@@ -8,7 +8,9 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
+use crate::adapters::config::AgentsConfig;
 use crate::context::Context;
+use crate::engine::Roots;
 use crate::errors::MusterError;
 use crate::identity::Identity;
 use crate::machine;
@@ -33,6 +35,23 @@ pub const SPEC: CommandSpec = CommandSpec {
             name: "machine",
             about: "Name of this machine in the fleet [default: hostname]",
             kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "import",
+            about: "Import the configuration the agents on this machine already use \
+                    (same as `muster import agents` right after init)",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "only-detected",
+            about: "Enable only the agents installed here, or else the ones with \
+                    configuration here ([agents] enabled), so `agents apply` does not create \
+                    folders for agents you do not use",
+            kind: ParamKind::Bool,
             required: false,
             positional: false,
         },
@@ -86,12 +105,29 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         None => machine::default_name(),
     };
     let agents = machine::detect_agents();
+    let only_detected = params.get_bool("only-detected");
+    let enabled: Vec<String> = agents
+        .iter()
+        .filter(|id| crate::adapters::find(id).is_some_and(|a| !a.experimental))
+        .cloned()
+        .collect();
+    let roots = Roots::from_env()?;
+    let configured = crate::importers::agents::present(&roots);
+    // No CLI on PATH (a wrapper, a custom install): the agents whose
+    // configuration is here are the ones in use.
+    let enabled = if enabled.is_empty() {
+        configured.iter().map(|id| id.to_string()).collect()
+    } else {
+        enabled
+    };
     if ctx.dry_run {
         let result = json!({
             "dry_run": true,
             "config_path": config_dir,
             "machine": name,
             "detected_agents": agents,
+            "enabled_agents": only_detected.then_some(&enabled),
+            "importable_agents": configured,
             "recovery_key_file": key_file_target.as_ref().map(|(p, _)| p.display().to_string()),
         });
         return Ok(super::text::human(ctx, result, super::text::init));
@@ -118,6 +154,15 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         );
         ctx.confirm("Have you stored the recovery key somewhere safe?")?;
     }
+    let import = params.get_bool("import")
+        || (interactive
+            && !configured.is_empty()
+            && ctx
+                .confirm(&format!(
+                    "Import existing configuration from detected agents ({})?",
+                    configured.join(", ")
+                ))
+                .is_ok());
 
     let _lock = crate::lock::acquire_for(&state_dir, crate::lock::wait_budget())?;
     ensure_clean_for_init(&config_dir, &state_dir)?;
@@ -168,6 +213,12 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             applied_profile: None,
         },
     );
+    if only_detected && !enabled.is_empty() {
+        manifest.agents = Some(AgentsConfig {
+            enabled: Some(enabled.clone()),
+            ..AgentsConfig::default()
+        });
+    }
     // Once the manifest is written, the fleet records `recovery.recipient`, so
     // the key file must never be removed if sealing or the initial git commit fails.
     if let Some(guard) = key_file_guard.as_mut() {
@@ -177,15 +228,47 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let _ = crate::fleet_state::seal(&config_dir, &state_dir, &manifest, &signer, true)?;
     let _ = crate::git::commit_if_configured(&config_dir, "chore(fleet): initialize fleet")?;
 
-    if !agents.is_empty() {
+    if only_detected && enabled.is_empty() {
         ctx.diag(Diagnostic::new(
             Severity::Info,
-            "agents_detected",
-            format!(
-                "detected {}; their existing configuration can be imported",
-                agents.join(", ")
-            ),
+            "no_agents_detected",
+            "no installed agent or agent configuration was found, so [agents] enabled was \
+             left unset (every stable agent stays enabled)",
         ));
+    }
+    let imported = if import {
+        match crate::commands::import::import_agent_configs(ctx, &roots, &configured, true) {
+            Ok(result) => result,
+            Err(e) => {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "import_failed",
+                        format!("the fleet was created, but the agent import failed: {e}"),
+                    )
+                    .with_suggestion("run `muster import agents` once the cause is fixed"),
+                );
+                Value::Null
+            }
+        }
+    } else {
+        Value::Null
+    };
+    if !agents.is_empty() && !import {
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Info,
+                "agents_detected",
+                format!(
+                    "detected {}; their existing configuration can be imported",
+                    agents.join(", ")
+                ),
+            )
+            .with_suggestion(
+                "run `muster import agents` to import their existing instructions, MCP \
+                 servers, skills, subagents and settings",
+            ),
+        );
     }
 
     let key_file_written = key_file_target
@@ -248,6 +331,8 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         "recovery_key_file": recovery_key_file,
         "recovery_recipient": recovery.recipient(),
         "detected_agents": agents,
+        "enabled_agents": only_detected.then_some(&enabled),
+        "import": imported,
     });
     Ok(super::text::human(ctx, result, super::text::init))
 }
