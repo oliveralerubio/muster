@@ -106,6 +106,15 @@ server for one agent. The `effective` command reports the built-in server with
 The `effective`, `why`, and `usage` tools use global scope. Use the CLI for
 `--project` or `usage --max-file-bytes`.
 
+### Over HTTP (`muster mcp --http`)
+
+`muster mcp --http 127.0.0.1:8765` serves the same tools over Streamable HTTP
+to remote agents (Claude web, Hermes, OpenClaw), plus `secret_fetch`: the agent
+names a secret and an HTTP request, Muster attaches the credential within the
+secret's usage rule and returns the response without the value. Each remote
+agent authenticates with its own bearer token (`muster remote-agent add`). See
+[Connect remote agents](../guides/remote-agents.md).
+
 ### Safety boundaries
 
 Use `propose_change` to request configuration changes. A human accepts the

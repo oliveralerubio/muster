@@ -324,7 +324,7 @@ pub struct FetchRule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<String>,
     /// Allowed path patterns: `*` matches within one segment, `**` across
-    /// segments, a trailing `*` anything after. Empty = any path.
+    /// segments (`/v1/**` for everything under `/v1/`). Empty = any path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Header that carries the credential (default `Authorization`).
