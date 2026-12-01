@@ -83,6 +83,16 @@ pub fn owned_keys(format: FileFormat, rendered: &str) -> Vec<Vec<String>> {
     }
 }
 
+/// Whether [`prune`] can read `text`.
+pub fn parses(format: FileFormat, text: &str) -> bool {
+    match format {
+        FileFormat::Markdown | FileFormat::Text => true,
+        FileFormat::Json => matches!(serde_json::from_str::<Value>(text), Ok(Value::Object(_))),
+        FileFormat::Yaml => yaml::mapping(text, "YAML").is_ok(),
+        FileFormat::Toml => text.parse::<toml_edit::DocumentMut>().is_ok(),
+    }
+}
+
 /// `text` without `keys` (empty parents removed too). Unparsable text is
 /// returned unchanged: the adapter's render reports it and leaves it alone.
 pub fn prune(format: FileFormat, text: &str, keys: &[Vec<String>]) -> String {

@@ -11,11 +11,11 @@
 //!   subagents declared in `[agents.subagents]`, byte-exact (the canonical
 //!   format is Claude Code's native subagent format).
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::{
-    child_object, json_object, json_text, markdown_block, pascal_case, push_skills,
-    push_subagents_raw, render_json_mcp, Adapter, Base, Capability, Current, Desired, FileFormat,
+    child_object, json_object, json_text, markdown_block, push_skills, push_subagents_raw,
+    render_json_mcp, render_native_hooks, Adapter, Base, Capability, Current, Desired, FileFormat,
     ManagedFile, RenderPlan, RenderedFile, Scope, SHARED_PROJECT_MCP,
 };
 use crate::errors::MusterError;
@@ -179,22 +179,7 @@ fn render_settings(
         }
     }
 
-    if !desired.agents.hooks.is_empty() {
-        let hooks = child_object(&mut object, "hooks");
-        // Native shape: {"PreToolUse": [{"matcher": "...", "hooks": [{"type": "command", "command": "..."}]}]}.
-        // The managed unit is the whole event entry.
-        for (event, hook) in &desired.agents.hooks {
-            let mut command = Map::new();
-            command.insert("type".into(), "command".into());
-            command.insert("command".into(), hook.command.clone().into());
-            let mut entry = Map::new();
-            if let Some(matcher) = &hook.matcher {
-                entry.insert("matcher".into(), matcher.clone().into());
-            }
-            entry.insert("hooks".into(), Value::Array(vec![Value::Object(command)]));
-            hooks.insert(pascal_case(event), Value::Array(vec![Value::Object(entry)]));
-        }
-    }
+    render_native_hooks(&mut object, desired, &ADAPTER, None, plan);
 
     if let Some(extra) = desired.agents.settings.get("claude") {
         for (key, value) in extra {

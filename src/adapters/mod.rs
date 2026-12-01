@@ -11,6 +11,7 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub(crate) mod codex_trust;
 pub mod config;
 pub mod copilot;
 pub mod cursor;
@@ -306,6 +307,13 @@ impl Adapter {
 
     pub fn supports(&self, capability: Capability) -> bool {
         self.capabilities.contains(&capability)
+    }
+
+    /// Whether this agent installs a hook declared for `event` (snake_case).
+    pub(crate) fn installs_hook(&self, event: &str) -> bool {
+        self.supports(Capability::Hooks)
+            && (self.id != codex::ADAPTER.id
+                || codex::HOOK_EVENTS.contains(&pascal_case(event).as_str()))
     }
 
     pub(crate) fn supports_ai_provider(&self, kind: config::AiProviderKind) -> bool {
@@ -914,7 +922,57 @@ pub(crate) fn unwrap_markdown_block(text: &str) -> String {
 }
 
 /// `pre_tool_use` -> `PreToolUse`.
-fn pascal_case(snake: &str) -> String {
+/// Write `[agents.hooks]` into `object["hooks"]` in the shape Claude Code and
+/// Codex share: `{"PreToolUse": [{"matcher": "...", "hooks": [{"type":
+/// "command", "command": "..."}]}]}`. The managed unit is the whole event
+/// entry. With `events`, an event outside that list is skipped with a warning.
+fn render_native_hooks(
+    object: &mut Map<String, Value>,
+    desired: &Desired,
+    adapter: &Adapter,
+    events: Option<&[&str]>,
+    plan: &mut RenderPlan,
+) {
+    if desired.agents.hooks.is_empty() {
+        return;
+    }
+    let mut entries = Vec::new();
+    for (event, hook) in &desired.agents.hooks {
+        let native = pascal_case(event);
+        if events.is_some_and(|events| !events.contains(&native.as_str())) {
+            plan.diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "unsupported_feature",
+                    format!(
+                        "{} has no `{native}` hook event; hook `{event}` skipped for this agent",
+                        adapter.name
+                    ),
+                )
+                .with_path(format!("agents.hooks.{event}")),
+            );
+            continue;
+        }
+        let mut command = Map::new();
+        command.insert("type".into(), "command".into());
+        command.insert("command".into(), hook.command.clone().into());
+        let mut entry = Map::new();
+        if let Some(matcher) = &hook.matcher {
+            entry.insert("matcher".into(), matcher.clone().into());
+        }
+        entry.insert("hooks".into(), Value::Array(vec![Value::Object(command)]));
+        entries.push((native, Value::Array(vec![Value::Object(entry)])));
+    }
+    if entries.is_empty() {
+        return;
+    }
+    let hooks = child_object(object, "hooks");
+    for (native, entry) in entries {
+        hooks.insert(native, entry);
+    }
+}
+
+pub(crate) fn pascal_case(snake: &str) -> String {
     snake
         .split('_')
         .map(|part| {

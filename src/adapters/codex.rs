@@ -4,6 +4,11 @@
 //! - `~/.codex/config.toml`: `model`, `[mcp_servers.<name>]`. Uses `toml_edit`
 //!   to preserve formatting, comments and unmanaged sections.
 //! - `~/.codex/AGENTS.md`: canonical instructions.
+//! - `~/.codex/hooks.json` (project `.codex/hooks.json`): `hooks.<Event>`,
+//!   the same shape as Claude Code. Events Codex lacks are skipped with a
+//!   warning. Codex runs a non-managed hook only once its definition is
+//!   trusted; after applying, Muster records that trust through
+//!   `codex app-server` (see `codex_trust`).
 //! - `~/.agents/skills/<skill>/...` (project `.agents/skills/`, shared with
 //!   Antigravity): Agent Skills declared in `[agents.skills]`.
 //! - `~/.codex/agents/<name>.toml` (project `.codex/agents/`): custom
@@ -12,12 +17,13 @@
 //!   agents cannot restrict tools — and any non-canonical frontmatter key)
 //!   are skipped with a warning.
 
+use serde_json::Map;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::{
-    markdown_block, push_skills, render_stdio, resolve_mcp_map, transport, untranslated_field,
-    Adapter, Base, Capability, Current, Desired, FileFormat, ManagedFile, RenderPlan, RenderedFile,
-    Scope, Transport,
+    json_object, json_text, markdown_block, push_skills, render_native_hooks, render_stdio,
+    resolve_mcp_map, transport, untranslated_field, Adapter, Base, Capability, Current, Desired,
+    FileFormat, ManagedFile, RenderPlan, RenderedFile, Scope, Transport,
 };
 use crate::errors::MusterError;
 
@@ -34,6 +40,33 @@ const CONFIG: ManagedFile = ManagedFile {
     format: FileFormat::Toml,
     purpose: "Codex CLI configuration and MCP servers",
 };
+
+pub(crate) const HOOKS: ManagedFile = ManagedFile {
+    base: Base::Home,
+    path: ".codex/hooks.json",
+    project: Some(".codex/hooks.json"),
+    scope: Scope::User,
+    format: FileFormat::Json,
+    purpose: "Codex lifecycle hooks",
+};
+
+/// Hook events Codex runs (`hooks.json` keys).
+pub(crate) const HOOK_EVENTS: &[&str] = &[
+    "SessionStart",
+    "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+    "PreCompact",
+    "PostCompact",
+    "UserPromptSubmit",
+    "Stop",
+    "PreModelRequest",
+    "PostModelRequest",
+    "Interrupt",
+];
 
 const INSTRUCTIONS: ManagedFile = ManagedFile {
     base: Base::Home,
@@ -57,10 +90,11 @@ pub static ADAPTER: Adapter = Adapter {
         Capability::McpRemote,
         Capability::Models,
         Capability::AiProviders,
+        Capability::Hooks,
         Capability::Skills,
         Capability::Subagents,
     ],
-    files: &[CONFIG, INSTRUCTIONS],
+    files: &[CONFIG, HOOKS, INSTRUCTIONS],
     provider_kinds: &[
         super::config::AiProviderKind::Openai,
         super::config::AiProviderKind::OpenaiCompatible,
@@ -84,6 +118,7 @@ pub static ADAPTER: Adapter = Adapter {
 
 fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result<(), MusterError> {
     render_config(desired, current.get(CONFIG.path), plan)?;
+    render_hooks(desired, current.get(HOOKS.path), plan)?;
     render_instructions(desired, current.get(INSTRUCTIONS.path), plan);
     push_skills(desired, Base::Home, SKILLS_DIR, SKILLS_DIR, plan);
     for subagent in desired.subagents.values() {
@@ -239,6 +274,30 @@ fn render_config(
     plan.files.push(RenderedFile {
         file: &CONFIG,
         contents: doc.to_string(),
+    });
+    Ok(())
+}
+
+fn render_hooks(
+    desired: &Desired,
+    current: Option<&String>,
+    plan: &mut RenderPlan,
+) -> Result<(), MusterError> {
+    if !desired
+        .agents
+        .hooks
+        .keys()
+        .any(|event| ADAPTER.installs_hook(event))
+    {
+        // Still warn about the skipped events, without touching the file.
+        render_native_hooks(&mut Map::new(), desired, &ADAPTER, Some(HOOK_EVENTS), plan);
+        return Ok(());
+    }
+    let mut object = json_object(current, HOOKS.path)?;
+    render_native_hooks(&mut object, desired, &ADAPTER, Some(HOOK_EVENTS), plan);
+    plan.files.push(RenderedFile {
+        file: &HOOKS,
+        contents: json_text(object),
     });
     Ok(())
 }

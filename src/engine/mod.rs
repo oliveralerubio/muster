@@ -126,6 +126,8 @@ pub struct Plan {
     base: Option<(u64, State)>,
     secrets: BTreeMap<String, SecretValue>,
     layers: Vec<layer::Layer>,
+    /// Codex hooks to mark trusted once applied.
+    codex_hooks: Option<adapters::codex_trust::HookTrust>,
 }
 
 /// `muster plan` / `sync` / `agents apply` options.
@@ -542,6 +544,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     });
     let mut entries: BTreeMap<PathBuf, Entry> = BTreeMap::new();
     let mut agents = BTreeMap::new();
+    let mut codex_hooks = None;
     for adapter in &selected {
         let ctx_target = &options.target;
         let skip_instructions = skips_instructions(&merged, ctx_target, adapter.id);
@@ -683,6 +686,9 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                             ctx.diag(adapter_failure(adapter.id, adapter.name, &err.to_string()))
                         }
                     }
+                }
+                if adapter.id == adapters::codex::ADAPTER.id {
+                    codex_hooks = codex_hook_trust(&merged, &roots, ctx_target);
                 }
                 agents.insert(adapter.id, None);
             }
@@ -832,6 +838,33 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         base,
         secrets,
         layers,
+        codex_hooks,
+    })
+}
+
+/// The hooks the Codex adapter writes for `target`, if any.
+fn codex_hook_trust(
+    merged: &layer::Merged,
+    roots: &Roots,
+    target: &Target,
+) -> Option<adapters::codex_trust::HookTrust> {
+    let hooks: BTreeMap<String, adapters::config::Hook> = merged
+        .agents
+        .hooks
+        .iter()
+        .map(|(event, hook)| (adapters::pascal_case(event), hook.clone()))
+        .filter(|(event, _)| adapters::codex::HOOK_EVENTS.contains(&event.as_str()))
+        .collect();
+    if hooks.is_empty() {
+        return None;
+    }
+    Some(adapters::codex_trust::HookTrust {
+        hooks_file: roots.locate(&adapters::codex::HOOKS, target)?,
+        cwd: match target {
+            Target::Global => roots.home.clone(),
+            Target::Project(dir) => dir.clone(),
+        },
+        hooks,
     })
 }
 
@@ -934,6 +967,18 @@ fn plan_adapter(
                     .filter(|k| !now.contains(k))
                     .cloned()
                     .collect();
+                // Unparsable: keep the record (fail this agent) rather than
+                // forget keys Muster must still remove once the file is fixed.
+                if !stale.is_empty() && !ownership::parses(file.format, &text) {
+                    return Err(MusterError::InvalidConfig {
+                        message: format!(
+                            "cannot remove settings Muster no longer manages from {}: the file \
+                             cannot be parsed; file left untouched",
+                            path.display()
+                        ),
+                        path: Some(path.display().to_string()),
+                    });
+                }
                 Some(ownership::prune(file.format, &text, &stale))
             }
             (text, _) => text,
@@ -1121,6 +1166,10 @@ fn approvals(
     if supports(&[Capability::Hooks]) {
         next.hooks = BTreeMap::new();
         for (event, hook) in &merged.agents.hooks {
+            // A hook no selected agent installs is neither gated nor recorded.
+            if !selected.iter().any(|adapter| adapter.installs_hook(event)) {
+                continue;
+            }
             let value = serde_json::to_value(hook).expect("hook serializes");
             if previous.hooks.get(event) != Some(&value) {
                 approvals.push(Approval {
@@ -1417,8 +1466,17 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     for entry in &plan.entries {
         set_record(&mut next, &key, entry);
     }
+    // Nothing to write: trust Codex hooks now (a retry after Codex was
+    // missing) and keep Codex's config.toml write in the record.
+    let mut trusted = false;
     if !plan.has_changes() && next == base_state {
-        return Ok(plan.to_json(false, false, plan.base_generation()));
+        trusted = true;
+        if let Some(config) = trust_codex_hooks(ctx, &plan) {
+            refresh_record(&mut next, &config);
+        }
+        if next == base_state {
+            return Ok(plan.to_json(false, false, plan.base_generation()));
+        }
     }
 
     // Roots never pruned when a whole file's emptied directories are removed.
@@ -1523,10 +1581,47 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             }
         }
     }
+    // Codex records hook trust in the config.toml Muster just wrote; keep
+    // that in the record so the next sync does not report it as drift.
+    if !trusted {
+        if let Some(config) = trust_codex_hooks(ctx, &plan) {
+            refresh_record(&mut next, &config);
+        }
+    }
     interrupt_sync("before-commit");
     let generation = pending.commit(&next)?;
     ctx.progress(&format!("Applied generation {generation}"));
     Ok(plan.to_json(false, true, Some(generation)))
+}
+
+/// Record `path`'s current contents when Muster manages it.
+fn refresh_record(next: &mut State, path: &Path) {
+    if let Some(record) = next.files.get_mut(&path.display().to_string()) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            record.contents = text;
+        }
+    }
+}
+
+/// After approved hooks reach Codex's `hooks.json`, have Codex trust them
+/// (it skips untrusted hooks). Warnings only; the files are already written.
+/// Returns Codex's `config.toml` when Codex rewrote it.
+fn trust_codex_hooks(ctx: &mut Context, plan: &Plan) -> Option<PathBuf> {
+    let trust = plan.codex_hooks.as_ref()?;
+    if plan
+        .agents
+        .get(adapters::codex::ADAPTER.id)
+        .is_none_or(Option::is_some)
+    {
+        return None;
+    }
+    // The adapter writes under ~/.codex, so Codex is asked about that home.
+    let codex_home = Roots::from_env().ok()?.home.join(".codex");
+    let outcome = adapters::codex_trust::ensure(trust, &codex_home, &plan.bin_dir, &ctx.state_dir);
+    for diagnostic in outcome.diagnostics {
+        ctx.diag(diagnostic);
+    }
+    outcome.wrote_config.then(|| codex_home.join("config.toml"))
 }
 
 fn set_record(state: &mut State, key: &str, entry: &Entry) {
