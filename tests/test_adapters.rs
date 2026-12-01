@@ -778,6 +778,42 @@ fn codex_hook_trust_retried_after_codex_appears_is_not_drift() {
     );
 }
 
+#[test]
+fn removed_codex_hook_stays_owned_while_hooks_json_is_malformed() {
+    let env = MusterEnv::new();
+    codex_hooks_manifest(&env);
+    let apply = || {
+        env.run_json(&[
+            "agents", "apply", "--yes", "--agent", "codex", "--format", "json",
+        ])
+    };
+    assert!(apply().0.status.success());
+    let hooks_json = env.path().join(".codex/hooks.json");
+    let valid = std::fs::read_to_string(&hooks_json).unwrap();
+    assert!(valid.contains("PreToolUse"));
+
+    // Drop the Codex hook while hooks.json is broken: Codex is left alone.
+    std::fs::write(
+        env.config_dir().join("muster.toml"),
+        "version = 1\n[agents]\nenabled = [\"codex\"]\n[agents.hooks.notification]\ncommand = \"n\"\n",
+    )
+    .unwrap();
+    std::fs::write(&hooks_json, format!("{valid},")).unwrap();
+    let (_, envelope) = apply();
+    assert!(
+        codes(&envelope).contains(&"adapter_failed".to_owned()),
+        "{}",
+        envelope.diagnostics()
+    );
+
+    // Once fixed, the next apply removes the hook Muster installed.
+    std::fs::write(&hooks_json, &valid).unwrap();
+    let (output, envelope) = apply();
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    let after = std::fs::read_to_string(&hooks_json).unwrap_or_default();
+    assert!(!after.contains("PreToolUse"), "{after}");
+}
+
 // ---------------------------------------------------------------------------
 // 4. Failure isolation
 // ---------------------------------------------------------------------------

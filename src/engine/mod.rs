@@ -967,6 +967,18 @@ fn plan_adapter(
                     .filter(|k| !now.contains(k))
                     .cloned()
                     .collect();
+                // Unparsable: keep the record (fail this agent) rather than
+                // forget keys Muster must still remove once the file is fixed.
+                if !stale.is_empty() && !ownership::parses(file.format, &text) {
+                    return Err(MusterError::InvalidConfig {
+                        message: format!(
+                            "cannot remove settings Muster no longer manages from {}: the file \
+                             cannot be parsed; file left untouched",
+                            path.display()
+                        ),
+                        path: Some(path.display().to_string()),
+                    });
+                }
                 Some(ownership::prune(file.format, &text, &stale))
             }
             (text, _) => text,
