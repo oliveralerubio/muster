@@ -533,7 +533,7 @@ fn opencode_adapter_preserves_unmanaged_json_keys() {
 fn unsupported_feature_produces_diagnostic_but_still_applies_supported_parts() {
     let env = MusterEnv::new();
     seed_config(&env);
-    // Declare a hook: Claude Code supports them; Codex/OpenCode do not.
+    // Declare a hook: Claude Code and Codex support them; OpenCode does not.
     let cfg = env.config_dir();
     std::fs::write(
         cfg.join("muster.toml"),
@@ -553,7 +553,7 @@ command = "npx"
     .expect("write manifest");
 
     let (output, envelope) = env.run_json(&[
-        "agents", "apply", "--yes", "--agent", "codex", "--format", "json",
+        "agents", "apply", "--yes", "--agent", "opencode", "--format", "json",
     ]);
     assert!(
         output.status.success(),
@@ -573,11 +573,157 @@ command = "npx"
                     })
                     .unwrap_or(false)
         }),
-        "must warn that hooks are unsupported for codex: {diags:?}"
+        "must warn that hooks are unsupported for opencode: {diags:?}"
     );
     // Supported parts (MCP) are still written.
-    let config = std::fs::read_to_string(env.path().join(".codex/config.toml")).expect("config");
-    assert!(config.contains("[mcp_servers.github]"));
+    let config =
+        std::fs::read_to_string(env.path().join(".config/opencode/opencode.json")).expect("config");
+    assert!(config.contains("\"github\""));
+}
+
+/// Fake `codex`: `--version` prints `$HOME/codex-version`; `app-server`
+/// answers `initialize`, `hooks/list` (Muster's `PreToolUse` hook plus a
+/// hand-written `SessionStart` one, both untrusted) and `config/batchWrite`,
+/// logging each start to `app-server.log` and each write to `batch.log`.
+fn fake_codex(env: &MusterEnv) {
+    std::fs::write(env.path().join("codex-version"), "codex-cli 1.0.0\n").unwrap();
+    env.fake_exe(
+        "codex",
+        r#"if [ "$1" = "--version" ]; then cat "$HOME/codex-version"; exit 0; fi
+[ "$1" = "app-server" ] || exit 1
+echo start >> "$HOME/app-server.log"
+FILE="$HOME/.codex/hooks.json"
+while read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"id":1,"result":{}}' ;;
+    *'"hooks/list"'*)
+      echo '{"method":"configWarning","params":{}}'
+      printf '{"id":2,"result":{"data":[{"hooks":[{"key":"%s:pre_tool_use:0:0","eventName":"preToolUse","command":"lint","sourcePath":"%s","isManaged":false,"currentHash":"sha256:pre","trustStatus":"untrusted"},{"key":"%s:session_start:0:0","eventName":"sessionStart","command":"mine","sourcePath":"%s","isManaged":false,"currentHash":"sha256:mine","trustStatus":"untrusted"}]}]}}\n' "$FILE" "$FILE" "$FILE" "$FILE" ;;
+    *'"config/batchWrite"'*)
+      echo "$line" >> "$HOME/batch.log"
+      printf '\n[hooks.state."%s:pre_tool_use:0:0"]\ntrusted_hash = "sha256:pre"\n' "$FILE" >> "$HOME/.codex/config.toml"
+      echo '{"id":3,"result":{}}' ;;
+  esac
+done"#,
+    );
+}
+
+fn codex_hooks_manifest(env: &MusterEnv) {
+    let cfg = env.config_dir();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("muster.toml"),
+        r#"
+version = 1
+
+[agents]
+enabled = ["codex"]
+
+[agents.hooks.pre_tool_use]
+command = "lint"
+matcher = "Bash"
+
+[agents.hooks.notification]
+command = "notify"
+"#,
+    )
+    .unwrap();
+}
+
+fn codes(envelope: &support::Envelope) -> Vec<String> {
+    envelope
+        .diagnostics()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[test]
+fn codex_hooks_go_to_hooks_json_and_codex_trusts_only_muster_hooks() {
+    let env = MusterEnv::new();
+    codex_hooks_manifest(&env);
+    fake_codex(&env);
+    let hooks_json = env.path().join(".codex/hooks.json");
+    std::fs::create_dir_all(hooks_json.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hooks_json,
+        r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "mine"}]}]}}"#,
+    )
+    .unwrap();
+
+    let apply = || {
+        env.run_json(&[
+            "agents", "apply", "--yes", "--agent", "codex", "--format", "json",
+        ])
+    };
+    let (output, envelope) = apply();
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    let first = codes(&envelope);
+    assert!(
+        first.contains(&"codex_hooks_trusted".to_owned()),
+        "{first:?}"
+    );
+    assert!(
+        first.contains(&"unsupported_feature".to_owned()),
+        "{first:?}"
+    );
+    assert!(
+        !first.contains(&"codex_hooks_untrusted".to_owned()),
+        "{first:?}"
+    );
+
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hooks_json).unwrap()).unwrap();
+    assert_eq!(written["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+    assert_eq!(
+        written["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "lint"
+    );
+    assert_eq!(
+        written["hooks"]["SessionStart"][0]["hooks"][0]["command"],
+        "mine"
+    );
+    assert!(written["hooks"].get("Notification").is_none());
+
+    // Only Muster's hook is trusted, never the hand-written one.
+    let batch = std::fs::read_to_string(env.path().join("batch.log")).unwrap();
+    assert!(batch.contains("pre_tool_use:0:0") && batch.contains("sha256:pre"));
+    assert!(!batch.contains("session_start"));
+
+    // Nothing changed: Codex is not started again.
+    let (output, envelope) = apply();
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    // The trust Codex wrote is not reported as drift.
+    assert!(
+        !codes(&envelope).contains(&"drift".to_owned()),
+        "{}",
+        envelope.diagnostics()
+    );
+    let starts = || std::fs::read_to_string(env.path().join("app-server.log")).unwrap();
+    assert_eq!(starts().lines().count(), 1);
+    // The trust Codex wrote to config.toml survives Muster's own merge.
+    let config = std::fs::read_to_string(env.path().join(".codex/config.toml")).unwrap();
+    assert!(config.contains("trusted_hash = \"sha256:pre\""), "{config}");
+
+    // A new Codex release may hash hooks differently: check again.
+    std::fs::write(env.path().join("codex-version"), "codex-cli 1.1.0\n").unwrap();
+    let (output, _) = apply();
+    assert!(output.status.success());
+    assert_eq!(starts().lines().count(), 2);
+}
+
+#[test]
+fn codex_hooks_without_codex_installed_warn_how_to_trust_them() {
+    let env = MusterEnv::new();
+    codex_hooks_manifest(&env);
+    let (output, envelope) = env.run_json(&[
+        "agents", "apply", "--yes", "--agent", "codex", "--format", "json",
+    ]);
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    assert!(codes(&envelope).contains(&"codex_hooks_untrusted".to_owned()));
+    assert!(env.path().join(".codex/hooks.json").exists());
 }
 
 // ---------------------------------------------------------------------------

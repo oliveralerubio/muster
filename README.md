@@ -48,7 +48,7 @@ warning, never silently lost.
 | Agent | ID | Binary | Capabilities | Skills (user scope) | Skills (project scope) |
 |---|---|---|---|---|---|
 | Claude Code | `claude` | `claude` | instructions, MCP (stdio + remote), models, permissions, hooks, skills, subagents | `~/.claude/skills/<skill>/` | `.claude/skills/<skill>/` |
-| Codex | `codex` | `codex` | instructions, MCP (stdio + remote), models, skills, subagents | `~/.agents/skills/<skill>/` | `.agents/skills/<skill>/` |
+| Codex | `codex` | `codex` | instructions, MCP (stdio + remote), models, hooks, skills, subagents | `~/.agents/skills/<skill>/` | `.agents/skills/<skill>/` |
 | OpenCode | `opencode` | `opencode` | instructions, MCP (stdio + remote), models, skills, subagents | `$XDG_CONFIG_HOME/opencode/skills/<skill>/` | `.opencode/skills/<skill>/` |
 | Antigravity CLI | `antigravity` | `agy` | instructions, MCP (stdio + remote), skills, subagents | `~/.gemini/antigravity-cli/skills/<skill>/` | `.agents/skills/<skill>/` |
 | Pi | `pi` | `pi` | instructions, MCP (stdio + remote), models, skills, subagents, packages | `~/.pi/agent/skills/<skill>/` | `.pi/skills/<skill>/` |
@@ -57,6 +57,7 @@ warning, never silently lost.
 
 - Instructions are written once in `AGENTS.md`; each agent gets its native copy (Claude Code's `CLAUDE.md` imports it through a managed block).
 - MCP servers, models, permissions and hooks are merged into the agent's own config files, rewriting only the keys Muster manages.
+- Codex runs a hook only after its definition is trusted. After applying hooks you approved, Muster asks `codex app-server` for their hash and records the trust, as `/hooks` does. If that fails, sync warns with `codex_hooks_untrusted`.
 - Project scope comes from `<project>/.muster/muster.toml`. Codex and Antigravity share `.agents/skills` in a project; the file is written once.
 - Skills removed from the source are deleted on the next apply; skills you add by hand are left alone (bring them under Muster with `muster skill import`).
 

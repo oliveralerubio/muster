@@ -169,6 +169,7 @@ impl MusterEnv {
             "CLAUDE_CODE_ENTRYPOINT",
             "AI_AGENT",
             "CODEX_THREAD_ID",
+            "CODEX_HOME",
             "OPENCODE_SESSION_ID",
             "ANTIGRAVITY_AGENT",
             "PI_CODING_AGENT",
