@@ -113,7 +113,7 @@ fn check(
         }
     }
 
-    let result = trust_with_app_server(&exe, trust);
+    let result = trust_with_app_server(&exe, codex_home, trust);
     let (trusted, written) = match result {
         Ok(outcome) => outcome,
         Err(why) => return (vec![untrusted(&why)], 0),
@@ -197,8 +197,12 @@ fn trusted_hashes<'k>(
 /// trust entries were written.
 type Trusted = BTreeMap<String, (String, String)>;
 
-fn trust_with_app_server(exe: &Path, trust: &HookTrust) -> Result<(Trusted, usize), String> {
-    let mut server = AppServer::start(exe)?;
+fn trust_with_app_server(
+    exe: &Path,
+    codex_home: &Path,
+    trust: &HookTrust,
+) -> Result<(Trusted, usize), String> {
+    let mut server = AppServer::start(exe, codex_home)?;
     server.request(
         "initialize",
         json!({"clientInfo": {"name": "muster", "version": env!("CARGO_PKG_VERSION")}}),
@@ -273,9 +277,10 @@ struct AppServer {
 }
 
 impl AppServer {
-    fn start(exe: &Path) -> Result<Self, String> {
+    fn start(exe: &Path, codex_home: &Path) -> Result<Self, String> {
         let mut child = Command::new(exe)
             .arg("app-server")
+            .env("CODEX_HOME", codex_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -17,6 +17,7 @@
 //!   agents cannot restrict tools — and any non-canonical frontmatter key)
 //!   are skipped with a warning.
 
+use serde_json::Map;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::{
@@ -282,7 +283,14 @@ fn render_hooks(
     current: Option<&String>,
     plan: &mut RenderPlan,
 ) -> Result<(), MusterError> {
-    if desired.agents.hooks.is_empty() {
+    if !desired
+        .agents
+        .hooks
+        .keys()
+        .any(|event| ADAPTER.installs_hook(event))
+    {
+        // Still warn about the skipped events, without touching the file.
+        render_native_hooks(&mut Map::new(), desired, &ADAPTER, Some(HOOK_EVENTS), plan);
         return Ok(());
     }
     let mut object = json_object(current, HOOKS.path)?;

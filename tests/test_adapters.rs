@@ -726,6 +726,58 @@ fn codex_hooks_without_codex_installed_warn_how_to_trust_them() {
     assert!(env.path().join(".codex/hooks.json").exists());
 }
 
+#[test]
+fn codex_only_unsupported_hooks_need_no_approval_and_leave_hooks_json_alone() {
+    let env = MusterEnv::new();
+    let cfg = env.config_dir();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("muster.toml"),
+        "version = 1\n[agents]\nenabled = [\"codex\"]\n[agents.models]\ncodex = \"m2\"\n\
+         [agents.hooks.notification]\ncommand = \"notify\"\n",
+    )
+    .unwrap();
+    let hooks_json = env.path().join(".codex/hooks.json");
+    std::fs::create_dir_all(hooks_json.parent().unwrap()).unwrap();
+    std::fs::write(&hooks_json, "not json").unwrap();
+
+    // No --yes and no TTY: a hook Codex does not install is not gated.
+    let (output, envelope) =
+        env.run_json(&["agents", "apply", "--agent", "codex", "--format", "json"]);
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    assert!(codes(&envelope).contains(&"unsupported_feature".to_owned()));
+    assert_eq!(std::fs::read_to_string(&hooks_json).unwrap(), "not json");
+    let config = std::fs::read_to_string(env.path().join(".codex/config.toml")).unwrap();
+    assert!(config.contains("model = \"m2\""), "{config}");
+}
+
+#[test]
+fn codex_hook_trust_retried_after_codex_appears_is_not_drift() {
+    let env = MusterEnv::new();
+    codex_hooks_manifest(&env);
+    let apply = || {
+        env.run_json(&[
+            "agents", "apply", "--yes", "--agent", "codex", "--format", "json",
+        ])
+    };
+    let (output, envelope) = apply();
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    assert!(codes(&envelope).contains(&"codex_hooks_untrusted".to_owned()));
+
+    fake_codex(&env);
+    let (output, envelope) = apply();
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    assert!(codes(&envelope).contains(&"codex_hooks_trusted".to_owned()));
+
+    let (output, envelope) = apply();
+    assert!(output.status.success(), "{}", envelope.diagnostics());
+    assert!(
+        !codes(&envelope).contains(&"drift".to_owned()),
+        "{}",
+        envelope.diagnostics()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 4. Failure isolation
 // ---------------------------------------------------------------------------

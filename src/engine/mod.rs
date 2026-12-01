@@ -1154,6 +1154,10 @@ fn approvals(
     if supports(&[Capability::Hooks]) {
         next.hooks = BTreeMap::new();
         for (event, hook) in &merged.agents.hooks {
+            // A hook no selected agent installs is neither gated nor recorded.
+            if !selected.iter().any(|adapter| adapter.installs_hook(event)) {
+                continue;
+            }
             let value = serde_json::to_value(hook).expect("hook serializes");
             if previous.hooks.get(event) != Some(&value) {
                 approvals.push(Approval {
@@ -1450,9 +1454,17 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     for entry in &plan.entries {
         set_record(&mut next, &key, entry);
     }
+    // Nothing to write: trust Codex hooks now (a retry after Codex was
+    // missing) and keep Codex's config.toml write in the record.
+    let mut trusted = false;
     if !plan.has_changes() && next == base_state {
-        trust_codex_hooks(ctx, &plan);
-        return Ok(plan.to_json(false, false, plan.base_generation()));
+        trusted = true;
+        if let Some(config) = trust_codex_hooks(ctx, &plan) {
+            refresh_record(&mut next, &config);
+        }
+        if next == base_state {
+            return Ok(plan.to_json(false, false, plan.base_generation()));
+        }
     }
 
     // Roots never pruned when a whole file's emptied directories are removed.
@@ -1559,17 +1571,24 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     }
     // Codex records hook trust in the config.toml Muster just wrote; keep
     // that in the record so the next sync does not report it as drift.
-    if let Some(config) = trust_codex_hooks(ctx, &plan) {
-        if let Some(record) = next.files.get_mut(&config.display().to_string()) {
-            if let Ok(text) = std::fs::read_to_string(&config) {
-                record.contents = text;
-            }
+    if !trusted {
+        if let Some(config) = trust_codex_hooks(ctx, &plan) {
+            refresh_record(&mut next, &config);
         }
     }
     interrupt_sync("before-commit");
     let generation = pending.commit(&next)?;
     ctx.progress(&format!("Applied generation {generation}"));
     Ok(plan.to_json(false, true, Some(generation)))
+}
+
+/// Record `path`'s current contents when Muster manages it.
+fn refresh_record(next: &mut State, path: &Path) {
+    if let Some(record) = next.files.get_mut(&path.display().to_string()) {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            record.contents = text;
+        }
+    }
 }
 
 /// After approved hooks reach Codex's `hooks.json`, have Codex trust them
@@ -1584,15 +1603,8 @@ fn trust_codex_hooks(ctx: &mut Context, plan: &Plan) -> Option<PathBuf> {
     {
         return None;
     }
-    let codex_home = std::env::var_os("CODEX_HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            Roots::from_env()
-                .ok()
-                .map(|roots| roots.home.join(".codex"))
-        });
-    let codex_home = codex_home?;
+    // The adapter writes under ~/.codex, so Codex is asked about that home.
+    let codex_home = Roots::from_env().ok()?.home.join(".codex");
     let outcome = adapters::codex_trust::ensure(trust, &codex_home, &plan.bin_dir, &ctx.state_dir);
     for diagnostic in outcome.diagnostics {
         ctx.diag(diagnostic);

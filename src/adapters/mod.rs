@@ -309,6 +309,13 @@ impl Adapter {
         self.capabilities.contains(&capability)
     }
 
+    /// Whether this agent installs a hook declared for `event` (snake_case).
+    pub(crate) fn installs_hook(&self, event: &str) -> bool {
+        self.supports(Capability::Hooks)
+            && (self.id != codex::ADAPTER.id
+                || codex::HOOK_EVENTS.contains(&pascal_case(event).as_str()))
+    }
+
     pub(crate) fn supports_ai_provider(&self, kind: config::AiProviderKind) -> bool {
         self.provider_kinds.contains(&kind)
     }
