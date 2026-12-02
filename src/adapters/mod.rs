@@ -87,6 +87,8 @@ pub enum Capability {
     Skills,
     Subagents,
     Packages,
+    McpStartupTimeout,
+    McpToolTimeout,
 }
 
 impl Capability {
@@ -102,6 +104,8 @@ impl Capability {
             Self::Skills => "skills",
             Self::Subagents => "subagents",
             Self::Packages => "packages",
+            Self::McpStartupTimeout => "MCP startup timeouts",
+            Self::McpToolTimeout => "MCP tool timeouts",
         }
     }
 }
@@ -201,6 +205,20 @@ impl Desired<'_> {
         }
         if !self.agents.packages.is_empty() {
             used.push(Capability::Packages);
+        }
+        if self
+            .mcp
+            .values()
+            .any(|server| server.startup_timeout_sec.is_some())
+        {
+            used.push(Capability::McpStartupTimeout);
+        }
+        if self
+            .mcp
+            .values()
+            .any(|server| server.tool_timeout_sec.is_some())
+        {
+            used.push(Capability::McpToolTimeout);
         }
         used
     }
@@ -573,6 +591,28 @@ pub fn is_secret_reference(value: &str) -> bool {
     crate::secrets::is_reference(value)
 }
 
+/// Secret references that are either the complete value or `${reference}`
+/// placeholders inside a value.
+pub(crate) fn secret_references(value: &str) -> Vec<String> {
+    if is_secret_reference(value) {
+        return vec![value.to_owned()];
+    }
+    let mut references = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find('}') else {
+            break;
+        };
+        let candidate = &after_start[..end];
+        if is_secret_reference(candidate) && !references.iter().any(|item| item == candidate) {
+            references.push(candidate.to_owned());
+        }
+        rest = &after_start[end + 1..];
+    }
+    references
+}
+
 /// One whole file per skill file: `<global_dir>/<skill>/<rel>` under `base`,
 /// and `<project_dir>/<skill>/<rel>` under a project root.
 fn push_skills(
@@ -648,28 +688,38 @@ fn resolve_mcp_map(
 ) -> BTreeMap<String, String> {
     let mut kept = BTreeMap::new();
     for (key, value) in map {
-        if !is_secret_reference(value) {
+        let references = secret_references(value);
+        if references.is_empty() {
             kept.insert(key.clone(), value.clone());
             continue;
         }
-        if !mcp_secret_allowed(desired, adapter, server, key, value, plan) {
-            continue;
+        let mut resolved = value.to_owned();
+        for reference in references {
+            if !mcp_secret_allowed(desired, adapter, server, key, &reference, plan) {
+                resolved.clear();
+                break;
+            }
+            let Some(secret) = desired.secrets.get(&reference) else {
+                plan.diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        "secret_reference_unresolved",
+                        format!(
+                            "{}: MCP server `{server}` key `{key}`: it references a secret that could \
+                             not be resolved, so it was not written",
+                            adapter.name
+                        ),
+                    )
+                    .with_path(format!("mcp.{server}")),
+                );
+                resolved.clear();
+                break;
+            };
+            let placeholder = format!("${{{reference}}}");
+            resolved = resolved.replace(&placeholder, secret.expose());
         }
-        if let Some(secret) = desired.secrets.get(value) {
-            kept.insert(key.clone(), secret.expose().to_owned());
-        } else {
-            plan.diagnostics.push(
-                Diagnostic::new(
-                    Severity::Warning,
-                    "secret_reference_unresolved",
-                    format!(
-                        "{}: MCP server `{server}` key `{key}`: it references a secret that could \
-                         not be resolved, so it was not written",
-                        adapter.name
-                    ),
-                )
-                .with_path(format!("mcp.{server}")),
-            );
+        if !resolved.is_empty() {
+            kept.insert(key.clone(), resolved);
         }
     }
     kept

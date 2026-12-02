@@ -17,7 +17,7 @@
 //!   agents cannot restrict tools — and any non-canonical frontmatter key)
 //!   are skipped with a warning.
 
-use serde_json::Map;
+use serde_json::{Map, Value as JsonValue};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value};
 
 use super::{
@@ -93,6 +93,8 @@ pub static ADAPTER: Adapter = Adapter {
         Capability::Hooks,
         Capability::Skills,
         Capability::Subagents,
+        Capability::McpStartupTimeout,
+        Capability::McpToolTimeout,
     ],
     files: &[CONFIG, HOOKS, INSTRUCTIONS],
     provider_kinds: &[
@@ -215,6 +217,8 @@ fn render_config(
         doc["model"] = toml_edit::value(model.clone());
     }
 
+    render_settings(desired, &mut doc)?;
+
     if !desired.mcp.is_empty() {
         if !doc.contains_key("mcp_servers") {
             let mut table = Table::new();
@@ -266,6 +270,18 @@ fn render_config(
                         }
                     }
                 }
+                if let Some(timeout) = server.startup_timeout_sec {
+                    table.insert(
+                        "startup_timeout_sec",
+                        toml_edit::value(timeout_value(timeout, name, "startup_timeout_sec")?),
+                    );
+                }
+                if let Some(timeout) = server.tool_timeout_sec {
+                    table.insert(
+                        "tool_timeout_sec",
+                        toml_edit::value(timeout_value(timeout, name, "tool_timeout_sec")?),
+                    );
+                }
                 mcp.insert(name, Item::Table(table));
             }
         }
@@ -276,6 +292,85 @@ fn render_config(
         contents: doc.to_string(),
     });
     Ok(())
+}
+
+fn timeout_value(timeout: u64, server: &str, field: &str) -> Result<i64, MusterError> {
+    i64::try_from(timeout).map_err(|_| MusterError::InvalidConfig {
+        message: format!("MCP server `{server}` {field} is too large for Codex"),
+        path: Some(format!("mcp.{server}.{field}")),
+    })
+}
+
+fn render_settings(desired: &Desired, doc: &mut DocumentMut) -> Result<(), MusterError> {
+    let Some(extra) = desired.agents.settings.get("codex") else {
+        return Ok(());
+    };
+    for (key, value) in extra {
+        let item = json_to_toml_item(value)?;
+        if key == "features" {
+            let extra_features =
+                item.as_table_like()
+                    .ok_or_else(|| MusterError::InvalidConfig {
+                        message: "agents.settings.codex.features must be a table".into(),
+                        path: Some("agents.settings.codex.features".into()),
+                    })?;
+            if doc.get("features").is_none() {
+                doc.insert(key, item);
+                continue;
+            }
+            let features =
+                doc[key]
+                    .as_table_like_mut()
+                    .ok_or_else(|| MusterError::InvalidConfig {
+                        message: "cannot merge Codex features: existing `features` is not a table"
+                            .into(),
+                        path: Some(CONFIG.path.into()),
+                    })?;
+            for (feature, value) in extra_features.iter() {
+                features.insert(feature, value.clone());
+            }
+        } else {
+            doc.insert(key, item);
+        }
+    }
+    Ok(())
+}
+
+fn json_to_toml_item(value: &JsonValue) -> Result<Item, MusterError> {
+    json_to_toml_value(value).map(Item::Value)
+}
+
+fn json_to_toml_value(value: &JsonValue) -> Result<Value, MusterError> {
+    match value {
+        JsonValue::Null => Err(MusterError::InvalidConfig {
+            message: "Codex settings cannot contain null values".into(),
+            path: Some("agents.settings.codex".into()),
+        }),
+        JsonValue::Bool(value) => Ok(Value::from(*value)),
+        JsonValue::Number(value) => value
+            .as_i64()
+            .map(Value::from)
+            .or_else(|| value.as_f64().map(Value::from))
+            .ok_or_else(|| MusterError::InvalidConfig {
+                message: "Codex settings contain an unsupported number".into(),
+                path: Some("agents.settings.codex".into()),
+            }),
+        JsonValue::String(value) => Ok(Value::from(value.clone())),
+        JsonValue::Array(values) => {
+            let mut array = Array::new();
+            for value in values {
+                array.push(json_to_toml_value(value)?);
+            }
+            Ok(Value::Array(array))
+        }
+        JsonValue::Object(values) => {
+            let mut table = InlineTable::new();
+            for (key, value) in values {
+                table.insert(key, json_to_toml_value(value)?);
+            }
+            Ok(Value::InlineTable(table))
+        }
+    }
 }
 
 fn render_hooks(

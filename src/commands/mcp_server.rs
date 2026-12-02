@@ -264,6 +264,8 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         args: params.get_list("args"),
         env: pairs(params, "env")?,
         runtime_secrets,
+        startup_timeout_sec: previous.and_then(|server| server.startup_timeout_sec),
+        tool_timeout_sec: previous.and_then(|server| server.tool_timeout_sec),
         url: url.map(str::to_owned),
         headers: pairs(params, "header")?,
     };

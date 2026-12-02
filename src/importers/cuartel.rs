@@ -162,6 +162,8 @@ fn read_mcp_json(path: &Path, text: &str, proposal: &mut Proposal) -> Result<(),
             args,
             env: map("env"),
             runtime_secrets: None,
+            startup_timeout_sec: None,
+            tool_timeout_sec: None,
             url: string("url"),
             headers: map("headers"),
         };

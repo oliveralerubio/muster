@@ -64,6 +64,7 @@ pub static ADAPTER: Adapter = Adapter {
         Capability::AiProviders,
         Capability::Skills,
         Capability::Subagents,
+        Capability::McpToolTimeout,
     ],
     files: &[CONFIG, INSTRUCTIONS],
     provider_kinds: &[
@@ -154,6 +155,17 @@ fn render(desired: &Desired, current: &Current, plan: &mut RenderPlan) -> Result
                         entry.insert("headers".into(), string_map(headers));
                     }
                 }
+            }
+            if let Some(timeout) = server.tool_timeout_sec {
+                let timeout = timeout.checked_mul(1_000).ok_or_else(|| {
+                    MusterError::InvalidConfig {
+                        message: format!(
+                            "MCP server `{name}` tool_timeout_sec is too large for OpenCode milliseconds"
+                        ),
+                        path: Some(format!("mcp.{name}.tool_timeout_sec")),
+                    }
+                })?;
+                entry.insert("timeout".into(), timeout.into());
             }
             servers.insert(name.clone(), Value::Object(entry));
         }

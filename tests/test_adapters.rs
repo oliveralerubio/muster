@@ -11,6 +11,7 @@
 mod support;
 
 use serde_json::Value;
+use std::io::Write;
 use support::MusterEnv;
 
 /// Minimal config repo declaring the three adapters, shared AGENTS.md and one MCP stdio server.
@@ -436,6 +437,92 @@ fn codex_adapter_writes_config_toml_with_mcp_server() {
         "codex MCP server must be a TOML table: {config}"
     );
     assert!(config.contains("npx"), "command must be present: {config}");
+}
+
+#[test]
+fn mcp_timeouts_translate_to_codex_and_opencode_and_warn_elsewhere() {
+    let env = MusterEnv::new();
+    write_manifest(
+        &env,
+        r#"
+version = 1
+
+[agents]
+enabled = ["claude", "codex", "opencode"]
+
+[mcp.remote]
+url = "https://mcp.example.com"
+startup_timeout_sec = 7
+tool_timeout_sec = 11
+"#,
+    );
+
+    let (output, envelope) = env.run_json(&["agents", "apply", "--yes", "--format", "json"]);
+    assert!(output.status.success(), "{}", envelope.raw);
+    let codex = std::fs::read_to_string(env.path().join(".codex/config.toml")).unwrap();
+    assert!(codex.contains("startup_timeout_sec = 7"), "{codex}");
+    assert!(codex.contains("tool_timeout_sec = 11"), "{codex}");
+    let opencode: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.path().join(".config/opencode/opencode.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(opencode["mcp"]["remote"]["timeout"], 11_000);
+    let diagnostics = envelope.diagnostics().as_array().unwrap();
+    assert!(diagnostics.iter().any(|item| {
+        item["code"] == "unsupported_feature"
+            && item["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("startup timeouts"))
+    }));
+}
+
+#[test]
+fn codex_settings_merge_features_and_reject_managed_tables() {
+    let env = MusterEnv::new();
+    write_manifest(
+        &env,
+        r#"
+version = 1
+
+[agents]
+enabled = ["codex"]
+
+[agents.settings.codex.features]
+apps = false
+"#,
+    );
+    let codex_dir = env.path().join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        "[features]\nmulti_agent_v2 = true\n",
+    )
+    .unwrap();
+    env.run(&["agents", "apply", "--agent", "codex", "--yes"])
+        .assert()
+        .success();
+    let config = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap();
+    assert!(config.contains("apps = false"), "{config}");
+    assert!(config.contains("multi_agent_v2 = true"), "{config}");
+
+    write_manifest(
+        &env,
+        r#"
+version = 1
+
+[agents]
+enabled = ["codex"]
+
+[agents.settings.codex.mcp_servers.rea]
+url = "https://example.invalid"
+"#,
+    );
+    env.run(&["agents", "apply", "--agent", "codex", "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "agents.settings.codex.mcp_servers",
+        ));
 }
 
 #[test]
@@ -998,6 +1085,47 @@ env = { SECRET_KEY = "native://core/api_key", PLAIN = "allowed" }
     let codex = std::fs::read_to_string(home.join(".codex/config.toml")).expect("codex config");
     assert!(!codex.contains("SECRET_KEY"));
     assert!(codex.contains("PLAIN"));
+}
+
+#[test]
+fn secret_references_interpolate_inside_mcp_headers() {
+    let env = MusterEnv::new();
+    env.run(&["init", "--yes"]).assert().success();
+    env.run(&[
+        "secret",
+        "add",
+        "mcp/token",
+        "--value-stdin",
+        "--allow",
+        "codex",
+    ])
+    .write_stdin("header-secret")
+    .assert()
+    .success();
+    let cfg = env.config_dir();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(cfg.join("muster.toml"))
+        .unwrap()
+        .write_all(
+            br#"
+[agents]
+enabled = ["codex"]
+
+[mcp.remote]
+url = "https://mcp.example.com"
+
+[mcp.remote.headers]
+Authorization = "Bearer ${native://mcp/token}"
+"#,
+        )
+        .unwrap();
+    env.run(&["agents", "apply", "--agent", "codex", "--yes"])
+        .assert()
+        .success();
+    let config = std::fs::read_to_string(env.path().join(".codex/config.toml")).unwrap();
+    assert!(config.contains("Bearer header-secret"), "{config}");
+    assert!(!config.contains("native://mcp/token"), "{config}");
 }
 
 #[test]

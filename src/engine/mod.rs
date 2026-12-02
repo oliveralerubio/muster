@@ -37,7 +37,7 @@ use crate::installer;
 use crate::manifest::{self, Manifest};
 use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
-use crate::secrets::{self, SecretValue};
+use crate::secrets::SecretValue;
 use store::recovery::{Applying, Effect, Staged};
 use store::{Approved, Record, State};
 
@@ -1999,26 +1999,25 @@ fn resolve_secrets(
             continue;
         }
         for (key, value) in server.env.iter().chain(&server.headers) {
-            if !secrets::is_reference(value)
-                || resolved.contains_key(value)
-                || failed.contains(value)
-            {
-                continue;
-            }
-            match secret_providers.resolve(value) {
-                Ok(secret) => {
-                    resolved.insert(value.clone(), secret);
+            for reference in adapters::secret_references(value) {
+                if resolved.contains_key(&reference) || failed.contains(&reference) {
+                    continue;
                 }
-                Err(err) => {
-                    failed.insert(value.clone());
-                    ctx.diag(
-                        Diagnostic::new(
-                            Severity::Warning,
-                            err.code(),
-                            format!("MCP server `{name}` key `{key}`: {err}"),
-                        )
-                        .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
-                    );
+                match secret_providers.resolve(&reference) {
+                    Ok(secret) => {
+                        resolved.insert(reference, secret);
+                    }
+                    Err(err) => {
+                        failed.insert(reference);
+                        ctx.diag(
+                            Diagnostic::new(
+                                Severity::Warning,
+                                err.code(),
+                                format!("MCP server `{name}` key `{key}`: {err}"),
+                            )
+                            .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
+                        );
+                    }
                 }
             }
         }

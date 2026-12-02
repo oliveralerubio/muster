@@ -721,6 +721,16 @@ impl Manifest {
                         }
                     }
                 }
+                if agent == "codex" {
+                    for key in values.keys() {
+                        if crate::adapters::config::CODEX_RESERVED_SETTINGS.contains(&key.as_str())
+                        {
+                            return Err(invalid(format!(
+                                "agents.settings.codex.{key}: managed by Muster; use its dedicated config"
+                            )));
+                        }
+                    }
+                }
             }
             for (agent, id) in &agents.ai_providers {
                 let known = manifest.ai_providers.contains_key(id)

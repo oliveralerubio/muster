@@ -68,6 +68,10 @@ pub struct Toggles {
 pub const CLAUDE_RESERVED_SETTINGS: &[&str] =
     &["apiKeyHelper", "env", "model", "permissions", "hooks"];
 
+/// Codex config keys rendered by dedicated Muster configuration.
+pub const CODEX_RESERVED_SETTINGS: &[&str] =
+    &["model", "model_provider", "model_providers", "mcp_servers"];
+
 pub fn parse_toggle(item: &str) -> Result<(&str, &str, Option<&str>), String> {
     let (kind, rest) = item
         .split_once(':')
@@ -252,6 +256,12 @@ pub struct McpServer {
     /// Resolve stdio environment secrets when the server starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_secrets: Option<bool>,
+    /// Seconds Codex may wait for the server process to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_timeout_sec: Option<u64>,
+    /// Seconds an MCP tool call may run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_timeout_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
