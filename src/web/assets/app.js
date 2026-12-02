@@ -408,9 +408,9 @@ function commandBlock(command, copyLabel, note) {
 }
 
 function buildJoinCommands(remoteUrl, signerFingerprint) {
-  const pull = `muster sync --remote ${shellQuote(remoteUrl)} --pull`
+  const join = `muster join ${shellQuote(remoteUrl)}`
     + (signerFingerprint ? ` --expect-signer ${shellQuote(signerFingerprint)}` : "");
-  return `${pull}\nmuster enroll`;
+  return join;
 }
 
 const ONBOARDING_DISMISSED_KEY = "muster-onboarding-dismissed";
@@ -648,7 +648,7 @@ function emptyCard(title, ...items) {
 }
 
 function renderWelcome(ob) {
-  showCli("muster init");
+  showCli("muster init --only-detected --import");
   const configPath = ob && ob.config_path ? ob.config_path : "~/.config/muster";
   const checkBtn = button("Check again", () => show("dashboard"), "primary");
   const welcomeCard = el("section", { class: "welcome-card", "aria-labelledby": "welcome-title" },
@@ -661,19 +661,19 @@ function renderWelcome(ob) {
       el("div", { class: "welcome-option" },
         el("h3", {}, el("span", { class: "welcome-step-num", "aria-hidden": "true" }, "1"), "Start a new fleet on this machine"),
         el("p", {}, "Create your config repository, local machine identity, and offline recovery key."),
-        commandBlock("muster init", "Copy command", "run in your terminal")),
+        commandBlock("muster init --only-detected --import", "Copy command", "run in your terminal")),
       el("div", { class: "welcome-option" },
         el("h3", {}, el("span", { class: "welcome-step-num", "aria-hidden": "true" }, "2"), "Join an existing fleet"),
-        el("p", {}, "Pull your fleet repository from Git, then submit an enrollment request for this machine."),
-        commandBlock("muster sync --remote <git-url> --pull\nmuster enroll", "Copy commands", "run on this machine"))),
+        el("p", {}, "Pull your fleet repository from Git and submit an enrollment request for this machine."),
+        commandBlock("muster join <git-url>", "Copy command", "run on this machine"))),
     el("div", { class: "welcome-foot" },
-      el("p", {}, "After running ", el("code", {}, "muster init"), " or enrolling, click Check again to open the live Dashboard."),
+      el("p", {}, "After running either command in your terminal, click Check again to open the live Dashboard."),
       button("Check again", () => show("dashboard"), "primary")));
   render("Dashboard", [checkBtn], welcomeCard);
 }
 
 function renderUninitializedTab(tabTitle, ob) {
-  showCli("muster init");
+  showCli("muster init --only-detected --import");
   const configPath = ob && ob.config_path ? ob.config_path : "~/.config/muster";
   render(tabTitle || "Setup required", [button("Check again", () => show(current), "primary")],
     el("section", { class: "empty-card setup-notice", "aria-labelledby": "setup-notice-title" },
@@ -681,10 +681,9 @@ function renderUninitializedTab(tabTitle, ob) {
       el("p", {},
         "No Muster configuration exists at ",
         el("code", {}, configPath),
-        " yet. Run ",
-        el("code", {}, "muster init"),
-        " to start a new fleet, or pull an existing fleet repository and enroll."),
-      commandBlock("muster init", "Copy command", "run in your terminal"),
+        " yet. Start a new fleet with the guided command below, or join an existing fleet with ",
+        el("code", {}, "muster join <git-url>"), "."),
+      commandBlock("muster init --only-detected --import", "Copy command", "run in your terminal"),
       el("div", { class: "empty-actions" },
         button("Go to Welcome setup", () => show("dashboard"), "primary"),
         button("Check again", () => show(current)))));
@@ -915,11 +914,9 @@ const views = {
       : el("div", { class: "empty-state" },
         el("p", {},
           "No machines in fleet. To start a new fleet here, run ",
-          el("code", {}, "muster init"),
-          ". To join an existing fleet, pull its config repo with ",
-          el("code", {}, "muster sync --remote <url> --pull"),
-          " and run ",
-          el("code", {}, "muster enroll"),
+          el("code", {}, "muster init --only-detected --import"),
+          ". To join an existing fleet, run ",
+          el("code", {}, "muster join <url>"),
           ", or run ",
           el("code", {}, "muster machine add <host>"),
           " from an admin machine."),
@@ -1155,7 +1152,7 @@ const views = {
           hasActions ? (m.is_current ? "" : el("span", { class: "actions" },
             button("Sync", () => act(`Sync machine ${m.name} over SSH now?`, "machine/sync", { name: m.name })),
             button("Remove", () => act(`Remove machine ${m.name}?`, "machine/rm", { name: m.name }), "danger"))) : null].filter((c) => c !== null)),
-        emptyCard("No machines enrolled yet", "Run ", el("code", {}, "muster init"), " on this machine to start a fleet, or ", el("code", {}, "muster machine add <host>"), " to enroll another machine over SSH."),
+        emptyCard("No machines enrolled yet", "Run ", el("code", {}, "muster init --only-detected --import"), " on this machine to start a fleet, or ", el("code", {}, "muster machine add <host>"), " to enroll another machine over SSH."),
         "machines-table" + (hasActions ? " actions-end" : ""),
         widths),
       assignForm ? [sectionHead("Assign role or profile"), assignForm] : null,
@@ -1167,7 +1164,7 @@ const views = {
           el("span", { class: "actions" },
             button("Approve", () => act(`Approve enrollment of machine ${p.name}?`, "approve", { name: p.name })),
             button("Reject", () => act(`Reject the enrollment request of machine ${p.name}? Its recorded approvals are discarded.`, "reject", { name: p.name }), "danger"))]),
-        emptyCard("No pending requests", "On the new machine, run ", el("code", {}, "muster sync --remote <url> --pull"), " then ", el("code", {}, "muster enroll"), ", or run ", el("code", {}, "muster machine add <host>"), " from an enrolled admin machine over SSH.")),
+        emptyCard("No pending requests", "On the new machine, run ", el("code", {}, "muster join <url>"), ", or run ", el("code", {}, "muster machine add <host>"), " from an enrolled admin machine over SSH.")),
       diagnostics(data));
     setCount(`${machines.length} ${machines.length === 1 ? "machine" : "machines"}`
       + (pending.length ? `, ${pending.length} pending` : ""));
@@ -2017,7 +2014,7 @@ async function show(name, opts) {
     } else if (ob && ob.initialized === false) {
       if (name === "dashboard") renderWelcome(ob);
       else renderUninitializedTab(destName || name, ob);
-      showCli("muster init");
+      showCli("muster init --only-detected --import");
     } else {
       if (!skillsDotLoaded && ob && ob.initialized === true) refreshSkillsDot();
       await views[name](token, ob);
@@ -2536,7 +2533,7 @@ function openMcpEdit(server) {
 }
 
 // Add-a-machine dialog: shows remote setup guidance when no Git remote is
-// configured, or prefilled Git join commands (with signer fingerprint) plus
+// configured, or a prefilled Git join command (with signer fingerprint) plus
 // the SSH one-liner once a remote exists.
 const machineAddDialog = $("#machine-add");
 let machineAddOpener = null;
@@ -2558,8 +2555,8 @@ async function openAddMachineDialog(fallbackOb) {
     body.replaceChildren(
       el("div", { class: "machine-add-section" },
         el("h3", {}, "Option 1: Join via Git"),
-        el("p", {}, "Run these commands on the new machine to pull this fleet (verified against its signer) and submit an enrollment request:"),
-        commandBlock(joinCmds, "Copy join commands", "run on the new machine"),
+        el("p", {}, "Run this command on the new machine to pull this fleet (verified against its signer) and submit an enrollment request:"),
+        commandBlock(joinCmds, "Copy join command", "run on the new machine"),
         el("p", { class: "muted" },
           "After enrolling on the new machine, run ",
           el("code", {}, "muster sync --pull"),

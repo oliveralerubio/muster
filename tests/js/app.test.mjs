@@ -1055,9 +1055,9 @@ async function testDashboardShowsOnboardingAndPendingMachines() {
   await flush();
   const text = (node) => (typeof node === "string" ? node : [node.textContent || "", ...(node.children || []).map(text)].join(" "));
   const emptyDash = text(view);
-  assert.match(emptyDash, /muster init/, "Empty dashboard explains muster init for a new fleet");
-  assert.match(emptyDash, /muster sync --remote <url> --pull/, "Empty dashboard explains pulling existing fleet");
-  assert.match(emptyDash, /muster enroll/, "Empty dashboard explains muster enroll for joining a fleet");
+  assert.match(emptyDash, /muster init --only-detected --import/, "Empty dashboard explains the guided init command");
+  assert.match(emptyDash, /muster join <url>/, "Empty dashboard explains joining an existing fleet");
+  assert.doesNotMatch(emptyDash, /muster enroll/, "Empty dashboard does not split joining into a second command");
 
   setResponder((call) => {
     if (call.path === "status") {
@@ -1394,19 +1394,23 @@ async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
 
   const welcomeText = renderText(view);
   assert.match(welcomeText, /Welcome to Muster/, "renders Welcome to Muster heading");
-  assert.match(welcomeText, /muster init/, "includes muster init command");
-  assert.match(welcomeText, /muster sync --remote <git-url> --pull/, "includes fleet join pull command");
-  assert.match(welcomeText, /muster enroll/, "includes muster enroll command");
+  assert.match(welcomeText, /muster init --only-detected --import/, "includes the guided init command");
+  assert.match(welcomeText, /muster join <git-url>/, "includes the one-command fleet join flow");
+  assert.doesNotMatch(welcomeText, /muster sync --remote <git-url> --pull/, "does not lead with the older two-command join flow");
+  assert.doesNotMatch(welcomeText, /muster enroll/, "does not lead with a separate enrollment command");
   assert.doesNotMatch(welcomeText, /Diagnostics/, "must not show a failed Diagnostics table");
   assert.ok(liveButton("Check again"), "includes Check again button");
-  assert.equal(need("cli").textContent, "muster init", "footer CLI shows muster init");
+  assert.equal(need("cli").textContent, "muster init --only-detected --import", "footer CLI shows the guided init command");
 
   // Navigating to a fleet-requiring tab while uninitialized shows a friendly setup notice.
   const tabMark = baseline();
   await sandbox.show("machines");
   await flush();
   assert.equal(callSince(tabMark, "machines"), undefined, "uninitialized Machines tab must not call /api/machines");
-  assert.match(renderText(view), /Initialize Muster before opening/, "uninitialized tab shows friendly setup notice");
+  const setupText = renderText(view);
+  assert.match(setupText, /Initialize Muster before opening/, "uninitialized tab shows friendly setup notice");
+  assert.match(setupText, /muster init --only-detected --import/, "uninitialized tab keeps the guided init command");
+  assert.match(setupText, /muster join <git-url>/, "uninitialized tab names the one-command join flow");
 
   // Once initialized, clicking Check again on Dashboard transitions to the live Dashboard.
   await sandbox.show("dashboard");
@@ -1482,7 +1486,7 @@ async function testSoloDashboardChecklistUpdatesDismissesAndHidesWhenComplete() 
   await flush();
   const partial = renderText(view);
   assert.match(partial, /2 of 4 complete/, "checks off completed steps after successful sync");
-  assert.match(partial, /muster sync --remote git@github\.com:solo\/fleet\.git --pull --expect-signer SHA256:abcdef123456/, "shows real join command with signer fingerprint");
+  assert.match(partial, /muster join git@github\.com:solo\/fleet\.git --expect-signer SHA256:abcdef123456/, "shows real join command with signer fingerprint");
   assert.match(partial, /muster sync --pull/, "mentions admin-side pull before approving");
 
   // Team mode hides the solo checklist even with 1 machine.
@@ -1542,6 +1546,7 @@ async function testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands()
 
   await sandbox.show("machines");
   await flush();
+  assert.match(renderText(view), /muster join <url>/, "machines view keeps the one-command join flow in its empty state");
   assert.ok(liveButton("Add a machine"), "Machines view has Add a machine button");
   liveButton("Add a machine").fire("click");
   await flush();
@@ -1567,11 +1572,11 @@ async function testMachinesAddDialogShowsRemoteGuidanceAndPrefillsJoinCommands()
   const withRemoteText = renderText(machineAddBody);
   assert.match(
     withRemoteText,
-    /muster sync --remote https:\/\/github\.com\/org\/muster-fleet\.git --pull --expect-signer SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/,
-    "reopening dialog prefills fresh remote URL and signer fingerprint without reloading Machines"
+    /muster join https:\/\/github\.com\/org\/muster-fleet\.git --expect-signer SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/,
+    "reopening dialog prefills a single join command with the fresh remote URL and signer fingerprint"
   );
-  assert.match(withRemoteText, /muster enroll/, "includes muster enroll step");
-  assert.match(withRemoteText, /muster sync --pull/, "instructs admin to pull before approving");
+  assert.doesNotMatch(withRemoteText, /muster enroll/, "single join command publishes the enrollment request");
+  assert.match(withRemoteText, /muster sync --pull/, "explains the admin-side fetch before approval");
   assert.match(withRemoteText, /muster machine add <ssh-host>/, "includes SSH one-liner option");
   machineAddClose.fire("click");
   setResponder();

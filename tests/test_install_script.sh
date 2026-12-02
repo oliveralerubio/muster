@@ -255,6 +255,8 @@ run_install sh MOCK_UNAME_S=Darwin MOCK_UNAME_M=arm64 \
     MUSTER_VERSION=0.1.0 MUSTER_INSTALL_DIR="$dest"
 assert_eq "install exits 0" "$status" "0"
 assert_contains "install output confirms success" "$output" "Installed $dest/muster"
+assert_contains "install output gives the first setup command" "$output" "muster init --only-detected --import"
+assert_contains "install output gives the admin panel command" "$output" "muster ui"
 assert_contains "install normalizes version without v prefix" "$(cat "$requests")" \
     "https://github.com/oliveralerubio/muster/releases/download/v0.1.0/muster-v0.1.0-aarch64-apple-darwin.tar.gz"
 assert_contains "install downloads SHA256SUMS" "$(cat "$requests")" "SHA256SUMS"

@@ -169,6 +169,18 @@ fn onboarding_and_daily_commands_print_text_and_keep_json_envelopes() {
     assert_human(&["init"], &stdout);
     assert!(stdout.contains("Initialized Muster on 'box'"), "{stdout}");
     assert!(stdout.contains("Next steps:"), "{stdout}");
+    assert!(
+        stdout.contains("muster sync --remote <git-url>"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("muster sync                      apply locally"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("muster ui                        open the local web panel"),
+        "{stdout}"
+    );
     assert!(stdout.contains("muster agents apply"), "{stdout}");
     assert!(
         stdout.contains("muster sync --remote <git-url>"),

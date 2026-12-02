@@ -221,6 +221,10 @@ main() {
 
     log "Installed $MUSTER_INSTALL_DIR/muster ($tag, $target)."
     warn_if_not_in_path
+    log ""
+    log "Next steps:"
+    log "  muster init --only-detected --import   initialize and import local agent config"
+    log "  muster ui                             open the local admin panel"
 }
 
 # When sourced (tests, or shell integration), only define functions.

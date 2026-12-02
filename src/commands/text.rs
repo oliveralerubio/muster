@@ -132,14 +132,18 @@ pub(crate) fn init(r: &Value) -> String {
         ));
     }
     t.push_str("\nNext steps:\n");
+    t.push_str(
+        "  muster sync --remote <git-url>   publish this setup and apply it to the agents\n",
+    );
+    t.push_str("  muster sync                      apply locally without a Git remote\n");
+    t.push_str("  muster ui                        open the local web panel\n");
+    t.push_str("\nFor manual control:\n");
     t.push_str("  muster agents apply              write the shared config into each agent\n");
     if !agents.is_empty() {
         t.push_str(
             "  muster skill import --all        import the skills your agents already have\n",
         );
     }
-    t.push_str("  muster sync --remote <git-url>   publish the fleet to your own Git remote\n");
-    t.push_str("  muster ui                        open the local web panel\n");
     t
 }
 
