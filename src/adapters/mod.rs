@@ -715,8 +715,12 @@ fn resolve_mcp_map(
                 resolved.clear();
                 break;
             };
-            let placeholder = format!("${{{reference}}}");
-            resolved = resolved.replace(&placeholder, secret.expose());
+            if value == reference.as_str() {
+                resolved = secret.expose().to_owned();
+            } else {
+                let placeholder = format!("${{{reference}}}");
+                resolved = resolved.replace(&placeholder, secret.expose());
+            }
         }
         if !resolved.is_empty() {
             kept.insert(key.clone(), resolved);
