@@ -230,6 +230,11 @@ fn xdg_dir(var: &str, home: Option<&Path>, fallback: &str) -> Result<PathBuf, Mu
     }
 }
 
+/// This machine's state dir as every command resolves it from the environment.
+pub fn default_state_dir() -> Result<PathBuf, MusterError> {
+    state_dir(env_path("HOME").as_deref())
+}
+
 fn state_dir(home: Option<&Path>) -> Result<PathBuf, MusterError> {
     if cfg!(target_os = "macos") && env_path("XDG_STATE_HOME").is_none() {
         return Ok(require_home(home)?.join("Library/Application Support/muster"));

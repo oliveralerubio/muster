@@ -8,6 +8,7 @@ pub mod effective;
 pub mod enroll;
 pub mod group;
 pub mod history;
+pub mod hub;
 pub mod import;
 pub mod init;
 pub mod invite;

@@ -82,6 +82,16 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             Err(std::fs::TryLockError::Error(e)) => return Err(sync_io(e)),
         }
     };
+    // A machine that serves its fleet to invited machines keeps serving it.
+    if !ctx.dry_run && crate::hub::is_hub(&ctx.state_dir) {
+        if let Err(e) = crate::hub::ensure_running(&ctx.config_dir, &ctx.state_dir) {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "hub_not_running",
+                e.to_string(),
+            ));
+        }
+    }
     let mut result = sync(ctx, params);
     if !ctx.dry_run {
         let outcome = match &result {

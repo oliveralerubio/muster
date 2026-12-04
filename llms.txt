@@ -15,7 +15,8 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 
 ## Install and quick start
 
-- Install binary (Linux, macOS, WSL2): `curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh` (installs `~/.local/bin/muster`; put `~/.local/bin` on `PATH`)
+- Install binary (Linux, macOS, WSL2): `curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh` (on a new machine it also runs `muster start` and prints the line for the next machine)
+- Second machine: paste the printed `curl ... | MUSTER_INVITE=mj1... sh` line, or run `MUSTER_INVITE=mj1... muster join`; `muster hub invite` prints a new invite
 - Build from source: `git clone https://github.com/oliveralerubio/muster && cd muster && cargo install --path .`
 - Quick start: `muster init && muster agents apply && muster ui`
 - Sync across machines: `muster sync --remote <git-url>` (or `muster machine add <ssh-host>` to enroll a remote machine over SSH)
@@ -43,6 +44,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 
 ## Guides and reference
 
+- [Add your next machine with one line](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/add-a-machine.md): `muster start`, `muster hub invite` and `muster join mj1...`; the hub, its Noise channel pinned in the invite, one-use invites, and limits.
 - [Connect a machine to Muster Cloud](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/cloud.md): Optional hosted transport (`muster cloud` login, workspaces, link, verified sync, export, and local cleanup).
 - [Updating Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/updating.md): `muster self update` (`--check`, `--version`), the opt-in `muster schedule enable --self-update`, SHA256SUMS verification and rollback to an older release.
 - [Releasing Muster](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/guides/releasing.md): Automatic releases after CI on `main`, static Linux builds, and the prerelease install gate.

@@ -362,6 +362,24 @@ Changes state: no.
 
 Parameters: none.
 
+## `hub`
+
+### `muster hub invite`
+
+Print the one command that adds another machine to this fleet (valid once, for an hour; this machine serves the fleet to it, no Git remote needed).
+
+Changes state: yes.
+
+Parameters: none.
+
+### `muster hub serve`
+
+Serve this fleet to invited machines (started in the background by `muster hub invite` and `muster sync`).
+
+Changes state: no.
+
+Parameters: none.
+
 ## `import`
 
 ### `muster import agents`
@@ -448,7 +466,7 @@ Changes state: yes.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `<remote>` | `string` | yes | Invitation link from `muster invite`, or the Git URL of the fleet's config repo (`muster trust show` on an enrolled machine prints the full command) |
+| `<remote>` | `string` | no | Invitation link from `muster invite`, a machine invite (`mj1...`) from `muster hub invite`, or the Git URL of the fleet's config repo (`muster trust show` on an enrolled machine prints the full command) [default: $MUSTER_INVITE] |
 | `--name` | `string` | no | Name of this machine in the fleet [default: hostname] |
 | `--wait` | `int` | no | With an invitation: seconds to wait for the approval before giving up [default: 600] |
 
@@ -1309,6 +1327,16 @@ Changes state: yes.
 | `<name>` | `string` | no | Skill to update |
 | `--all` | `bool` | no | Update every subscribed skill |
 | `--force` | `bool` | no | Overwrite local modifications |
+
+## `start`
+
+### `muster start`
+
+Set up this machine with no questions: create the fleet (importing what your agents already use), apply it, and print the one command that adds your next machine.
+
+Changes state: no.
+
+Parameters: none.
 
 ## `status`
 

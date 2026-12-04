@@ -19,6 +19,7 @@ pub mod fleet;
 pub mod fleet_state;
 pub mod git;
 pub mod hash;
+pub mod hub;
 pub mod identity;
 pub mod importers;
 pub mod installer;

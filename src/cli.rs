@@ -29,6 +29,15 @@ where
     T: Into<OsString>,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // Git runs this binary as `git-remote-muster` for `muster://` remotes.
+    if args
+        .first()
+        .and_then(|a| std::path::Path::new(a).file_name())
+        .is_some_and(|n| n == crate::hub::HELPER_NAME)
+    {
+        return crate::hub::remote_helper(&args);
+    }
+    crate::hub::activate_helper();
     let matches = match parse_args(&args) {
         Ok(matches) => matches,
         Err(err) => return clap_failure(&err, &args),
@@ -453,6 +462,10 @@ const GROUPS: &[(&str, &str)] = &[
     (
         "remote-agent",
         "Issue and revoke tokens for agents that reach `muster mcp --http`",
+    ),
+    (
+        "hub",
+        "Serve this fleet to invited machines over an encrypted peer channel",
     ),
     ("schedule", "Run `muster sync` on a timer"),
     ("self", "Update this Muster installation"),

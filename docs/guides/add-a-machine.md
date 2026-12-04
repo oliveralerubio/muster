@@ -1,0 +1,85 @@
+# Add your next machine with one line
+
+The fastest way to sync two machines needs no Git hosting, account or SSH key,
+and asks no questions.
+
+On the first machine:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
+```
+
+The installer installs `git` if it is missing (as root, or with `sudo` when it
+needs no password), adds `~/.local/bin` to your shell profile, and runs
+`muster start`. That creates your fleet, imports what your agents already use
+(instructions, MCP servers, skills, subagents), applies it, shows the recovery
+key once, and prints one line like this:
+
+```text
+To add another machine, run this there (works once, for the next hour):
+
+  curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | MUSTER_INVITE=mj1... sh
+```
+
+Paste that line on the second machine. It installs Muster, joins the fleet and
+applies its skills, MCP servers and secrets. Need another invite later? Run
+`muster hub invite` on any machine that serves the fleet. Muster already installed
+on the new machine? Run `MUSTER_INVITE=mj1... muster join` there (`muster join mj1...` works too, but shows the invite in the process list while it runs).
+
+## How it works
+
+`muster hub invite` makes the first machine the fleet's **hub**: it keeps a bare
+copy of the config repository in its state directory, makes it the repo's
+`origin`, and serves it to invited machines (`muster hub serve`, started in the
+background; every `muster sync` there starts it again if it stopped). The hub
+listens on TCP port 47390 (or a free port when that one is taken) on every
+interface.
+
+Every connection is an encrypted [Noise](https://noiseprotocol.org) `IK`
+channel (X25519, ChaCha20-Poly1305, SHA-256):
+
+- The **invite** carries the hub's public key, its addresses and a random
+  128-bit secret. A machine that is not the hub cannot answer for that key, so
+  a joining machine never talks to an impostor.
+- The secret works **once, for one hour**, and never crosses the network in
+  clear. The hub stores only its SHA-256.
+- With a valid secret the hub writes the new machine's enrollment request and
+  **approves it itself**, so its vault groups are re-encrypted for the new
+  machine. It then tells the new machine the fleet signer, which the new
+  machine pins before it accepts any history, exactly like `--expect-signer`.
+- The hub also tells the new machine the commit it serves and whether its own
+  machine approved every hook and MCP server at that commit. Only then, and
+  only when that exact commit arrives, does the new machine apply them without
+  asking. A change pushed in between waits for the new machine's own approval
+  (`muster sync` in a terminal).
+- The invite travels in the `MUSTER_INVITE` environment variable, never in a
+  process's arguments, so other accounts on a shared machine cannot read it
+  from the process list.
+- A join cut off after the hub admitted the machine can simply be run again:
+  the hub recognises the machine's key and answers again without a new invite.
+- Only one hub runs per machine, and it keeps its port across restarts so
+  machines that joined keep reaching it.
+- After that the hub serves Git only to the static keys it admitted whose
+  machine is still in the fleet with the same age key. `muster revoke` or
+  `muster machine rm` therefore also closes the hub to that machine.
+
+Git reaches the hub through the remote helper `git-remote-muster` (this same
+binary, linked as `<state>/bin/git-remote-muster`), so the joining machine's
+remote is `muster://<address>:<port>`. Signed fleet state, pins and every
+other check run on each pull as with any Git remote.
+
+When another machine pushes, the hub runs `muster sync` on itself, so a secret
+added on the second machine reaches the first one on its own. The second
+machine picks up changes on its next `muster sync` (or on its schedule, see
+`muster schedule enable`).
+
+## Limits
+
+- The hub must be on and reachable from the other machines (same network, a
+  VPN such as Tailscale, or a forwarded port). The invite lists the addresses
+  the hub found; set `MUSTER_HUB_ADDRS` (comma-separated `ip` or `ip:port`)
+  before `muster hub invite` to put others first.
+- A fleet that already syncs through its own Git remote keeps it: `muster
+  invite` refuses and names the `muster join <url>` command to use instead.
+- A team fleet that needs more than one admin approval cannot admit machines
+  through an invite; approve them with `muster approve`.

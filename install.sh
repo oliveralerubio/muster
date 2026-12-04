@@ -7,19 +7,31 @@
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
+#       installs Muster, then on a machine with no Muster config yet creates
+#       your fleet (`muster start`) and prints the one line for your next machine
+#   curl -fsSL .../install.sh | MUSTER_INVITE=<invite> sh
+#       installs Muster and joins the fleet that printed the invite (the
+#       invite stays out of process arguments; `sh -s -- join <invite>` also works)
+#
+# Without git it installs git first with the system package manager (as root,
+# or through sudo when that needs no password). It adds the install directory
+# to your shell profile when it is not on PATH yet.
 #
 #   ... | sh -s -- join '<invitation>'
 #       also joins a team from an invitation (`muster invite`): installs git
 #       when it is missing, puts Muster on your PATH, then runs `muster join`.
 #
 # Environment:
-#   MUSTER_VERSION      release tag to install, with or without the leading "v"
-#                       (default: latest published release)
-#   MUSTER_INSTALL_DIR  where to place the binary (default: ~/.local/bin)
-#   MUSTER_REPO         GitHub repository to download from
-#                       (default: oliveralerubio/muster)
-#   MUSTER_RELEASE_URL  base URL that serves SHA256SUMS and the tarballs of
-#                       the release (default: the GitHub release of the tag)
+#   MUSTER_VERSION        release tag to install, with or without the leading "v"
+#                         (default: latest published release)
+#   MUSTER_INSTALL_DIR    where to place the binary (default: ~/.local/bin)
+#   MUSTER_REPO           GitHub repository to download from
+#                         (default: oliveralerubio/muster)
+#   MUSTER_RELEASE_URL    base URL that serves SHA256SUMS and the tarballs of
+#                         the release (default: the GitHub release of the tag)
+#   MUSTER_INVITE         invite from `muster hub invite` on a machine of your fleet
+#   MUSTER_NO_SETUP=1     only install the binary (no git, no fleet, no join)
+#   MUSTER_NO_MODIFY_PATH=1  never edit shell profiles
 #
 # POSIX sh. Requires curl or wget, tar, and sha256sum or shasum.
 set -eu
@@ -27,6 +39,10 @@ set -eu
 MUSTER_REPO="${MUSTER_REPO:-oliveralerubio/muster}"
 MUSTER_VERSION="${MUSTER_VERSION:-}"
 MUSTER_INSTALL_DIR="${MUSTER_INSTALL_DIR:-$HOME/.local/bin}"
+MUSTER_RELEASE_URL="${MUSTER_RELEASE_URL:-}"
+MUSTER_NO_SETUP="${MUSTER_NO_SETUP:-0}"
+MUSTER_NO_MODIFY_PATH="${MUSTER_NO_MODIFY_PATH:-0}"
+MUSTER_INVITE="${MUSTER_INVITE:-}"
 
 log() {
     printf '%s\n' "$*"
@@ -167,81 +183,98 @@ verify_checksum() {
         die "checksum mismatch for $_name: expected $_expected, got $_actual. The download is corrupted or was tampered with; nothing was installed."
 }
 
-# Warn when the install directory is not on $PATH.
-warn_if_not_in_path() {
-    case ":$PATH:" in
-        *":$MUSTER_INSTALL_DIR:"*) ;;
-        *)
-            log ""
-            log "NOTE: $MUSTER_INSTALL_DIR is not in your PATH. Add this to your shell profile:"
-            log "  export PATH=\"$MUSTER_INSTALL_DIR:\$PATH\""
-            ;;
-    esac
-}
-
-# Run "$@" as root: directly when already root, else through sudo.
+# Run "$@" as root: directly, or through sudo when it needs no password.
 as_root() {
-    if [ "$(id -u)" = "0" ]; then
+    if [ "$(id -u 2>/dev/null || echo 1)" = 0 ]; then
         "$@"
-    elif have sudo; then
-        sudo "$@"
+    elif have sudo && sudo -n true 2>/dev/null; then
+        sudo -n "$@"
     else
         return 1
     fi
 }
 
-# Install git with the system package manager when it is missing: Muster
-# keeps the team's configuration in a Git repository.
+# Install git with the system package manager when it is missing.
 ensure_git() {
     have git && return 0
-    log "Muster needs git; installing it..."
-    if have apt-get; then
-        as_root sh -c 'DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git >/dev/null 2>&1'
+    log "Installing git (Muster keeps your fleet's history with it)..."
+    if have apk; then
+        as_root apk add --no-cache -q git >/dev/null
+    elif have apt-get; then
+        # Package lists already on disk usually suffice; refresh them only if not.
+        as_root sh -c 'export DEBIAN_FRONTEND=noninteractive
+            apt-get install -y -qq --no-install-recommends git >/dev/null 2>&1 ||
+            { apt-get update -qq >/dev/null &&
+              apt-get install -y -qq --no-install-recommends git >/dev/null; }'
     elif have dnf; then
-        as_root dnf install -y -q git
+        as_root dnf install -y -q git >/dev/null
     elif have yum; then
-        as_root yum install -y -q git
-    elif have apk; then
-        as_root apk add -q git
+        as_root yum install -y -q git >/dev/null
     elif have pacman; then
-        as_root pacman -S --noconfirm --needed git >/dev/null
+        as_root pacman -Sy --noconfirm --needed git >/dev/null
     elif have zypper; then
-        as_root zypper -q install -y git
+        as_root zypper -n -q install git >/dev/null
     elif have brew; then
-        brew install git
+        brew install -q git >/dev/null
     else
         false
-    fi || die "could not install git automatically; install git and run the same command again"
-    have git || die "git is still missing; install git and run the same command again"
+    fi || true
+    have git || die "Muster needs git and it could not be installed automatically; install git, then run this command again"
 }
 
-# Put $MUSTER_INSTALL_DIR on PATH for new shells (agents start `muster` by
-# name), once, in the profile of the user's shell.
-ensure_path() {
+# Echo the shell profile files to update for the user's login shell.
+profile_files() {
+    case "${SHELL:-}" in
+        */zsh) printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" ;;
+        */bash) printf '%s\n%s\n' "$HOME/.bashrc" "$HOME/.profile" ;;
+        */fish) printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/muster.fish" ;;
+        *) printf '%s\n' "$HOME/.profile" ;;
+    esac
+}
+
+# Put the install directory on PATH for new shells, when it is not there yet.
+ensure_in_path() {
     case ":$PATH:" in
         *":$MUSTER_INSTALL_DIR:"*) return 0 ;;
     esac
-    case "${SHELL:-}" in
-        */zsh) _rc="$HOME/.zshrc" ;;
-        */bash) _rc="$HOME/.bashrc" ;;
-        *) _rc="$HOME/.profile" ;;
-    esac
-    _line="export PATH=\"$MUSTER_INSTALL_DIR:\$PATH\""
-    if ! grep -qsF "$_line" "$_rc"; then
-        printf '\n# Added by the Muster installer\n%s\n' "$_line" >>"$_rc" &&
-            log "Added $MUSTER_INSTALL_DIR to PATH in $_rc (new terminals pick it up)."
+    if [ "$MUSTER_NO_MODIFY_PATH" = 1 ]; then
+        log ""
+        log "NOTE: $MUSTER_INSTALL_DIR is not in your PATH. Add this to your shell profile:"
+        log "  export PATH=\"$MUSTER_INSTALL_DIR:\$PATH\""
+        return 0
     fi
+    profile_files | while IFS= read -r _profile; do
+        if [ -f "$_profile" ] && grep -q "# added by the Muster installer" "$_profile" 2>/dev/null; then
+            continue
+        fi
+        mkdir -p "$(dirname "$_profile")" 2>/dev/null || continue
+        case "$_profile" in
+            *.fish) _line="fish_add_path \"$MUSTER_INSTALL_DIR\"" ;;
+            *) _line="export PATH=\"$MUSTER_INSTALL_DIR:\$PATH\"" ;;
+        esac
+        printf '\n%s # added by the Muster installer\n' "$_line" >>"$_profile" 2>/dev/null || continue
+    done
+    log "Added $MUSTER_INSTALL_DIR to PATH for new terminals (this one: export PATH=\"$MUSTER_INSTALL_DIR:\$PATH\")."
+}
+
+# Echo the config directory muster uses.
+muster_config_dir() {
+    printf '%s' "${MUSTER_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/muster}"
+}
+
+usage() {
+    die "usage: install.sh [join <invite>]"
 }
 
 main() {
-    join_token=""
+    join_arg="$MUSTER_INVITE"
     case "${1:-}" in
         "") ;;
         join)
-            [ -n "${2:-}" ] || die "usage: install.sh join '<invitation>'"
-            join_token="$2"
+            [ $# -eq 2 ] && [ -n "$2" ] || usage
+            join_arg="$2"
             ;;
-        *) die "unknown argument: $1 (usage: install.sh [join '<invitation>'])" ;;
+        *) usage ;;
     esac
     log "Installing Muster ($MUSTER_REPO)..."
 
@@ -289,23 +322,39 @@ main() {
     staged=""
 
     log "Installed $MUSTER_INSTALL_DIR/muster ($tag, $target)."
-    if [ -n "$join_token" ]; then
-        ensure_git
-        ensure_path
+    ensure_in_path
+    bin="$MUSTER_INSTALL_DIR/muster"
+    if [ "$MUSTER_NO_SETUP" = 1 ]; then
         log ""
-        # `curl ... | sh` feeds this script on stdin: give `muster join` the
-        # terminal instead, so it can ask before installing the team's code
-        # (MCP servers, hooks) on this machine.
-        if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
-            exec "$MUSTER_INSTALL_DIR/muster" join "$join_token" </dev/tty
-        fi
-        exec "$MUSTER_INSTALL_DIR/muster" join "$join_token"
+        log "Next steps:"
+        log "  muster start   set up this machine and print the command for your next one"
+        return 0
     fi
-    warn_if_not_in_path
     log ""
-    log "Next steps:"
-    log "  muster init --only-detected --import   initialize and import local agent config"
-    log "  muster ui                             open the local admin panel"
+    # A release older than this script cannot onboard on its own yet.
+    if ! "$bin" hub invite --help >/dev/null 2>&1; then
+        [ -z "$join_arg" ] ||
+            die "the latest Muster release cannot use invites yet; run this command again in a few minutes"
+        log "Next steps:"
+        log "  muster init --only-detected --import   initialize and import local agent config"
+        return 0
+    fi
+    if [ -n "$join_arg" ]; then
+        ensure_git
+        # `curl ... | sh` feeds this script on stdin: give `muster join` the
+        # terminal when there is one, so it can ask before installing code
+        # (MCP servers, hooks) nobody vouched for. The invite goes in the
+        # environment, never in the process arguments.
+        if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
+            MUSTER_INVITE="$join_arg" exec "$bin" join </dev/tty
+        fi
+        MUSTER_INVITE="$join_arg" exec "$bin" join </dev/null
+    elif [ -f "$(muster_config_dir)/muster.toml" ]; then
+        log "Muster is already set up here. Add another machine: muster hub invite"
+    else
+        ensure_git
+        "$bin" start </dev/null
+    fi
 }
 
 # When sourced (tests, or shell integration), only define functions.

@@ -15,7 +15,7 @@ is needed only when you let Muster download an agent CLI for you).
 curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
 ```
 
-The installer verifies the release tarball against `SHA256SUMS` and places `muster` in `~/.local/bin`. See [installation and pinned agent CLIs](docs/reference/installation.md) for `MUSTER_VERSION`, `MUSTER_INSTALL_DIR`, and `MUSTER_REPO` overrides, building from source with Cargo, and pinning agent CLIs in `muster.lock`.
+The installer verifies the release tarball against `SHA256SUMS`, places `muster` in `~/.local/bin` (and on your `PATH`), installs `git` if it is missing, and on a new machine runs `muster start`: your fleet is created from what your agents already use, and you get one line to paste on your next machine. Nothing asks a question. See [add your next machine with one line](docs/guides/add-a-machine.md). See [installation and pinned agent CLIs](docs/reference/installation.md) for `MUSTER_VERSION`, `MUSTER_INSTALL_DIR`, and `MUSTER_REPO` overrides, building from source with Cargo, and pinning agent CLIs in `muster.lock`.
 
 `muster self update` installs the latest release after checking its SHA-256 against the release's `SHA256SUMS`, and works while `muster` is running. `--check` only reports, and `--version <tag>` installs an exact (also older) release. `muster schedule enable --self-update` updates this machine before each scheduled sync. Muster never checks for updates on its own. See [Updating Muster](docs/guides/updating.md).
 
@@ -26,6 +26,22 @@ The Linux release binary is statically linked against musl, so it has no glibc
 requirement: it runs on any distribution, including Alpine and Debian 11.
 
 ## Quick start
+
+On the first machine:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
+```
+
+On the next machine, paste the line it printed:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | MUSTER_INVITE=mj1... sh
+```
+
+That is all two machines need: the first one serves the fleet to the machines it invites over an encrypted channel pinned in the invite, and approves them itself. `muster hub invite` prints a new line any time.
+
+To set things up step by step instead:
 
 ```sh
 muster init --only-detected --import  # config repo, identity, recovery key, vault; imports what your agents already use
@@ -90,7 +106,7 @@ With both Claude Code and Copilot enabled for a project, disabling a managed MCP
 
 ### How do I sync Claude Code, Codex, and OpenCode skills, subagents, and MCP servers across machines?
 
-Install Muster (`curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh`), run `muster init`, point at a Git remote (`muster sync --remote <url>`), join more machines with the `muster join` command that `muster trust show` prints, and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor, and GitHub Copilot.
+Run `curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh` on the first machine and paste the line it prints on the second; that is the whole setup (see [add your next machine with one line](docs/guides/add-a-machine.md)). To sync through your own Git remote instead, run `muster init`, point at a Git remote (`muster sync --remote <url>`), join more machines with the `muster join` command that `muster trust show` prints, and add your skills, subagents, instructions (`AGENTS.md`), and MCP servers once. Each enrolled machine runs `muster sync` to decrypt its permitted secrets with its own `age` key and render native files for Claude Code, Codex, OpenCode, Antigravity CLI, Pi, Cursor, and GitHub Copilot.
 
 ### How is Muster different from dotfile managers (`chezmoi`, `stow`) and secret managers (`1Password CLI`, `Bitwarden`)?
 

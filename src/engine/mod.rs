@@ -130,6 +130,14 @@ pub struct Plan {
     codex_hooks: Option<adapters::codex_trust::HookTrust>,
 }
 
+impl Plan {
+    /// Whether applying this plan needs the user's approval (new or changed
+    /// hooks, MCP servers, permissions, providers or managed files).
+    pub fn needs_approval(&self) -> bool {
+        !self.approvals.is_empty()
+    }
+}
+
 /// `muster plan` / `sync` / `agents apply` options.
 pub struct Options<'a> {
     pub target: Target,

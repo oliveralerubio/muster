@@ -34,6 +34,7 @@ const LLMS_FULL_SOURCES: &[&str] = &[
     "docs/reference/usage.md",
     "docs/agents/muster-for-agents.md",
     "docs/guides/team-mode.md",
+    "docs/guides/add-a-machine.md",
     "docs/guides/cloud.md",
     "docs/guides/remote-agents.md",
     "docs/security/verification.md",
@@ -929,7 +930,11 @@ fn install_command_matches_install_script() {
             let looks_like_install = ((cmd.starts_with("curl ") || cmd.starts_with("wget "))
                 && cmd.contains("install.sh"))
                 || install_pipe_re.is_match(cmd);
-            if looks_like_install {
+            // The second machine runs the same command with the invite.
+            let join_form = expected
+                .strip_suffix(" sh")
+                .is_some_and(|pipe| cmd == &format!("{pipe} MUSTER_INVITE=mj1... sh"));
+            if looks_like_install && !join_form {
                 assert_eq!(
                     cmd, &expected,
                     "{rel} contains mismatched install command `{cmd}`; expected `{expected}` from install.sh"

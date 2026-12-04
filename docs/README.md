@@ -5,6 +5,7 @@ Index of documentation, references, guides, security notes, and architectural de
 ## Guides
 
 - [Updating Muster](guides/updating.md). `muster self update`, the opt-in scheduled update, what is verified and how to go back to an older version.
+- [Add your next machine with one line](guides/add-a-machine.md). `muster start`, `muster hub invite` and `muster join mj1...`: the hub, its pinned encrypted channel, one-use invites and limits.
 - [Connect a machine to Muster Cloud](guides/cloud.md). Account login, linking, verified sync, export, and local cleanup on the CLI side.
 - [Releasing Muster](guides/releasing.md). How a merge to `main` becomes a tested release, and the prerelease gate before the installer serves it.
 - [Connect accounts with OAuth](guides/oauth-connections.md). Register an OAuth app per provider, connect accounts in the browser, and let agents use them without seeing tokens.

@@ -24,16 +24,21 @@ use crate::invite::Token;
 
 use super::text;
 
+/// Environment variable that carries an invite, so it stays out of argv.
+pub const INVITE_ENV: &str = "MUSTER_INVITE";
+
 pub const SPEC: CommandSpec = CommandSpec {
     name: "join",
     about: "Join an existing fleet from its Git remote and request enrollment, in one step",
     params: &[
         ParamSpec {
             name: "remote",
-            about: "Invitation link from `muster invite`, or the Git URL of the fleet's config \
-                    repo (`muster trust show` on an enrolled machine prints the full command)",
+            about: "Invitation link from `muster invite`, a machine invite (`mj1...`) from \
+                    `muster hub invite`, or the Git URL of the fleet's config repo (`muster \
+                    trust show` on an enrolled machine prints the full command) [default: \
+                    $MUSTER_INVITE]",
             kind: ParamKind::String,
-            required: true,
+            required: false,
             positional: true,
         },
         ParamSpec {
@@ -88,10 +93,21 @@ pub(crate) fn preflight(ctx: &Context) -> Result<(), MusterError> {
 }
 
 fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
+    // An invite in the environment never shows up in the process list.
     let given = params
         .get_string("remote")
-        .ok_or_else(|| MusterError::Usage("the fleet's Git URL is required".into()))?
-        .to_string();
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var(INVITE_ENV)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .ok_or_else(|| {
+            MusterError::Usage(format!(
+                "name the fleet's Git URL, invitation link or invite, or set {INVITE_ENV}"
+            ))
+        })?;
     let invite = if Token::looks_like(&given) {
         Some(Token::parse(&given).ok_or_else(|| {
             MusterError::Usage(
@@ -119,6 +135,9 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         }
     }
     preflight(ctx)?;
+    if crate::hub::is_ticket(&remote) {
+        return join_with_ticket(ctx, &remote, &name);
+    }
     let shown = text::display_url(&remote);
     if ctx.dry_run {
         let result = json!({
@@ -421,4 +440,109 @@ fn readable_secrets(ctx: &Context) -> Vec<String> {
         }
     }
     out
+}
+
+/// `muster join mj1...`: the ticket names a hub (the first machine). This
+/// machine creates its keys, sends its enrollment request over the hub's
+/// pinned channel, and the hub approves it; then the fleet is pulled with
+/// the signer the hub vouched for pinned, and applied.
+fn join_with_ticket(
+    ctx: &mut Context,
+    text_ticket: &str,
+    name: &str,
+) -> Result<Value, MusterError> {
+    let ticket = crate::hub::Ticket::decode(text_ticket)?;
+    if ctx.dry_run {
+        let result = json!({
+            "dry_run": true,
+            "joined": false,
+            "enrolled": false,
+            "remote": ticket.addrs.first().map(|a| format!("{}{a}", crate::hub::URL_SCHEME)),
+            "machine": name,
+            "recipient": Value::Null,
+            "pushed": false,
+            "next": ["run the same command without --dry-run"],
+        });
+        return Ok(text::human(ctx, result, text::join));
+    }
+    let identity = match Identity::load(&ctx.state_dir) {
+        Ok(identity) => identity,
+        Err(_) => {
+            let identity = Identity::generate();
+            identity.save(&ctx.state_dir)?;
+            identity
+        }
+    };
+    let signer = crate::signing::Signer::load_or_create(&ctx.state_dir)?;
+    let request = super::enroll::new_request(name, &identity, &signer, machine::detect_agents())?;
+    let request = serde_json::to_value(&request)
+        .map_err(|_| MusterError::Operational("cannot encode the enrollment request".into()))?;
+    ctx.progress("Joining the fleet...");
+    let admitted = crate::hub::enroll_with_ticket(&ctx.state_dir, &ticket, request)?;
+    machine::save_name(&ctx.state_dir, &admitted.machine)?;
+    crate::hub::install_helper(&ctx.state_dir)?;
+    ctx.expect_signer = Some(admitted.signer.clone());
+    let mut pull = Params::default();
+    pull.set("remote", Value::from(admitted.url.as_str()));
+    pull.set("pull", Value::Bool(true));
+    let transport = super::sync::join_pull(ctx, &pull)?;
+    // The inviting machine vouched for the hooks and MCP servers it approved
+    // itself at the commit it served: when that is exactly what arrived,
+    // this machine applies them without asking. Anything else (a change
+    // pushed meanwhile) waits for this machine's own approval.
+    let vouched = admitted.vouched
+        && crate::git::head_commit(&ctx.config_dir).ok().as_deref() == Some(&admitted.head);
+    let asked_yes = ctx.yes;
+    ctx.yes = asked_yes || vouched;
+    ctx.progress("Applying the fleet's configuration...");
+    let applied = (super::sync::SPEC.handler)(ctx, &Params::default())?;
+    // Keep pulling on its own where a scheduler exists (best effort).
+    ctx.yes = true;
+    let scheduled = (super::schedule::ENABLE.handler)(ctx, &super::hub::schedule_params())
+        .is_ok_and(|r| r["enabled"] == true);
+    ctx.yes = asked_yes;
+    let result = json!({
+        "joined": true,
+        "enrolled": true,
+        "status": "member",
+        "remote": admitted.url,
+        "machine": admitted.machine,
+        "recipient": identity.recipient(),
+        "pushed": true,
+        "signer_fingerprint": crate::signing::fingerprint(&admitted.signer),
+        "transport": transport,
+        "sync": applied,
+        "scheduled": scheduled,
+        "vouched": vouched,
+        "next": if vouched { json!([]) } else {
+            json!(["run `muster sync` in a terminal to review the hooks and MCP servers that changed after the invite"])
+        },
+    });
+    Ok(text::human(ctx, result, |r| {
+        let mut t = format!(
+            "Joined the fleet as '{}'. Pinned fleet signer: {}\n",
+            r["machine"].as_str().unwrap_or_default(),
+            r["signer_fingerprint"].as_str().unwrap_or_default()
+        );
+        if let Some(summary) = r["sync"].as_str() {
+            t.push_str(summary);
+            if !summary.ends_with('\n') {
+                t.push('\n');
+            }
+        }
+        for step in r["next"].as_array().into_iter().flatten() {
+            t.push_str(&format!("Next: {}\n", step.as_str().unwrap_or_default()));
+        }
+        if r["scheduled"] == true {
+            t.push_str(&format!(
+                "This machine is in sync and syncs on its own every {} minutes.\n",
+                super::hub::SCHEDULE_MINUTES
+            ));
+        } else {
+            t.push_str(
+                "This machine is in sync. Run `muster sync` any time to pull new changes.\n",
+            );
+        }
+        t
+    }))
 }

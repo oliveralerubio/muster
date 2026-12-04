@@ -360,6 +360,9 @@ jobs:
         env:
           MUSTER_VERSION: ${{ needs.plan.outputs.tag }}
           MUSTER_INSTALL_DIR: ${{ runner.temp }}/muster-bin
+          # Only the binary: no fleet, no git install, no profile edits.
+          MUSTER_NO_SETUP: "1"
+          MUSTER_NO_MODIFY_PATH: "1"
         run: |
           set -euo pipefail
           # Release assets can take a few seconds to become downloadable.
@@ -379,7 +382,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
-          docker run --rm -v "$PWD/install.sh:/install.sh:ro" -e MUSTER_VERSION="$TAG" -e VERSION="$VERSION" \
+          docker run --rm -v "$PWD/install.sh:/install.sh:ro" -e MUSTER_VERSION="$TAG" -e VERSION="$VERSION" -e MUSTER_NO_SETUP=1 \
             alpine:3.20 sh -euc '
               sh /install.sh
               out="$("$HOME/.local/bin/muster" --version 2>/tmp/err)"

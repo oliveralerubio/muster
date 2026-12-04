@@ -35,6 +35,37 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }))
 }
 
+/// A fresh enrollment request for this machine's keys, with a new nonce.
+pub(crate) fn new_request(
+    name: &str,
+    identity: &Identity,
+    signer: &Signer,
+    agents: Vec<String>,
+) -> Result<EnrollmentRequest, MusterError> {
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| MusterError::Operational(format!("no randomness available: {e}")))?;
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339 formatting of current UTC time cannot fail");
+    Ok(EnrollmentRequest {
+        name: name.to_string(),
+        recipient: identity.recipient(),
+        signing_key: Some(signer.public()),
+        nonce: signing::to_hex(&nonce),
+        platform: machine::platform(),
+        muster_version: env!("CARGO_PKG_VERSION").into(),
+        agents,
+        created_at: now,
+        approvals: Vec::new(),
+        host: None,
+        role: None,
+        profile: None,
+        member: None,
+        invite: None,
+    })
+}
+
 /// Creates (or keeps) this machine's enrollment request as `name` (default:
 /// the hostname), commits it and publishes it to the remote. Shared by
 /// `enroll` and `join`; returns the JSON result. With `invite` (a `join`
@@ -141,29 +172,7 @@ pub(crate) fn request(
             (prev, path)
         }
         None => {
-            let mut nonce = [0u8; 16];
-            getrandom::getrandom(&mut nonce)
-                .map_err(|e| MusterError::Operational(format!("no randomness available: {e}")))?;
-            let now = time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .expect("RFC 3339 formatting of current UTC time cannot fail");
-
-            let mut req = EnrollmentRequest {
-                name: name.clone(),
-                recipient: identity.recipient(),
-                signing_key: Some(signer.public()),
-                nonce: signing::to_hex(&nonce),
-                platform: machine::platform(),
-                muster_version: env!("CARGO_PKG_VERSION").into(),
-                agents,
-                created_at: now,
-                approvals: Vec::new(),
-                host: None,
-                role: None,
-                profile: None,
-                member: None,
-                invite: None,
-            };
+            let mut req = new_request(&name, &identity, &signer, agents)?;
             req.invite = claim(&req);
 
             let path = req.save(&ctx.config_dir)?;

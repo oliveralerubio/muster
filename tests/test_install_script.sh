@@ -8,7 +8,8 @@
 set -euo pipefail
 
 # Hermetic even with ambient MUSTER_* in the environment.
-unset MUSTER_VERSION MUSTER_INSTALL_DIR MUSTER_REPO MUSTER_INSTALL_SKIP_MAIN
+unset MUSTER_VERSION MUSTER_INSTALL_DIR MUSTER_REPO MUSTER_INSTALL_SKIP_MAIN MUSTER_CONFIG \
+    MUSTER_DOWNLOAD_BASE MUSTER_NO_SETUP MUSTER_NO_MODIFY_PATH XDG_CONFIG_HOME ZDOTDIR
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_SH="$REPO_ROOT/install.sh"
@@ -69,7 +70,9 @@ make_release() { # tag target...
         staging="$WORK/staging-$tag-$target"
         mkdir -p "$staging"
         # Fake but executable "binary" that identifies its release when run.
-        printf '#!/bin/sh\necho muster-fixture-%s-%s "$@"\n' "$tag" "$target" >"$staging/muster"
+        # It knows `invite` unless MOCK_OLD_MUSTER=1, and reports any invite
+        # it got through the environment.
+        printf '#!/bin/sh\ncase "$*" in *--help*) [ "${MOCK_OLD_MUSTER:-0}" != 1 ]; exit ;; esac\necho muster-fixture-%s-%s "$@" ${MUSTER_INVITE:+invite=$MUSTER_INVITE}\n' "$tag" "$target" >"$staging/muster"
         chmod +x "$staging/muster"
         cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$staging/"
         tar -czf "$FIXTURE/$tag/muster-$tag-$target.tar.gz" -C "$staging" muster LICENSE README.md
@@ -185,8 +188,9 @@ chmod +x "$FAKE_BIN/uname"
 # ------------------------------------------------------------------ runner --
 
 # run_install <shell> [extra env as NAME=VALUE...] ; sets $status, $output, $requests.
-# Set RUN_INSTALL_PATH to replace the whole PATH given to install.sh and
-# RUN_INSTALL_ARGS to pass it arguments (split on spaces).
+# Set RUN_INSTALL_PATH to replace the whole PATH given to install.sh, and
+# RUN_INSTALL_ARGS to pass arguments. Setup and profile edits are off unless a
+# test turns them on (MUSTER_NO_SETUP=0, MUSTER_NO_MODIFY_PATH=0).
 run_install() {
     local shell_bin="$1"
     shift
@@ -198,6 +202,7 @@ run_install() {
         env PATH="$path_spec" \
             MOCK_FIXTURE="$FIXTURE" MOCK_LOG="$log_file" \
             MOCK_UNAME_S="${MOCK_UNAME_S:-Linux}" MOCK_UNAME_M="${MOCK_UNAME_M:-x86_64}" \
+            MUSTER_NO_SETUP=1 MUSTER_NO_MODIFY_PATH=1 \
             "$@" \
             "$shell_bin" "$INSTALL_SH" ${RUN_INSTALL_ARGS:-} 2>&1
     )"
@@ -256,8 +261,7 @@ run_install sh MOCK_UNAME_S=Darwin MOCK_UNAME_M=arm64 \
     MUSTER_VERSION=0.1.0 MUSTER_INSTALL_DIR="$dest"
 assert_eq "install exits 0" "$status" "0"
 assert_contains "install output confirms success" "$output" "Installed $dest/muster"
-assert_contains "install output gives the first setup command" "$output" "muster init --only-detected --import"
-assert_contains "install output gives the admin panel command" "$output" "muster ui"
+assert_contains "install output gives the first setup command" "$output" "muster start"
 assert_contains "install normalizes version without v prefix" "$(cat "$requests")" \
     "https://github.com/oliveralerubio/muster/releases/download/v0.1.0/muster-v0.1.0-aarch64-apple-darwin.tar.gz"
 assert_contains "install downloads SHA256SUMS" "$(cat "$requests")" "SHA256SUMS"
@@ -459,20 +463,95 @@ dest="$WORK/dest-join"
 home="$WORK/home-join"
 mkdir -p "$home"
 RUN_INSTALL_ARGS="join mi1.TESTTOKEN" run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
-    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" SHELL=/bin/bash
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" SHELL=/bin/bash \
+    MUSTER_NO_SETUP=0 MUSTER_NO_MODIFY_PATH=0
 assert_eq "join mode exits with muster join's status" "$status" "0"
 assert_contains "join mode runs muster join with the invitation" "$output" \
-    "muster-fixture-v0.2.0-x86_64-unknown-linux-musl join mi1.TESTTOKEN"
+    "muster-fixture-v0.2.0-x86_64-unknown-linux-musl join invite=mi1.TESTTOKEN"
 assert_contains "join mode puts Muster on PATH for new shells" "$(cat "$home/.bashrc")" \
     'export PATH="'"$dest"':$PATH"'
 RUN_INSTALL_ARGS="join mi1.TESTTOKEN" run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
-    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" SHELL=/bin/bash
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" SHELL=/bin/bash \
+    MUSTER_NO_SETUP=0 MUSTER_NO_MODIFY_PATH=0
 assert_eq "the PATH line is added only once" "$(grep -c "$dest" "$home/.bashrc")" "1"
 
 RUN_INSTALL_ARGS="join" run_install sh MUSTER_VERSION=v0.2.0
 assert_eq "join without an invitation fails" "$status" "1"
 RUN_INSTALL_ARGS="--bogus" run_install sh MUSTER_VERSION=v0.2.0
 assert_eq "an unknown argument fails" "$status" "1"
+
+echo "# setup after install"
+
+home="$WORK/home-fresh"
+mkdir -p "$home"
+dest="$WORK/dest-setup"
+run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" \
+    MUSTER_NO_SETUP=0
+assert_eq "setup install exits 0" "$status" "0"
+assert_contains "a fresh machine runs muster start" "$output" \
+    "muster-fixture-v0.1.0-x86_64-unknown-linux-gnu start"
+
+run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" \
+    MUSTER_NO_SETUP=0 MOCK_OLD_MUSTER=1
+assert_eq "an older release still installs" "$status" "0"
+assert_contains "an older release gets the manual first step" "$output" "muster init --only-detected"
+case "$output" in
+    *"fixture-v0.1.0-x86_64-unknown-linux-gnu start"*) ko "an older release must not run muster start" ;;
+    *) ok "an older release does not run muster start" ;;
+esac
+
+mkdir -p "$home/.config/muster"
+: >"$home/.config/muster/muster.toml"
+run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" \
+    MUSTER_NO_SETUP=0
+assert_contains "an existing fleet is not set up again" "$output" "already set up here"
+case "$output" in
+    *"linux-gnu start"*) ko "an existing fleet must not run muster start" ;;
+    *) ok "an existing fleet does not run muster start" ;;
+esac
+
+RUN_INSTALL_ARGS="join mj1abcdef" run_install sh MUSTER_VERSION=v0.1.0 \
+    MUSTER_INSTALL_DIR="$dest" HOME="$home" MUSTER_NO_SETUP=0
+assert_eq "join install exits 0" "$status" "0"
+assert_contains "join passes the invite to muster join in the environment" "$output" \
+    "muster-fixture-v0.1.0-x86_64-unknown-linux-gnu join invite=mj1abcdef"
+
+run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" \
+    MUSTER_NO_SETUP=0 MUSTER_INVITE=mj1fromenv
+assert_eq "an invite in the environment installs" "$status" "0"
+assert_contains "an invite in the environment joins" "$output" \
+    "muster-fixture-v0.1.0-x86_64-unknown-linux-gnu join invite=mj1fromenv"
+
+RUN_INSTALL_ARGS="join mj1abcdef" run_install sh MUSTER_VERSION=v0.1.0 \
+    MUSTER_INSTALL_DIR="$dest" HOME="$home" MUSTER_NO_SETUP=0 MOCK_OLD_MUSTER=1
+assert_eq "an older release refuses an invite" "$status" "1"
+assert_contains "an older release explains the invite refusal" "$output" "cannot use invites yet"
+
+RUN_INSTALL_ARGS="bogus" run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest"
+assert_eq "unknown arguments are refused" "$status" "1"
+assert_contains "unknown arguments print the usage" "$output" "usage: install.sh [join <invite>]"
+
+echo "# PATH in shell profiles"
+
+home="$WORK/home-path"
+mkdir -p "$home"
+dest="$WORK/dest-path"
+run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" \
+    SHELL=/bin/bash MUSTER_NO_MODIFY_PATH=0
+assert_contains "bash profile gets the install dir" "$(cat "$home/.bashrc")" \
+    'export PATH="'"$dest"':$PATH" # added by the Muster installer'
+assert_contains "login profile gets the install dir" "$(cat "$home/.profile")" "$dest"
+run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" \
+    SHELL=/bin/bash MUSTER_NO_MODIFY_PATH=0
+assert_eq "a second install does not add the line again" \
+    "$(grep -c 'added by the Muster installer' "$home/.bashrc")" "1"
+
+home="$WORK/home with spaces"
+mkdir -p "$home"
+run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" \
+    SHELL=/bin/zsh MUSTER_NO_MODIFY_PATH=0
+assert_contains "a home with spaces gets its profile line" "$(cat "$home/.zshrc")" \
+    "added by the Muster installer"
 
 echo "# POSIX compliance"
 if command -v dash >/dev/null 2>&1; then

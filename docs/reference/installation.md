@@ -2,7 +2,7 @@
 
 ## Install script options
 
-The POSIX shell installer ([`install.sh`](../../install.sh)) is tested in CI, and every release is installed with it on Linux and macOS before it becomes the latest one. It detects your OS and architecture (Linux and macOS, `x86_64` and `aarch64`), downloads `SHA256SUMS` and the release tarball, verifies the tarball's SHA-256 checksum, and installs the binary to `~/.local/bin`, telling you how to extend your `PATH` if the directory is not on it. On Linux it installs the static build, which has no glibc requirement; for releases that have no static build (v0.1.0) it installs the glibc build. It renames the new binary over the old one, so running the same command again upgrades Muster even while `muster` is running.
+The POSIX shell installer ([`install.sh`](../../install.sh)) is tested in CI, and every release is installed with it on Linux and macOS before it becomes the latest one. It detects your OS and architecture (Linux and macOS, `x86_64` and `aarch64`), downloads `SHA256SUMS` and the release tarball, verifies the tarball's SHA-256 checksum, and installs the binary to `~/.local/bin`, adding that directory to your shell profile (`~/.bashrc` and `~/.profile`, `~/.zshrc`, fish `conf.d`, or `~/.profile`) when it is not on `PATH`. On Linux it installs the static build, which has no glibc requirement; for releases that have no static build (v0.1.0) it installs the glibc build. It renames the new binary over the old one, so running the same command again upgrades Muster even while `muster` is running.
 
 See [releasing](../guides/releasing.md) for how releases are built and published.
 
@@ -11,6 +11,20 @@ Override defaults with optional environment variables:
 - `MUSTER_VERSION`: release tag to install, e.g. `v0.1.0` or `0.1.0` (default: latest published release).
 - `MUSTER_INSTALL_DIR`: directory where the executable will be placed (default: `~/.local/bin`).
 - `MUSTER_REPO`: GitHub repository to download from (default: `oliveralerubio/muster`).
+- `MUSTER_RELEASE_URL`: base URL serving `SHA256SUMS` and the tarballs of the release (default: the GitHub release of the tag).
+- `MUSTER_INVITE`: invite from `muster hub invite`; the installer joins that fleet.
+- `MUSTER_NO_SETUP=1`: only install the binary (no `git` install, no `muster start` or `join`).
+- `MUSTER_NO_MODIFY_PATH=1`: never edit shell profiles; print the `export PATH=...` line instead.
+
+After installing, the script sets the machine up unless `MUSTER_NO_SETUP=1`:
+
+- `MUSTER_INVITE=<invite>` (or `sh -s -- join <invite>`): installs `git` if missing and runs `muster join` with the invite in its environment, so it never appears in a process list.
+- No arguments, no Muster config yet: installs `git` if missing and runs `muster start` (see [add your next machine with one line](../guides/add-a-machine.md)).
+- No arguments, a config already exists: nothing else; it suggests `muster hub invite`.
+
+A release older than the script (one without `muster hub invite`) is installed as before: the script prints the manual first step, or refuses an invite until the new release is out.
+
+`git` is installed with `apk`, `apt-get` (without refreshing package lists unless the install fails), `dnf`, `yum`, `pacman`, `zypper` or `brew`, as root or through `sudo -n`. When none of that works the installer stops and asks you to install `git`.
 
 ## Build from source with Cargo
 
