@@ -420,11 +420,14 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         Ok(n) => steps.push(format!(
             "carried {n} approval(s) from this machine to {host}"
         )),
-        Err(error) => ctx.diag(crate::output::Diagnostic::new(
-            crate::output::Severity::Warning,
-            "approvals_not_carried",
-            format!("approvals were not copied to {host}: {error}"),
-        )),
+        Err(error) => ctx.diag(
+            crate::output::Diagnostic::new(
+                crate::output::Severity::Warning,
+                "approvals_not_carried",
+                format!("approvals were not copied to {host}: {error}"),
+            )
+            .with_fix(format!("ssh -t {host} muster sync")),
+        ),
     }
 
     // g. apply on the host and push its applied_profile record back to origin.

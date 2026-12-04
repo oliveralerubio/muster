@@ -124,10 +124,8 @@ fn repeat_with_yes(args: &[OsString]) -> Option<String> {
         let flag = lower.trim_start_matches('-');
         let credential_url =
             arg.contains("://") && arg.split("://").nth(1)?.split('/').next()?.contains('@');
-        let named_value = lower
-            .trim_start_matches('-')
-            .split_once('=')
-            .is_some_and(|(name, _)| SECRET_HINTS.iter().any(|h| name.contains(h)));
+        // Any `NAME=value` may be a credential, whatever its name.
+        let named_value = arg.contains('=') && !arg.starts_with("--format=");
         if credential_url
             || named_value
             || (lower.starts_with('-') && SECRET_HINTS.iter().any(|h| flag.contains(h)))
@@ -1097,6 +1095,7 @@ mod tests {
             &["muster", "mcp-server", "add", "x", "--env=TOKEN=t"],
             &["muster", "mcp-server", "add", "x", "-H", "x"],
             &["muster", "mcp-server", "add", "x", "--args", "API_TOKEN=t"],
+            &["muster", "mcp-server", "add", "x", "--args", "SESSION=t"],
         ] {
             assert_eq!(super::repeat_with_yes(&args(leaky)), None, "{leaky:?}");
         }

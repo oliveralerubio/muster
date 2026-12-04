@@ -77,6 +77,41 @@ pub fn lookup(code: &str) -> Option<&'static Remedy> {
 pub const CATALOG: &[Remedy] = &[
     // -- Generic error classes (`MusterError` variants without a specific code)
     r(
+        "approvals_not_carried",
+        "the MCP server and hook approvals of this machine could not be copied to the new host (SSH, permissions or its Muster version), so its first sync asks for them again",
+        "",
+    ),
+    r(
+        "invite_approval_failed",
+        "a machine used an invitation but approving it failed; the message gives the reason",
+        "",
+    ),
+    r(
+        "invite_approved",
+        "machines that used an invitation of this fleet were approved during sync",
+        "",
+    ),
+    r(
+        "invite_reads_open_groups",
+        "secret groups with no declared readers are read by every machine, the invited one included",
+        "",
+    ),
+    r(
+        "invite_remote_needs_credentials",
+        "the fleet repo URL needs SSH keys or Git credentials that a new, empty machine does not have",
+        "",
+    ),
+    r(
+        "invite_request_proposes_assignment",
+        "the machine that used the invitation asks for a member, role, profile or host of its own, so it is not approved automatically",
+        "",
+    ),
+    r(
+        "literal_secret_imported",
+        "an imported MCP server config held a credential in plain text; Muster moved it into the encrypted vault",
+        "",
+    ),
+    r(
         "operational",
         "a step of the command failed: a file could not be read or written, or git or another program returned an error (the message names it)",
         DOCTOR,

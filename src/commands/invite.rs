@@ -118,16 +118,22 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .cloned()
         .collect();
     if !open_to_all.is_empty() {
-        ctx.diag(Diagnostic::new(
-            Severity::Warning,
-            "invite_reads_open_groups",
-            format!(
-                "{member} will also read secret group(s) {} (no declared readers, so every \
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Warning,
+                "invite_reads_open_groups",
+                format!(
+                    "{member} will also read secret group(s) {} (no declared readers, so every \
                  machine reads them); to keep one for some people only, run `muster group \
                  create <group> --reader <member>` before they join",
-                open_to_all.join(", ")
-            ),
-        ));
+                    open_to_all.join(", ")
+                ),
+            )
+            .with_fix(format!(
+                "muster group create {} --reader {member}",
+                open_to_all[0]
+            )),
+        );
     }
     if ctx.dry_run {
         return Ok(json!({
@@ -270,16 +276,22 @@ pub(crate) fn approve_invited(ctx: &mut Context) -> Result<Vec<(String, String)>
             || req.profile.is_some()
             || req.host.is_some();
         if proposes {
-            ctx.diag(Diagnostic::new(
-                Severity::Warning,
-                "invite_request_proposes_assignment",
-                format!(
-                    "machine '{}' used {}'s invitation but its request proposes its own \
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "invite_request_proposes_assignment",
+                    format!(
+                        "machine '{}' used {}'s invitation but its request proposes its own \
                      assignment; review it and approve by hand with `muster approve {} --member \
                      {}`",
-                    req.name, pending.member, req.name, pending.member
-                ),
-            ));
+                        req.name, pending.member, req.name, pending.member
+                    ),
+                )
+                .with_fix(format!(
+                    "muster approve {} --member {}",
+                    req.name, pending.member
+                )),
+            );
             continue;
         }
         let mut params = Params::default();
@@ -290,14 +302,20 @@ pub(crate) fn approve_invited(ctx: &mut Context) -> Result<Vec<(String, String)>
                 Pending::remove(&ctx.state_dir, &pending.id)?;
                 approved.push((pending.id.clone(), req.name.clone()));
             }
-            Err(e) => ctx.diag(Diagnostic::new(
-                Severity::Warning,
-                "invite_approval_failed",
-                format!(
-                    "machine '{}' used {}'s invitation but could not be approved: {e}",
+            Err(e) => ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "invite_approval_failed",
+                    format!(
+                        "machine '{}' used {}'s invitation but could not be approved: {e}",
+                        req.name, pending.member
+                    ),
+                )
+                .with_fix(format!(
+                    "muster approve {} --member {}",
                     req.name, pending.member
-                ),
-            )),
+                )),
+            ),
         }
     }
     Ok(approved)

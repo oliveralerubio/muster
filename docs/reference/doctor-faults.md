@@ -28,8 +28,9 @@ that unblocks another check (an aborted merge lets the repo sync) lets the
 next pass handle it. Repairs that only add or restrict run right away. Repairs
 that overwrite, move, remove or cancel something, or that install or download
 agent code, ask once for the whole run (`--yes` answers for you). Every
-overwritten or moved file, staged versions included (as `<file>.staged`), is
-kept under `~/.local/state/muster/doctor-backups/<time>/` before it changes.
+overwritten or moved file is kept under
+`~/.local/state/muster/doctor-backups/<time>/` before it changes (versions
+only the git index held go under `staged/`).
 
 | Problem | Repair |
 | --- | --- |

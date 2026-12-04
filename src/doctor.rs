@@ -887,6 +887,11 @@ fn new_backup_dir(ctx: &Context) -> Result<PathBuf, MusterError> {
 /// Copy (or move, with `take`) each existing file into the backup directory,
 /// keeping its path relative to the config dir, the home dir or `/`.
 fn backup(ctx: &Context, files: &[PathBuf], take: bool) -> Result<(), MusterError> {
+    backup_to(ctx, files, take, "config")
+}
+
+/// [`backup`] with config repo files under `root` instead of `config`.
+fn backup_to(ctx: &Context, files: &[PathBuf], take: bool, root: &str) -> Result<(), MusterError> {
     let existing: Vec<&PathBuf> = files
         .iter()
         .filter(|f| f.symlink_metadata().is_ok())
@@ -899,7 +904,7 @@ fn backup(ctx: &Context, files: &[PathBuf], take: bool) -> Result<(), MusterErro
     for file in existing {
         let rel = file
             .strip_prefix(&ctx.config_dir)
-            .map(|r| Path::new("config").join(r))
+            .map(|r| Path::new(root).join(r))
             .or_else(|_| match &home {
                 Some(home) => file.strip_prefix(home).map(|r| Path::new("home").join(r)),
                 None => Err(file.strip_prefix("/").unwrap_err()),
@@ -1028,6 +1033,12 @@ fn restore_signed(ctx: &mut Context) -> Result<(Vec<Value>, bool), MusterError> 
     };
     if let Some(pending) = pending {
         git::abort_operation(&config, &pending)?;
+        // Cancelling can bring back edits git had set aside (`--autostash`).
+        let after: Vec<PathBuf> = git::listed(&config, SIGNED_PATHS)
+            .iter()
+            .map(|r| config.join(r))
+            .collect();
+        backup_to(ctx, &after, false, "config-after-abort")?;
         let repair = Repair::AbortGitOperation { pending };
         records.push(repair.to_json(true, None));
         // Cancelling may already have put a signed version back.
@@ -1149,7 +1160,7 @@ fn undo(saved: &[(PathBuf, Option<Vec<u8>>)]) {
 
 /// Back up what a git reset would lose under `paths` (all when empty): the
 /// working copy of every changed file and, where the index holds another
-/// version (a staged conflict resolution), that version as `<file>.staged`.
+/// version (a staged conflict resolution), that version under `staged/`.
 fn backup_git_changes(ctx: &Context, paths: &[&str]) -> Result<(), MusterError> {
     let config = &ctx.config_dir;
     let changed = git::changed_paths(config, paths);
@@ -1157,18 +1168,29 @@ fn backup_git_changes(ctx: &Context, paths: &[&str]) -> Result<(), MusterError> 
     backup(ctx, &files, false)?;
     for rel in &changed {
         if let Some(bytes) = git::staged_only(config, rel) {
-            let target = backup_dir(ctx)?
-                .join("config")
-                .join(format!("{rel}.staged"));
+            let target = backup_dir(ctx)?.join("staged").join(rel);
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
             }
-            if !target.exists() {
-                std::fs::write(&target, bytes).map_err(|e| io(&target, e))?;
-            }
+            write_new(&target, &bytes)?;
         }
     }
     Ok(())
+}
+
+/// Write a backup file that must not exist yet: an earlier copy is kept and
+/// a link already in its place is never followed.
+fn write_new(target: &Path, bytes: &[u8]) -> Result<(), MusterError> {
+    use std::io::Write;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+    {
+        Ok(mut file) => file.write_all(bytes).map_err(|e| io(target, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(io(target, e)),
+    }
 }
 
 /// The newest commit (among the last 50 touching `rel`) whose copy of `rel`
@@ -1722,7 +1744,13 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
                 }
                 diags.push(diag)
             }
-            Some(_) => {}
+            Some(version) => {
+                // Supported, but older than the pin: doctor installs the pin
+                // itself (the re-apply never installs agents).
+                if pinned_newer(Some(&format_version(version))) {
+                    repairs.push(reinstall("sync_pending"));
+                }
+            }
             None => {
                 let mut diag = Diagnostic::new(
                     Severity::Warning,
