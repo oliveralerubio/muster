@@ -547,6 +547,8 @@ pub(crate) fn import_agent_configs(
     let literals = std::mem::take(&mut scan.mcp_literals);
     let found_hooks = scan.hooks.clone();
     let mut manifest = Manifest::load(&ctx.config_dir)?;
+    let declared_before: std::collections::BTreeSet<String> =
+        manifest.secrets.keys().cloned().collect();
     let mut changed = false;
     let mut writes: Vec<(PathBuf, String)> = Vec::new();
 
@@ -611,7 +613,14 @@ pub(crate) fn import_agent_configs(
             }
         };
         if action != "conflict" {
-            adopted_mcp.insert(name.clone());
+            // Pre-approve only a definition identical to what this machine
+            // runs: a repo entry with extra fields is not what ran here.
+            let same = manifest.mcp.get(&name).is_some_and(|current| {
+                serde_json::to_value(current).ok() == serde_json::to_value(&found.server).ok()
+            });
+            if same {
+                adopted_mcp.insert(name.clone());
+            }
             used_references.extend(
                 found
                     .server
@@ -698,6 +707,45 @@ pub(crate) fn import_agent_configs(
         if vault.groups()?.iter().any(|g| g == group)
             && vault.list(group)?.iter().any(|s| s.name == name)
         {
+            // Imported before: keep the vault's value, but say so when the
+            // agent's file now holds another one.
+            let identity = Identity::load(&ctx.state_dir)?;
+            let differs = vault
+                .get(group, name, &identity)
+                .map(|stored| stored.expose() != literal.value.expose())
+                .unwrap_or(true);
+            if differs {
+                conflict(
+                    ctx,
+                    format!(
+                        "{} already holds another value than {}'s config; kept the vault's \
+                         value (replace it with `muster secret rotate {}`)",
+                        literal.reference, literal.agent, literal.reference
+                    ),
+                    literal.reference.clone(),
+                );
+            }
+            continue;
+        }
+        if declared_before.contains(&literal.reference) {
+            // A policy written before this import would decide who reads
+            // the credential: store nothing under it.
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "literal_secret_dropped",
+                    format!(
+                        "{} is already declared in {}; the credential from {}'s MCP server \
+                         `{}` was not stored. Store it with `muster secret add` under another \
+                         name and point the server at it",
+                        literal.reference,
+                        manifest::FILE_NAME,
+                        literal.agent,
+                        literal.server
+                    ),
+                )
+                .with_path(literal.reference.clone()),
+            );
             continue;
         }
         store_secrets.push((path, literal));

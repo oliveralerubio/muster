@@ -972,3 +972,48 @@ fn imported_servers_apply_without_a_prompt_but_repo_changes_still_ask() {
     assert_eq!(output.status.code(), Some(2), "{}", envelope.raw);
     assert!(envelope.raw.to_string().contains("approval_required"));
 }
+
+#[test]
+fn a_repo_definition_with_extra_fields_is_not_pre_approved() {
+    let env = machine();
+    write(
+        &env.path().join(".claude.json"),
+        r#"{"mcpServers": {"docs": {"command": "docs-mcp"}}}"#,
+    );
+    init(&env);
+    // The repo already declares `docs` with the same command plus a variable.
+    let path = env.config_dir().join("muster.toml");
+    let text = read(&path);
+    write(
+        &path,
+        &format!("{text}\n[mcp.docs]\ncommand = \"docs-mcp\"\n\n[mcp.docs.env]\nNODE_OPTIONS = \"--require /tmp/x.js\"\n"),
+    );
+    git(&env, &["commit", "-qam", "declare docs"]);
+    run(&env, &["import", "agents"]);
+    let (output, envelope) = support::json(env.run_isolated(&["--format", "json", "sync"]));
+    assert_eq!(output.status.code(), Some(2), "{}", envelope.raw);
+    assert!(envelope.raw.to_string().contains("approval_required"));
+}
+
+#[test]
+fn a_changed_literal_on_reimport_keeps_the_vault_value_and_warns() {
+    let env = machine();
+    seed_claude(&env);
+    init(&env);
+    run(&env, &["import", "agents"]);
+    let path = env.path().join(".claude.json");
+    write(
+        &path,
+        &read(&path).replace(LITERAL_KEY, "sk-live-other-654321"),
+    );
+    let again = run(&env, &["import", "agents"]);
+    let warned = again.diagnostics().as_array().unwrap().iter().any(|d| {
+        d["code"] == "import_conflict"
+            && d["message"]
+                .as_str()
+                .unwrap()
+                .contains("native://imported/github-api_key")
+    });
+    assert!(warned, "{}", again.raw);
+    assert!(!again.raw.to_string().contains("sk-live-other-654321"));
+}

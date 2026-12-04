@@ -280,75 +280,153 @@ impl Pending {
     }
 }
 
-/// `<state>/preapproved.json`: exact MCP server and hook definitions this
-/// machine's operator already approved outside a sync. `muster import agents`
-/// records what it read from this machine's own agent files (that code already
-/// runs here), and `muster machine add` copies the approvals of the machine
-/// that runs it over SSH. A sync accepts an item without asking only when its
-/// definition is byte-for-byte the one recorded, so a change made in the
-/// config repo is never approved by this file.
+/// Pre-approvals: digests of exact MCP server and hook definitions this
+/// machine's operator already approved outside a sync.
+///
+/// - `<state>/preapproved.json`: written by `muster import agents` for what it
+///   read from this machine's own agent files (that code already runs here).
+/// - `<state>/preapproved-carried.json`: written over SSH by `muster machine
+///   add` on the machine that runs it, from its own approvals.
+///
+/// A sync accepts an item without asking only when the SHA-256 of its
+/// definition is listed under its name, so a definition changed in the config
+/// repo is never approved by these files. Only digests are stored: a
+/// definition may hold a literal credential.
 pub const PREAPPROVED: &str = "preapproved.json";
+pub const PREAPPROVED_CARRIED: &str = "preapproved-carried.json";
 
-/// The recorded pre-approvals; a missing or unreadable file approves nothing.
-pub fn preapproved(state_dir: &Path) -> Approved {
-    std::fs::read_to_string(state_dir.join(PREAPPROVED))
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Preapproved {
+    #[serde(default)]
+    pub mcp: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub hooks: BTreeMap<String, Vec<String>>,
+}
+
+/// SHA-256 (hex) of a definition as approvals serialize it.
+pub fn definition_digest(value: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+}
+
+impl Preapproved {
+    pub fn allows_mcp(&self, name: &str, value: &Value) -> bool {
+        listed(&self.mcp, name, value)
+    }
+
+    pub fn allows_hook(&self, event: &str, value: &Value) -> bool {
+        listed(&self.hooks, event, value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mcp.is_empty() && self.hooks.is_empty()
+    }
+
+    /// Digests of the MCP servers and hooks in `approved`.
+    pub fn of(approved: &Approved) -> Self {
+        let digests = |map: &BTreeMap<String, Value>| {
+            map.iter()
+                .map(|(name, value)| (name.clone(), vec![definition_digest(value)]))
+                .collect()
+        };
+        Self {
+            mcp: digests(&approved.mcp),
+            hooks: digests(&approved.hooks),
+        }
+    }
+
+    pub fn extend(&mut self, other: Preapproved) {
+        for (mine, theirs) in [(&mut self.mcp, other.mcp), (&mut self.hooks, other.hooks)] {
+            for (name, digests) in theirs {
+                let list = mine.entry(name).or_default();
+                for digest in digests {
+                    if !list.contains(&digest) {
+                        list.push(digest);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn listed(map: &BTreeMap<String, Vec<String>>, name: &str, value: &Value) -> bool {
+    map.get(name)
+        .is_some_and(|digests| digests.contains(&definition_digest(value)))
+}
+
+fn read_preapproved(path: &Path) -> Preapproved {
+    std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Approved>(&text).ok())
-        .map(|mut approved| {
-            // Only MCP servers and hooks travel this way.
-            approved.agents.clear();
-            approved.permissions = None;
-            approved.providers.clear();
-            approved.files.clear();
-            approved
-        })
+        .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
-/// Add MCP server and hook definitions to the pre-approvals.
-pub fn add_preapproved(state_dir: &Path, add: &Approved) -> Result<(), MusterError> {
-    if add.mcp.is_empty() && add.hooks.is_empty() {
-        return Ok(());
-    }
-    let mut current = preapproved(state_dir);
-    current.mcp.extend(add.mcp.clone());
-    current.hooks.extend(add.hooks.clone());
-    write_preapproved(state_dir, &current)
+/// Both pre-approval files; a missing or unreadable one approves nothing.
+pub fn preapproved(state_dir: &Path) -> Preapproved {
+    let mut all = read_preapproved(&state_dir.join(PREAPPROVED));
+    all.extend(read_preapproved(&state_dir.join(PREAPPROVED_CARRIED)));
+    all
 }
 
-/// Drop pre-approvals an applied generation now records as approved.
+/// Record the MCP servers and hooks of `approved` as pre-approved here.
+pub fn add_preapproved(state_dir: &Path, approved: &Approved) -> Result<(), MusterError> {
+    let add = Preapproved::of(approved);
+    if add.is_empty() {
+        return Ok(());
+    }
+    let path = state_dir.join(PREAPPROVED);
+    let mut current = read_preapproved(&path);
+    current.extend(add);
+    write_preapproved(state_dir, &path, &current)
+}
+
+/// What this machine approved (latest user-scope generation and its
+/// pre-approvals), for `muster machine add` to hand to a new host.
+pub fn approvals_to_carry(state_dir: &Path) -> Result<Preapproved, MusterError> {
+    let mut carried = latest(state_dir)?
+        .and_then(|(_, state)| state.approved.get("global").map(Preapproved::of))
+        .unwrap_or_default();
+    carried.extend(preapproved(state_dir));
+    Ok(carried)
+}
+
+/// After an apply, the generation records the current approval of every
+/// MCP server and hook it covers: earlier pre-approvals of those names are
+/// dropped so an older definition cannot come back unasked.
 pub fn prune_preapproved(state_dir: &Path, applied: &Approved) -> Result<(), MusterError> {
-    let path = state_dir.join(PREAPPROVED);
-    if !path.exists() {
-        return Ok(());
+    for file in [PREAPPROVED, PREAPPROVED_CARRIED] {
+        let path = state_dir.join(file);
+        if !path.exists() {
+            continue;
+        }
+        let mut current = read_preapproved(&path);
+        current
+            .mcp
+            .retain(|name, _| !applied.mcp.contains_key(name));
+        current
+            .hooks
+            .retain(|event, _| !applied.hooks.contains_key(event));
+        if current.is_empty() {
+            std::fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
+        } else {
+            write_preapproved(state_dir, &path, &current)?;
+        }
     }
-    let mut current = preapproved(state_dir);
-    current
-        .mcp
-        .retain(|name, value| applied.mcp.get(name) != Some(value));
-    current
-        .hooks
-        .retain(|event, value| applied.hooks.get(event) != Some(value));
-    if current.mcp.is_empty() && current.hooks.is_empty() {
-        return std::fs::remove_file(&path).map_err(|e| io_error(&path, e));
-    }
-    write_preapproved(state_dir, &current)
+    Ok(())
 }
 
-fn write_preapproved(state_dir: &Path, approved: &Approved) -> Result<(), MusterError> {
+fn write_preapproved(
+    state_dir: &Path,
+    path: &Path,
+    approved: &Preapproved,
+) -> Result<(), MusterError> {
     create_private_dir(state_dir)?;
-    let only = Approved {
-        mcp: approved.mcp.clone(),
-        hooks: approved.hooks.clone(),
-        ..Approved::default()
-    };
-    let path = state_dir.join(PREAPPROVED);
-    let partial = state_dir.join(format!("{PREAPPROVED}.partial-{}", std::process::id()));
+    let partial = path.with_extension(format!("partial-{}", std::process::id()));
     write_private(
         &partial,
-        &serde_json::to_string_pretty(&only).expect("approvals serialize"),
+        &serde_json::to_string_pretty(approved).expect("approvals serialize"),
     )?;
-    std::fs::rename(&partial, &path).map_err(|e| io_error(&path, e))
+    std::fs::rename(&partial, path).map_err(|e| io_error(path, e))
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), MusterError> {

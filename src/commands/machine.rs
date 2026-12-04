@@ -415,18 +415,16 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     // same definitions, byte for byte), so its first sync does not stop on
     // MCP servers and hooks its owner approved here. A change made in the
     // config repo in between does not match and still needs approval there.
-    if !has_config {
-        match carry_approvals(ctx, &remote) {
-            Ok(0) => {}
-            Ok(n) => steps.push(format!(
-                "carried {n} approval(s) from this machine to {host}"
-            )),
-            Err(error) => ctx.diag(crate::output::Diagnostic::new(
-                crate::output::Severity::Warning,
-                "approvals_not_carried",
-                format!("approvals were not copied to {host}: {error}"),
-            )),
-        }
+    match carry_approvals(ctx, &remote) {
+        Ok(0) => {}
+        Ok(n) => steps.push(format!(
+            "carried {n} approval(s) from this machine to {host}"
+        )),
+        Err(error) => ctx.diag(crate::output::Diagnostic::new(
+            crate::output::Severity::Warning,
+            "approvals_not_carried",
+            format!("approvals were not copied to {host}: {error}"),
+        )),
     }
 
     // g. apply on the host and push its applied_profile record back to origin.
@@ -486,36 +484,32 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }))
 }
 
-/// Shell line that writes stdin-free JSON (`$1`) to the host's
-/// `<state>/preapproved.json`, resolving the state directory as Muster does.
+/// Shell line that writes `$1` to the host's `<state>/preapproved-carried.json`,
+/// resolving the state directory as Muster does there.
 const REMOTE_PREAPPROVED: &str = "umask 077; \
     d=\"${XDG_STATE_HOME:+$XDG_STATE_HOME/muster}\"; \
     if [ -z \"$d\" ]; then \
       if [ \"$(uname -s)\" = Darwin ]; then d=\"$HOME/Library/Application Support/muster\"; \
       else d=\"$HOME/.local/state/muster\"; fi; \
     fi; \
-    mkdir -p \"$d\" && printf '%s' \"$1\" > \"$d/preapproved.json.tmp\" \
-      && mv \"$d/preapproved.json.tmp\" \"$d/preapproved.json\"";
+    mkdir -p \"$d\" && printf '%s' \"$1\" > \"$d/preapproved-carried.json.tmp\" \
+      && mv \"$d/preapproved-carried.json.tmp\" \"$d/preapproved-carried.json\"";
 
-/// Copy the MCP server and hook definitions this machine approved to a new
-/// host's pre-approvals. Returns how many were copied.
+/// Give a new host the digests of the MCP server and hook definitions this
+/// machine approved. Returns how many definitions were carried.
 fn carry_approvals(ctx: &Context, remote: &Remote) -> Result<usize, MusterError> {
-    use crate::engine::store;
-    let mut approved = store::latest(&ctx.state_dir)?
-        .and_then(|(_, state)| state.approved.get("global").cloned())
-        .unwrap_or_default();
-    let pre = store::preapproved(&ctx.state_dir);
-    approved.mcp.extend(pre.mcp);
-    approved.hooks.extend(pre.hooks);
-    let carried = store::Approved {
-        mcp: approved.mcp,
-        hooks: approved.hooks,
-        ..Default::default()
-    };
-    let count = carried.mcp.len() + carried.hooks.len();
+    let carried = crate::engine::store::approvals_to_carry(&ctx.state_dir)?;
+    let count = carried
+        .mcp
+        .values()
+        .chain(carried.hooks.values())
+        .map(Vec::len)
+        .sum();
     if count == 0 {
         return Ok(0);
     }
+    // Digests only: a definition can hold a literal credential, and this
+    // line is visible in the process list on both machines.
     let json = serde_json::to_string(&carried).expect("approvals serialize");
     remote.run(
         "copying approvals",

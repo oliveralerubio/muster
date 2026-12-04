@@ -82,7 +82,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             Err(std::fs::TryLockError::Error(e)) => return Err(sync_io(e)),
         }
     };
-    let result = sync(ctx, params);
+    let mut result = sync(ctx, params);
     if !ctx.dry_run {
         let outcome = match &result {
             Ok(_) if !ctx.failed() => "ok",
@@ -101,6 +101,10 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             && pending_approvals
                 .as_array()
                 .is_some_and(|items| !items.is_empty());
+        if let Ok(r) = result.as_mut() {
+            // Unattended agent installs are skipped, not approved.
+            r["approval_needed"] = json!(approval_needed);
+        }
         let status = json!({
             "ts": time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),
             "result": outcome,
@@ -339,7 +343,8 @@ fn format_text(result: &Value) -> String {
         text.push_str("Nothing to apply; already converged.\n");
     }
     if let Some(approvals) = result["approvals"].as_array().filter(|a| !a.is_empty()) {
-        if result["applied"] == Value::Bool(true) {
+        if result["applied"] == Value::Bool(true) && result["approval_needed"] != Value::Bool(true)
+        {
             text.push_str(&format!(
                 "Approved: {} new or changed item(s).\n",
                 approvals.len()

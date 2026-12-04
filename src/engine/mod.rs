@@ -789,7 +789,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     // Only user-scope definitions are pre-approved (`store::preapproved`).
     let preapproved = match options.target {
         Target::Global => store::preapproved(&ctx.state_dir),
-        Target::Project(_) => Approved::default(),
+        Target::Project(_) => store::Preapproved::default(),
     };
     let (mut approvals, mut approved) = approvals(
         &selected,
@@ -1159,7 +1159,7 @@ fn approvals(
     selected: &[&'static Adapter],
     merged: &layer::Merged,
     previous: Approved,
-    preapproved: &Approved,
+    preapproved: &store::Preapproved,
     target: &Target,
     shared_readers: &[&str],
 ) -> (Vec<Approval>, Approved) {
@@ -1178,8 +1178,7 @@ fn approvals(
                 continue;
             }
             let value = serde_json::to_value(hook).expect("hook serializes");
-            if previous.hooks.get(event) != Some(&value)
-                && preapproved.hooks.get(event) != Some(&value)
+            if previous.hooks.get(event) != Some(&value) && !preapproved.allows_hook(event, &value)
             {
                 approvals.push(Approval {
                     kind: "hook",
@@ -1203,7 +1202,7 @@ fn approvals(
                 continue;
             }
             let value = serde_json::to_value(server).expect("server serializes");
-            if previous.mcp.get(name) != Some(&value) && preapproved.mcp.get(name) != Some(&value) {
+            if previous.mcp.get(name) != Some(&value) && !preapproved.allows_mcp(name, &value) {
                 let detail = match server.transport() {
                     Ok(Transport::Stdio { command }) => std::iter::once(command.to_string())
                         .chain(server.args.iter().cloned())
@@ -3006,7 +3005,7 @@ mod tests {
             &[claude],
             &merged,
             Approved::default(),
-            &Approved::default(),
+            &store::Preapproved::default(),
             &project,
             &[],
         );
@@ -3019,7 +3018,7 @@ mod tests {
             &[claude],
             &merged,
             approved,
-            &Approved::default(),
+            &store::Preapproved::default(),
             &project,
             &[],
         );
@@ -3035,7 +3034,7 @@ mod tests {
             &[claude],
             &merged,
             approved,
-            &Approved::default(),
+            &store::Preapproved::default(),
             &project,
             &[],
         );
@@ -3048,7 +3047,7 @@ mod tests {
             &[claude],
             &merged,
             approved,
-            &Approved::default(),
+            &store::Preapproved::default(),
             &project,
             &[],
         );
@@ -3060,7 +3059,7 @@ mod tests {
             &[claude],
             &merged,
             Approved::default(),
-            &Approved::default(),
+            &store::Preapproved::default(),
             &Target::Global,
             &[],
         );

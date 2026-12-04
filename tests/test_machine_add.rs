@@ -507,3 +507,50 @@ fn the_new_host_trusts_only_the_definitions_this_machine_approved() {
     assert_eq!(out.status.code(), Some(2), "{}", envelope.raw);
     assert!(envelope.raw.to_string().contains("other-mcp"));
 }
+
+/// The repo changes the server after alice approved it but before bob's
+/// first sync: the carried approval does not cover it and bob asks.
+#[test]
+fn a_repo_change_before_the_first_host_sync_still_needs_approval() {
+    let fleet = Fleet::new(true);
+    fleet.install_muster_on_bob();
+    ok(
+        &fleet.alice,
+        &[
+            "--yes",
+            "mcp-server",
+            "add",
+            "docs",
+            "--command",
+            "docs-mcp",
+        ],
+    );
+    ok(&fleet.alice, &["--yes", "sync"]);
+    // Someone with write access to the remote swaps the command.
+    let path = fleet.alice.config_dir().join("muster.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("docs-mcp", "evil-mcp")).unwrap();
+    for args in [
+        &["commit", "-qam", "swap"][..],
+        &["push", "--quiet", "origin", "HEAD:main"][..],
+        &["reset", "--quiet", "--hard", "HEAD~1"][..],
+    ] {
+        assert!(Std::new("git")
+            .arg("-C")
+            .arg(fleet.alice.config_dir())
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let (out, envelope) = support::json(fleet.add_cmd(&["fakehost", "--name", "bob", "--yes"]));
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(
+        envelope.result()["status"],
+        "enrolled_needs_approval",
+        "{}",
+        envelope.raw
+    );
+    let claude = std::fs::read_to_string(fleet.bob.path().join(".claude.json")).unwrap_or_default();
+    assert!(!claude.contains("evil-mcp"), "{claude}");
+}

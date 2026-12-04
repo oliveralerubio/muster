@@ -572,9 +572,9 @@ pub fn repair_empty_ssh_command() {
     }
 }
 
-fn empty_ssh_command_override(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
-    let set = |key: &str| var(key).is_some_and(|v| !v.trim().is_empty());
-    if set("GIT_SSH_COMMAND") || set("GIT_SSH") {
+fn empty_ssh_command_override(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let set = |key: &str| var(key).filter(|v| !v.trim().is_empty());
+    if set("GIT_SSH_COMMAND").is_some() {
         return None;
     }
     let count: usize = var("GIT_CONFIG_COUNT")?.trim().parse().ok()?;
@@ -587,7 +587,12 @@ fn empty_ssh_command_override(var: impl Fn(&str) -> Option<String>) -> Option<&'
             empty = var(&format!("GIT_CONFIG_VALUE_{n}")).is_none_or(|v| v.trim().is_empty());
         }
     }
-    empty.then_some("ssh")
+    // `core.sshCommand` outranks `GIT_SSH`, so an empty one hides it too:
+    // run the program `GIT_SSH` names, else plain `ssh`.
+    empty.then(|| match set("GIT_SSH") {
+        Some(program) => format!("'{}'", program.replace('\'', r"'\''")),
+        None => "ssh".to_string(),
+    })
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
@@ -785,7 +790,7 @@ mod ssh_command_tests {
     use super::empty_ssh_command_override;
     use std::collections::HashMap;
 
-    fn with(pairs: &[(&str, &str)]) -> Option<&'static str> {
+    fn with(pairs: &[(&str, &str)]) -> Option<String> {
         let map: HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -802,7 +807,10 @@ mod ssh_command_tests {
             ("GIT_CONFIG_KEY_1", "core.sshCommand"),
             ("GIT_CONFIG_VALUE_1", ""),
         ];
-        assert_eq!(with(&gemini), Some("ssh"));
+        assert_eq!(with(&gemini).as_deref(), Some("ssh"));
+        let mut with_program = gemini.to_vec();
+        with_program.push(("GIT_SSH", "/opt/my ssh"));
+        assert_eq!(with(&with_program).as_deref(), Some("'/opt/my ssh'"));
     }
 
     #[test]
