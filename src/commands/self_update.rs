@@ -157,7 +157,7 @@ fn parse_tag(raw: &str) -> Result<String, MusterError> {
 
 /// The release origin and how to reach it. The override is checked before
 /// any download, so a typo never sends a request anywhere.
-fn origin() -> Result<(String, FetchPolicy), MusterError> {
+pub(crate) fn origin() -> Result<(String, FetchPolicy), MusterError> {
     parse_origin(std::env::var_os(ORIGIN_ENV))
 }
 

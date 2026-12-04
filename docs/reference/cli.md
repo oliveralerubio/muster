@@ -24,6 +24,22 @@ Changes state: yes.
 |---|---|---|---|
 | `--agent` | `string` | no | Apply a single adapter (claude, codex, opencode) |
 
+### `muster agents definitions`
+
+Show the adapter definitions in use: tested agent versions and native layouts.
+
+Changes state: no.
+
+Parameters: none.
+
+### `muster agents definitions update`
+
+Download the latest signed adapter definitions (no new Muster binary needed).
+
+Changes state: yes.
+
+Parameters: none.
+
 ### `muster agents install`
 
 Install the agent CLIs pinned in muster.lock, verifying each SHA-256.

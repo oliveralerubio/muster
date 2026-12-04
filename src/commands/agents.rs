@@ -59,6 +59,85 @@ pub const INSTALL_SPEC: CommandSpec = CommandSpec {
     handler: install,
 };
 
+pub const DEFINITIONS_SPEC: CommandSpec = CommandSpec {
+    name: "agents.definitions",
+    about: "Show the adapter definitions in use: tested agent versions and native layouts",
+    params: &[],
+    mutating: false,
+    handler: definitions,
+};
+
+pub const DEFINITIONS_UPDATE_SPEC: CommandSpec = CommandSpec {
+    name: "agents.definitions.update",
+    about: "Download the latest signed adapter definitions (no new Muster binary needed)",
+    params: &[],
+    mutating: true,
+    handler: definitions_update,
+};
+
+fn definitions(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
+    let result = adapters::definitions::describe(&ctx.state_dir);
+    if ctx.format == crate::output::Format::Text {
+        return Ok(Value::String(definitions_text(&result)));
+    }
+    Ok(result)
+}
+
+fn definitions_update(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
+    ctx.progress("Checking for new adapter definitions ...");
+    let result = adapters::definitions::update(&ctx.state_dir, ctx.dry_run)?;
+    if ctx.format == crate::output::Format::Text {
+        let serial = result["serial"].as_u64().unwrap_or_default();
+        let previous = result["previous_serial"].as_u64().unwrap_or_default();
+        let text = if result["updated"] == Value::Bool(true) {
+            format!("Adapter definitions updated: serial {previous} -> {serial}.\n")
+        } else if result["update_available"] == Value::Bool(true) {
+            format!("Adapter definitions {serial} are available (in use: {previous}); dry run, nothing changed.\n")
+        } else {
+            format!("Adapter definitions are current (serial {previous}; published: {serial}).\n")
+        };
+        return Ok(Value::String(text));
+    }
+    Ok(result)
+}
+
+fn definitions_text(result: &Value) -> String {
+    let source = match result["source"]["kind"].as_str() {
+        Some("downloaded") => "downloaded, signature verified",
+        _ => "compiled into this Muster",
+    };
+    let mut text = format!(
+        "Adapter definitions: serial {} ({source}).\n",
+        result["serial"].as_u64().unwrap_or_default()
+    );
+    for agent in result["agents"].as_array().into_iter().flatten() {
+        let tested = match agent["tested"]["min"].as_str() {
+            Some(min) => format!(
+                "tested {min} to {}",
+                agent["tested"]["max"].as_str().unwrap_or("?")
+            ),
+            None => "no tested versions recorded".into(),
+        };
+        text.push_str(&format!(
+            "  {}  minimum {}  {tested}",
+            agent["id"].as_str().unwrap_or("?"),
+            agent["min_version"].as_str().unwrap_or("?"),
+        ));
+        if let Some(layout) = agent["active_layout"].as_object() {
+            text.push_str(&format!(
+                "  layout for {} (installed {})",
+                layout["versions"].as_str().unwrap_or("?"),
+                layout["installed_version"].as_str().unwrap_or("?"),
+            ));
+        }
+        text.push('\n');
+    }
+    if let Some(problem) = result["cache_problem"].as_str() {
+        text.push_str(&format!("Downloaded definitions not used: {problem}\n"));
+    }
+    text
+}
+
 fn install(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let lock = installer::Lock::load(&ctx.config_dir)?;
     let pins: Vec<_> = match params.get_string("agent") {
@@ -122,6 +201,8 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
                         "path": f.path,
                         "base": f.base,
                         "project": f.project,
+                        "native_path": f.native_path(),
+                        "native_project": f.native_project(),
                         "resolved": roots.resolve(f),
                         "scope": f.scope,
                         "format": f.format,
@@ -137,7 +218,7 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
                 "enabled": enabled.contains(&a.id),
                 "detected": detected.iter().any(|d| d == a.id),
                 "platforms": a.platforms,
-                "min_version": a.min_version,
+                "min_version": a.min_version(),
                 "capabilities": a.capabilities,
                 "files": files,
             })
@@ -205,8 +286,7 @@ fn apply(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         target: Target::Global,
         agent: params.get_string("agent"),
     };
-    let plan = engine::plan(ctx, &options)?;
-    let result = engine::apply(ctx, plan)?;
+    let result = engine::plan_and_apply(ctx, &options)?;
     if options.agent.is_none() {
         crate::team::record_applied(ctx, &result)?;
     }

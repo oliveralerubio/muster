@@ -55,7 +55,6 @@ pub static ADAPTER: Adapter = Adapter {
     binary: "opencode",
     experimental: false,
     platforms: &["linux", "macos", "windows"],
-    min_version: "0.1.0",
     capabilities: &[
         Capability::Instructions,
         Capability::McpStdio,
@@ -78,7 +77,7 @@ pub static ADAPTER: Adapter = Adapter {
     login_kind: None,
     provider_diagnostics,
     sensitive_values: |_, _| Default::default(),
-    context_roots: super::ContextRoots {
+    context: super::ContextRoots {
         base: Base::XdgConfig,
         skills: SKILLS_DIR,
         project_skills: PROJECT_SKILLS_DIR,

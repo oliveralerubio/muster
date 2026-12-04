@@ -94,6 +94,12 @@ impl Signer {
         Ok(Self(SigningKey::from_bytes(&okm)))
     }
 
+    /// A signing key from its 32-byte seed (publisher keys kept outside the
+    /// state directory, such as the adapter definitions key in CI).
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(SigningKey::from_bytes(seed))
+    }
+
     /// `musterpk1<hex>`: the value to publish in the manifest.
     pub fn public(&self) -> String {
         format!(

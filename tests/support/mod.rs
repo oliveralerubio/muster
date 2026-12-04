@@ -268,7 +268,18 @@ impl MusterEnv {
             .or(found.first())
             .cloned()
             .unwrap_or_else(|| panic!("`{name}` not found on PATH"));
+        // A wrapper script (`#!/usr/bin/env bash`, such as a git guard)
+        // needs its interpreter on the isolated PATH too.
+        let interpreter = std::fs::read(&target).ok().and_then(|bytes| {
+            let first = bytes.split(|b| *b == b'\n').next()?.to_vec();
+            let line = String::from_utf8(first).ok()?;
+            let rest = line.strip_prefix("#!/usr/bin/env ")?;
+            rest.split_whitespace().next().map(str::to_owned)
+        });
         std::os::unix::fs::symlink(target, link).expect("symlink system exe");
+        if let Some(interpreter) = interpreter.filter(|i| i != name) {
+            self.link_system_exe(&interpreter);
+        }
     }
 }
 

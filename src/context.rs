@@ -76,9 +76,11 @@ impl Context {
             Some(dir) => dir,
             None => xdg_dir("XDG_CONFIG_HOME", home.as_deref(), ".config")?,
         };
+        let state_dir = state_dir(home.as_deref())?;
+        crate::adapters::definitions::configure(&state_dir, &config_dir);
         Ok(Self {
             config_dir,
-            state_dir: state_dir(home.as_deref())?,
+            state_dir,
             format: globals.format.unwrap_or(Format::Text),
             yes: globals.yes,
             dry_run: globals.dry_run,

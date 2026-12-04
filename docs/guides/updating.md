@@ -100,3 +100,21 @@ reports the expected version. It is not a security check.
 (`releases/latest/download/` and `releases/download/<tag>/`) or an `http://` URL
 whose host is a numeric loopback address such as `127.0.0.1`. Muster rejects
 any other value before it starts a download.
+
+## Agent format changes without updating Muster
+
+When an agent moves or renames its configuration, the fix ships as signed
+adapter definitions, not as a new binary ([ADR 0009](../adr/0009-signed-adapter-definitions.md)).
+`muster sync` picks them up at most once a day; you can also ask for them:
+
+```sh
+muster agents definitions            # serial in use, tested versions, layout chosen per agent
+muster agents definitions update     # download and verify the latest definitions now
+```
+
+Muster reads each agent's `--version` and writes the layout that version
+expects. `muster doctor` warns `agent_version_untested` when an installed agent
+is newer (or older) than the versions the definitions were tested with.
+Downloaded definitions are used only with a valid signature from a key built
+into Muster and a serial higher than the one in use.
+`MUSTER_ADAPTER_DEFINITIONS_UPDATE=off` stops `muster sync` from checking.

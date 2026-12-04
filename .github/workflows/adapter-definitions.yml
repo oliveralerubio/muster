@@ -1,0 +1,84 @@
+name: Adapter definitions
+
+# Publishes adapters/definitions.json, signed, to the `adapter-definitions`
+# release (docs/adr/0009-signed-adapter-definitions.md). Installed binaries
+# download it on `muster sync` or `muster agents definitions update`, so an
+# agent format change reaches users without a new Muster release.
+#
+# The release is a prerelease and never "latest": install.sh and
+# `muster self update` resolve releases/latest and must not see it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - adapters/definitions.json
+      - .github/workflows/adapter-definitions.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: adapter-definitions
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_MAX_RETRIES: "10"
+
+jobs:
+  publish:
+    name: publish
+    if: github.repository == 'oliveralerubio/muster'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Sign (validates against the adapters in this commit)
+        env:
+          MUSTER_ADAPTER_DEFINITIONS_SIGNING_KEY: ${{ secrets.ADAPTER_DEFINITIONS_SIGNING_KEY }}
+        run: |
+          test -n "$MUSTER_ADAPTER_DEFINITIONS_SIGNING_KEY" || {
+            echo "::error::secret ADAPTER_DEFINITIONS_SIGNING_KEY is not set"; exit 1; }
+          cargo run --quiet --example adapter_definitions -- \
+            sign adapters/definitions.json definitions.signed.json
+          cargo run --quiet --example adapter_definitions -- verify definitions.signed.json
+
+      - name: Compare with the published copy
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          new_serial=$(jq -r .definitions definitions.signed.json | jq -r .serial)
+          if gh release download adapter-definitions -p definitions.signed.json -O published.json 2>/dev/null; then
+            old_serial=$(jq -r .definitions published.json | jq -r .serial)
+            if [ "$(jq -r .definitions published.json)" = "$(jq -r .definitions definitions.signed.json)" ]; then
+              echo "Serial $new_serial is already published."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$new_serial" -le "$old_serial" ]; then
+              echo "::error::adapters/definitions.json changed but its serial ($new_serial) is not above the published one ($old_serial). Bump \"serial\"."
+              exit 1
+            fi
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish
+        if: steps.compare.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view adapter-definitions >/dev/null 2>&1; then
+            gh release create adapter-definitions --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "Adapter definitions" \
+              --notes "Signed adapter definitions read by \`muster sync\` and \`muster agents definitions update\`. See docs/adr/0009-signed-adapter-definitions.md. Not a Muster release."
+          fi
+          gh release upload adapter-definitions definitions.signed.json --clobber

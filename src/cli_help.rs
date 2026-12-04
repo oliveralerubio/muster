@@ -409,6 +409,16 @@ Examples:
   # Render canonical config into all enabled agents, or just one
   muster agents apply
   muster agents apply --agent claude",
+        "agents.definitions" => "\
+Examples:
+  # Show the adapter definitions in use and each agent's active layout
+  muster agents definitions
+  muster agents definitions --format json",
+        "agents.definitions.update" => "\
+Examples:
+  # Download newer signed adapter definitions now
+  muster agents definitions update
+  muster agents definitions update --dry-run",
         "agents.install" => "\
 Examples:
   # Install pinned agent CLIs from muster.lock

@@ -138,7 +138,7 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         {
             let native = match &target {
                 Target::Global => Some(roots.resolve(file)),
-                Target::Project(dir) => file.project.map(|p| dir.join(p)),
+                Target::Project(dir) => file.native_project().map(|p| dir.join(p)),
             };
             if let Some(native) = native {
                 files
@@ -151,7 +151,7 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                     .or_insert(("instructions", "native", vec![adapter.id], false));
             }
         }
-        let context = &adapter.context_roots;
+        let context = &adapter.context_roots();
         let (base, skills, subagents) = match &target {
             Target::Global => (roots.base(context.base), context.skills, context.subagents),
             Target::Project(dir) => (

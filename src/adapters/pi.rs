@@ -50,7 +50,6 @@ pub static ADAPTER: Adapter = Adapter {
     binary: "pi",
     experimental: false,
     platforms: &["linux", "macos"],
-    min_version: "1.2.0",
     capabilities: &[
         Capability::Instructions,
         Capability::McpStdio,
@@ -66,7 +65,7 @@ pub static ADAPTER: Adapter = Adapter {
     login_kind: None,
     provider_diagnostics: |_, _| Vec::new(),
     sensitive_values: |_, _| Default::default(),
-    context_roots: super::ContextRoots {
+    context: super::ContextRoots {
         base: Base::Home,
         skills: ".pi/agent/skills",
         project_skills: ".pi/skills",

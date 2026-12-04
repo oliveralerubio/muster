@@ -39,7 +39,6 @@ pub static ADAPTER: Adapter = Adapter {
     experimental: true,
     platforms: &["linux", "macos"],
     // Hermes publishes checkout identities rather than a stable semver floor.
-    min_version: "0.0.0",
     capabilities: &[
         Capability::Instructions,
         Capability::McpStdio,
@@ -53,7 +52,7 @@ pub static ADAPTER: Adapter = Adapter {
     login_kind: None,
     provider_diagnostics: |_, _| Vec::new(),
     sensitive_values: |_, _| Default::default(),
-    context_roots: super::ContextRoots {
+    context: super::ContextRoots {
         base: Base::Home,
         skills: ".hermes/skills",
         project_skills: ".hermes/skills",

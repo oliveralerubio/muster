@@ -60,3 +60,4 @@ Index of documentation, references, guides, security notes, and architectural de
 - [ADR 0006: Self-update](adr/0006-self-update.md)
 - [ADR 0007: Remote MCP server and `secret_fetch`](adr/0007-remote-mcp-and-secret-fetch.md)
 - [ADR 0008: OAuth connections and their token store](adr/0008-oauth-connections.md)
+- [ADR 0009: Signed adapter definitions, updated apart from the binary](adr/0009-signed-adapter-definitions.md)

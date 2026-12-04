@@ -168,7 +168,7 @@ See the step-by-step guide in [Guía del Modo Equipo (Team Mode)](docs/guides/te
 - **Recovery key.** Generated once at `muster init`, a recipient of every group, never stored on any machine.
 - **Deny-by-default agent access.** A secret reaches an agent only if its `allow` list grants that agent; otherwise the reference is omitted from generated configs with a warning. The MCP server never reveals values unless a secret is explicitly allowed for the calling client.
 - **Localhost-only UI.** `muster ui` listens on `127.0.0.1` on a random free port and requires a one-time login token from your terminal.
-- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, explicit `muster cloud` commands and linked Cloud sync, asking a subscribed skill upstream for updates, opt-in `muster doctor --check-keys`, approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs, `muster doctor --fix` (after you confirm) installing an enabled agent CLI with its official npm package, and `muster self update` (run by you, or by a schedule you enabled on that machine with `--self-update`) downloading a Muster release.
+- **No telemetry.** Muster collects no usage data and sends no telemetry. Its only network traffic is what you trigger: syncing with your Git remote, explicit `muster cloud` commands and linked Cloud sync, asking a subscribed skill upstream for updates, opt-in `muster doctor --check-keys`, approved `muster sync` or manual `muster agents install` downloading pinned agent CLIs, `muster doctor --fix` (after you confirm) installing an enabled agent CLI with its official npm package, `muster self update` (run by you, or by a schedule you enabled on that machine with `--self-update`) downloading a Muster release, and `muster sync` (at most daily, off with `MUSTER_ADAPTER_DEFINITIONS_UPDATE=off`) or `muster agents definitions update` downloading signed adapter definitions.
 
 For threat models and outbound network audits, see [Security verification](docs/security/verification.md) and [Network use and API key checks](docs/security/network.md).
 
@@ -206,6 +206,22 @@ Changes state: yes.
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
 | `--agent` | `string` | no | Apply a single adapter (claude, codex, opencode) |
+
+### `muster agents definitions`
+
+Show the adapter definitions in use: tested agent versions and native layouts.
+
+Changes state: no.
+
+Parameters: none.
+
+### `muster agents definitions update`
+
+Download the latest signed adapter definitions (no new Muster binary needed).
+
+Changes state: yes.
+
+Parameters: none.
 
 ### `muster agents install`
 
@@ -3369,6 +3385,7 @@ paths and related local operations:
 | `src/providers/cli.rs` (`Cli::run`, `bws_list`) | Optional `op`, `bws`, `doppler` and `infisical` commands resolve explicitly configured secret references; `import bws` imports secrets. Resolution can occur during plan, apply, sync, doctor or explicit secret reads. | Vendor CLIs control their own endpoints, authentication, caching and network behavior. Native and environment providers are local. |
 | `src/commands/self_update.rs` (`update`, through `src/installer.rs` `fetch_with`) | Explicit `self update` (`--check` reports only), or each scheduled run on a machine where `schedule enable --self-update` was run. Never at startup, never by default, not exposed through MCP or the web panel. | `SHA256SUMS` and the platform tarball from `https://github.com/oliveralerubio/muster/releases/` via curl, HTTPS only (also after redirects). Trust is HTTPS plus that release's `SHA256SUMS`. `MUSTER_RELEASE_BASE_URL` may point at `file://` or a numeric-loopback `http://` URL for tests; other values are rejected before curl starts. |
 | `src/doctor.rs` (`Repair::NpmInstall`, `Repair::SyncRepo`, `Repair::RebuildRepo`) | `doctor --fix`: an enabled agent CLI that is not installed and not pinned is installed with `npm install -g <official package>` after confirmation; an out-of-sync config repo is pulled and pushed like `sync`; a damaged `.git` is fetched again from its `origin`. | npm's configured registry; the user-selected Git remote. |
+| `src/adapters/definitions.rs` (`update`, through `src/installer.rs` `fetch_with`) | Explicit `agents definitions update`, or `sync` at most once a day (hourly after a failure) unless `MUSTER_ADAPTER_DEFINITIONS_UPDATE=off`. A failure is a warning; the sync continues. | `definitions.signed.json` from the `adapter-definitions` release at `https://github.com/oliveralerubio/muster/releases/` via curl, HTTPS only. Accepted only with a valid Ed25519 signature from a key compiled into the binary and a higher serial ([ADR 0009](docs/adr/0009-signed-adapter-definitions.md)). Honors `MUSTER_RELEASE_BASE_URL` like `self update`. No data about the machine is sent. |
 | `src/doctor/api_keys.rs` (`check`) | Explicit `doctor --check-keys`, unless `--offline`. | OpenRouter key metadata, as described above; no telemetry. |
 | `src/web/mod.rs`; `src/web/assets/app.js` | `ui` binds to `127.0.0.1`; browser fetches relative `/api/` routes. `--open` launches the browser on the local URL. Routes call the same commands and may trigger the operations listed above. | Local HTTP only for the panel itself; embedded HTML, CSS and JS have no remote asset or analytics imports. |
 | `src/commands/secret.rs` (`prompt_secret_gui`, `run_with_secrets`) | `secret prompt` (and `--prompt` on `secret add`, `secret rotate`, `provider add`) opens a local graphical password dialog or binds an ephemeral `127.0.0.1:0` prompt page for a single write-only submission; `secret run` executes a user-specified command with authorized secrets injected. | Local GUI / `127.0.0.1` loopback only for secret capture; `secret run` executes the caller-supplied local command. |
@@ -3548,6 +3565,24 @@ reports the expected version. It is not a security check.
 (`releases/latest/download/` and `releases/download/<tag>/`) or an `http://` URL
 whose host is a numeric loopback address such as `127.0.0.1`. Muster rejects
 any other value before it starts a download.
+
+## Agent format changes without updating Muster
+
+When an agent moves or renames its configuration, the fix ships as signed
+adapter definitions, not as a new binary ([ADR 0009](docs/adr/0009-signed-adapter-definitions.md)).
+`muster sync` picks them up at most once a day; you can also ask for them:
+
+```sh
+muster agents definitions            # serial in use, tested versions, layout chosen per agent
+muster agents definitions update     # download and verify the latest definitions now
+```
+
+Muster reads each agent's `--version` and writes the layout that version
+expects. `muster doctor` warns `agent_version_untested` when an installed agent
+is newer (or older) than the versions the definitions were tested with.
+Downloaded definitions are used only with a valid signature from a key built
+into Muster and a serial higher than the one in use.
+`MUSTER_ADAPTER_DEFINITIONS_UPDATE=off` stops `muster sync` from checking.
 
 ---
 

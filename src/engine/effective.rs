@@ -689,8 +689,9 @@ fn mcp(
                     );
                 }
             }
-            let rendered = adapter.render(&desired, &current)?;
-            let baseline = adapter.render(&baseline_desired, &current)?;
+            let scoped = project.is_some();
+            let rendered = adapter.render_scoped(&desired, &current, scoped, None)?;
+            let baseline = adapter.render_scoped(&baseline_desired, &current, scoped, None)?;
             let changed: Vec<_> = rendered
                 .files
                 .iter()
@@ -718,8 +719,9 @@ fn mcp(
                 views.insert(adapter.id.to_owned(), state);
             } else {
                 // Render against an empty current file to identify the MCP output.
-                let rendered = adapter.render(&desired, &Current::new())?;
-                let baseline = adapter.render(&baseline_desired, &Current::new())?;
+                let rendered = adapter.render_scoped(&desired, &Current::new(), scoped, None)?;
+                let baseline =
+                    adapter.render_scoped(&baseline_desired, &Current::new(), scoped, None)?;
                 if rendered.files.iter().any(|file| {
                     baseline
                         .files
@@ -1174,7 +1176,7 @@ fn ordered_layers(kinds: Vec<&'static str>) -> Vec<&'static str> {
 
 fn locate_file(roots: &Roots, file: &adapters::ManagedFile, project: Option<&Path>) -> PathBuf {
     project
-        .and_then(|p| file.project.map(|path| p.join(path)))
+        .and_then(|p| file.native_project().map(|path| p.join(path)))
         .unwrap_or_else(|| roots.resolve(file))
 }
 

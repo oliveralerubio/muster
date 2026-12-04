@@ -279,6 +279,26 @@ pub const CATALOG: &[Remedy] = &[
         "the agent CLI did not print a version Muster can read; it may be broken or a wrapper script",
         DOCTOR,
     ),
+    r(
+        "agent_version_untested",
+        "the installed agent version is outside the range Muster's adapter definitions were tested with, so its configuration format may have changed",
+        "muster agents definitions update",
+    ),
+    r(
+        "adapter_definitions_invalid",
+        "the downloaded adapter definitions failed their signature or validity check, so Muster uses the copy built into the binary",
+        "muster agents definitions update",
+    ),
+    r(
+        "adapter_definitions_update_failed",
+        "Muster could not download newer adapter definitions (offline, or the release is unreachable); the sync went on with the definitions in use",
+        "muster agents definitions update",
+    ),
+    r(
+        "agent_config_left_behind",
+        "the installed agent version reads its configuration from a new place, and entries you wrote in the old place stayed there",
+        "muster agents",
+    ),
     // -- muster doctor: config repo
     r(
         "repo_invalid",

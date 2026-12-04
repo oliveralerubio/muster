@@ -15,6 +15,7 @@ pub(crate) mod codex_trust;
 pub mod config;
 pub mod copilot;
 pub mod cursor;
+pub mod definitions;
 pub mod hermes;
 pub mod opencode;
 pub mod pi;
@@ -71,6 +72,19 @@ pub struct ManagedFile {
     pub scope: Scope,
     pub format: FileFormat,
     pub purpose: &'static str,
+}
+
+impl ManagedFile {
+    /// Where the installed agent keeps this file in user scope (relative to
+    /// `base`): `path`, unless the adapter definitions moved it.
+    pub fn native_path(&self) -> &'static str {
+        definitions::native_path(self)
+    }
+
+    /// Where the installed agent reads the project-scoped equivalent.
+    pub fn native_project(&self) -> Option<&'static str> {
+        definitions::native_project(self)
+    }
 }
 
 /// Canonical features an adapter may (or may not) translate.
@@ -262,6 +276,9 @@ pub struct RenderPlan {
     pub files: Vec<RenderedFile>,
     /// Whole files at render-time paths (always [`FileFormat::Text`]).
     pub tree: Vec<RenderedTreeFile>,
+    /// Keys Muster owns in each file (by logical path), when a native
+    /// layout moved them; otherwise callers derive them from the contents.
+    pub owned: BTreeMap<&'static str, Vec<Vec<String>>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -288,11 +305,11 @@ pub struct Adapter {
     pub binary: &'static str,
     pub experimental: bool,
     pub platforms: &'static [&'static str],
-    pub min_version: &'static str,
     pub capabilities: &'static [Capability],
     pub files: &'static [ManagedFile],
+    /// Logical context directories; see [`Adapter::context_roots`].
     #[serde(skip)]
-    pub context_roots: ContextRoots,
+    context: ContextRoots,
     /// Whether project instructions share their destination with other agents.
     #[serde(skip)]
     pub shared_project_instructions: bool,
@@ -317,10 +334,33 @@ impl Adapter {
         self.render.is_some()
     }
 
+    /// Oldest supported agent version (from the adapter definitions).
+    pub fn min_version(&self) -> String {
+        definitions::active()
+            .definitions
+            .agent(self.id)
+            .map_or_else(|| "0.0.0".to_owned(), |a| a.min_version.clone())
+    }
+
+    /// Native directories searched for installed context, after any move the
+    /// adapter definitions record for the installed agent version.
+    pub fn context_roots(&self) -> ContextRoots {
+        let Some(layout) = definitions::layout(self) else {
+            return self.context;
+        };
+        ContextRoots {
+            base: self.context.base,
+            skills: layout.dir(self.context.skills),
+            project_skills: layout.dir(self.context.project_skills),
+            subagents: self.context.subagents.map(|d| layout.dir(d)),
+            project_subagents: self.context.project_subagents.map(|d| layout.dir(d)),
+        }
+    }
+
     pub(crate) fn reads_shared_project_mcp(&self) -> bool {
         self.files
             .iter()
-            .any(|file| file.project == Some(SHARED_PROJECT_MCP))
+            .any(|file| file.native_project() == Some(SHARED_PROJECT_MCP))
     }
 
     pub fn supports(&self, capability: Capability) -> bool {
@@ -386,6 +426,11 @@ impl Adapter {
     /// Render with project scope and a separate instruction overlay when needed.
     /// The ordinary render entry point retains user-scope behavior for callers
     /// that only need to discover native files and ownership.
+    ///
+    /// `current` holds the agent's files as they are on disk; when the
+    /// adapter definitions describe a different native layout for the
+    /// installed agent version, they are translated to the logical layout
+    /// before render and the result back to the native one.
     pub fn render_scoped(
         &self,
         desired: &Desired,
@@ -393,10 +438,45 @@ impl Adapter {
         project: bool,
         overlay: Option<&str>,
     ) -> Result<RenderPlan, MusterError> {
-        let mut plan = self.render(desired, current)?;
+        let layout = definitions::layout(self);
+        let logical;
+        let current = match &layout {
+            Some(layout) => {
+                let mut translated = Current::new();
+                for (path, text) in current {
+                    let text = match self.files.iter().find(|f| f.path == *path) {
+                        Some(file) => layout.to_logical(file, project, text)?,
+                        None => text.clone(),
+                    };
+                    translated.insert(*path, text);
+                }
+                logical = translated;
+                &logical
+            }
+            None => current,
+        };
+        let mut plan = self.render_logical(desired, current)?;
         if project {
             if let Some(render) = self.render_project {
                 render(desired, current, overlay, &mut plan);
+            }
+        }
+        if let Some(layout) = layout {
+            for file in &mut plan.files {
+                // Ownership in logical terms, then moved with the keys.
+                let logical_owned =
+                    crate::engine::ownership::owned_keys(file.file.format, &file.contents);
+                let owned = layout.native_owned(file.file, project, &file.contents, &logical_owned);
+                plan.owned.insert(file.file.path, owned);
+                file.contents = layout.to_native(file.file, project, &file.contents)?;
+            }
+            for file in &mut plan.tree {
+                if let Some(path) = layout.tree_path(&file.path) {
+                    file.path = path;
+                }
+                if let Some(path) = file.project.as_deref().and_then(|p| layout.tree_path(p)) {
+                    file.project = Some(path);
+                }
             }
         }
         Ok(plan)
@@ -413,6 +493,39 @@ impl Adapter {
     /// plus warnings for canonical features the agent cannot express. An
     /// unparsable current file fails this adapter only (no file is clobbered).
     pub fn render(&self, desired: &Desired, current: &Current) -> Result<RenderPlan, MusterError> {
+        self.render_scoped(desired, current, false, None)
+    }
+
+    /// Keys Muster owns in each file in the logical layout, for an empty
+    /// current state (what it would write before any native translation).
+    pub(crate) fn render_scoped_logical(
+        &self,
+        desired: &Desired,
+        project: bool,
+    ) -> Result<BTreeMap<&'static str, Vec<Vec<String>>>, MusterError> {
+        let mut plan = self.render_logical(desired, &Current::new())?;
+        if project {
+            if let Some(render) = self.render_project {
+                render(desired, &Current::new(), None, &mut plan);
+            }
+        }
+        Ok(plan
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.file.path,
+                    crate::engine::ownership::owned_keys(f.file.format, &f.contents),
+                )
+            })
+            .collect())
+    }
+
+    fn render_logical(
+        &self,
+        desired: &Desired,
+        current: &Current,
+    ) -> Result<RenderPlan, MusterError> {
         let render = self.render.ok_or_else(|| {
             MusterError::Unavailable(format!("the {} adapter is not available yet", self.name))
         })?;
@@ -1167,17 +1280,17 @@ mod tests {
 
     #[test]
     fn native_context_roots_belong_to_adapters() {
-        assert_eq!(opencode::ADAPTER.context_roots.base, Base::XdgConfig);
-        assert_eq!(opencode::ADAPTER.context_roots.skills, "opencode/skills");
+        assert_eq!(opencode::ADAPTER.context_roots().base, Base::XdgConfig);
+        assert_eq!(opencode::ADAPTER.context_roots().skills, "opencode/skills");
         assert_eq!(
-            opencode::ADAPTER.context_roots.project_skills,
+            opencode::ADAPTER.context_roots().project_skills,
             ".opencode/skills"
         );
         assert_eq!(
-            antigravity::ADAPTER.context_roots.project_subagents,
+            antigravity::ADAPTER.context_roots().project_subagents,
             Some(".agents/agents")
         );
-        assert_eq!(hermes::ADAPTER.context_roots.subagents, None);
+        assert_eq!(hermes::ADAPTER.context_roots().subagents, None);
     }
 
     #[test]

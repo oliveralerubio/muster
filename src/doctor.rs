@@ -1661,6 +1661,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
         let binary = pin
             .map(|pin| crate::installer::default_bin(id, pin))
             .unwrap_or(adapter.binary);
+        let min_version = adapter.min_version();
         let local = bin_dir.as_ref().map(|dir| dir.join(binary));
         let executable = local
             .clone()
@@ -1681,8 +1682,8 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
             )
             .with_path(id.clone())
             .with_suggestion(format!(
-                "install {} (`{binary}`, version {} or newer) or remove `{id}` from [agents] enabled",
-                adapter.name, adapter.min_version
+                "install {} (`{binary}`, version {min_version} or newer) or remove `{id}` from [agents] enabled",
+                adapter.name
             ));
             let elsewhere = off_path_candidates(binary)
                 .into_iter()
@@ -1708,7 +1709,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
             diags.push(diag);
             continue;
         };
-        let Some(minimum) = parse_version(adapter.min_version) else {
+        let Some(minimum) = parse_version(&min_version) else {
             continue;
         };
         let found = machine::version_output(&exe);
@@ -1722,16 +1723,15 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
                 let mut diag = Diagnostic::error(
                     "outdated_binary",
                     format!(
-                        "{} {} is older than the minimum supported version {}",
+                        "{} {} is older than the minimum supported version {min_version}",
                         adapter.name,
                         format_version(version),
-                        adapter.min_version
                     ),
                 )
                 .with_path(exe.display().to_string())
                 .with_suggestion(format!(
-                    "upgrade {} to {} or newer",
-                    adapter.name, adapter.min_version
+                    "upgrade {} to {min_version} or newer",
+                    adapter.name
                 ));
                 if pinned_newer(Some(&format_version(version))) {
                     repairs.push(reinstall("outdated_binary"));
@@ -1750,6 +1750,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
                 if pinned_newer(Some(&format_version(version))) {
                     repairs.push(reinstall("sync_pending"));
                 }
+                diags.extend(untested_version(adapter, version, &exe));
             }
             None => {
                 let mut diag = Diagnostic::new(
@@ -1764,8 +1765,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
                 )
                 .with_path(exe.display().to_string())
                 .with_suggestion(format!(
-                    "check that `{id} --version` works; Muster needs {} or newer",
-                    adapter.min_version
+                    "check that `{id} --version` works; Muster needs {min_version} or newer"
                 ));
                 match pin {
                     Some(_) => repairs.push(reinstall("version_unknown")),
@@ -1781,31 +1781,69 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
             }
         }
     }
+    diags.extend(definitions_diagnostics(ctx));
     Check::new("agents", diags)
 }
 
-type Version = (u64, u64, u64);
+use adapters::definitions::{format_version, parse_version, Version};
 
-/// First `MAJOR.MINOR[.PATCH]` token (optionally `v`-prefixed, with any
-/// pre-release/build suffix ignored) in a `--version` line.
-fn parse_version(text: &str) -> Option<Version> {
-    text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '/'))
-        .find_map(|word| {
-            let word = word.strip_prefix('v').unwrap_or(word);
-            let core = word.split(['-', '+']).next()?;
-            let mut parts = core.split('.');
-            let major = parts.next()?.parse().ok()?;
-            let minor = parts.next()?.parse().ok()?;
-            let patch = match parts.next() {
-                Some(p) => p.parse().ok()?,
-                None => 0,
-            };
-            parts.next().is_none().then_some((major, minor, patch))
-        })
+/// A version outside the range the adapter definitions were tested with: the
+/// agent may have changed its configuration format since.
+fn untested_version(
+    adapter: &adapters::Adapter,
+    version: Version,
+    exe: &std::path::Path,
+) -> Option<Diagnostic> {
+    let active = adapters::definitions::active();
+    let tested = active.definitions.agent(adapter.id)?.tested.as_ref()?;
+    if tested.contains(version) {
+        return None;
+    }
+    let layout = adapters::definitions::layout(adapter);
+    let mut message = format!(
+        "{} {} is outside the versions Muster's adapter definitions were tested with ({}); \
+         its configuration format may have changed",
+        adapter.name,
+        format_version(version),
+        tested.describe(),
+    );
+    if let Some(layout) = layout {
+        message.push_str(&format!(
+            "; the definitions map versions {} to its current layout",
+            layout.versions
+        ));
+    }
+    Some(
+        Diagnostic::new(Severity::Warning, "agent_version_untested", message)
+            .with_path(exe.display().to_string())
+            .with_suggestion(format!(
+                "run `muster agents definitions update` to get the latest adapter definitions \
+                 (serial {} in use); if the warning stays, check {}'s files after `muster sync`",
+                active.definitions.serial, adapter.name
+            )),
+    )
 }
 
-fn format_version((major, minor, patch): Version) -> String {
-    format!("{major}.{minor}.{patch}")
+/// Downloaded definitions that exist but are not used.
+fn definitions_diagnostics(ctx: &Context) -> Option<Diagnostic> {
+    let problem = adapters::definitions::cache_problem(&ctx.state_dir)?;
+    Some(
+        Diagnostic::new(
+            Severity::Warning,
+            "adapter_definitions_invalid",
+            format!(
+                "the downloaded adapter definitions are not used: {problem}; Muster uses the ones \
+                 compiled into it"
+            ),
+        )
+        .with_path(
+            ctx.state_dir
+                .join(adapters::definitions::CACHE_FILE)
+                .display()
+                .to_string(),
+        )
+        .with_suggestion("run `muster agents definitions update`"),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2523,7 +2561,7 @@ mod tests {
         let codex = crate::adapters::find("codex").unwrap();
         assert!(
             parse_version("codex-cli 0.166.0").unwrap()
-                >= parse_version(codex.min_version).unwrap()
+                >= parse_version(&codex.min_version()).unwrap()
         );
     }
 }

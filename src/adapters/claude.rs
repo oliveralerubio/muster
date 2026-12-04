@@ -65,7 +65,6 @@ pub static ADAPTER: Adapter = Adapter {
     binary: "claude",
     experimental: false,
     platforms: &["linux", "macos", "windows"],
-    min_version: "1.0.0",
     capabilities: &[
         Capability::Instructions,
         Capability::McpStdio,
@@ -89,7 +88,7 @@ pub static ADAPTER: Adapter = Adapter {
     login_kind: Some(super::config::AiProviderKind::Anthropic),
     provider_diagnostics,
     sensitive_values,
-    context_roots: super::ContextRoots {
+    context: super::ContextRoots {
         base: Base::Home,
         skills: SKILLS_DIR,
         project_skills: SKILLS_DIR,

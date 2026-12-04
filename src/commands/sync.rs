@@ -261,14 +261,23 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     } else {
         None
     };
+    // Agents change their configuration formats between Muster releases:
+    // new signed adapter definitions are picked up here, before the plan.
+    let adapter_definitions = if ctx.dry_run {
+        None
+    } else {
+        let (outcome, diagnostic) = crate::adapters::definitions::refresh_if_due(&ctx.state_dir);
+        if let Some(diagnostic) = diagnostic {
+            ctx.diag(diagnostic);
+        }
+        outcome
+    };
     engine::recover(ctx)?;
-    let plan = engine::plan(
-        ctx,
-        &Options {
-            target,
-            agent: None,
-        },
-    )?;
+    let options = Options {
+        target,
+        agent: None,
+    };
+    let plan = engine::plan(ctx, &options)?;
     // A hub that admitted this machine vouched for the code it approved
     // itself: checked on this exact plan, after the pull above.
     let vouched = ctx
@@ -277,7 +286,7 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .map(|approved| plan.covered_by(&approved));
     let asked_yes = ctx.yes;
     ctx.yes = asked_yes || vouched == Some(true);
-    let applied = engine::apply(ctx, plan);
+    let applied = engine::apply_following_layouts(ctx, plan, &options);
     ctx.yes = asked_yes;
     let mut result = applied?;
     if let Some(vouched) = vouched {
@@ -307,6 +316,9 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     result["transport"] = transport;
     result["skills_updated"] = Value::Array(skills_updated);
+    if let Some(outcome) = adapter_definitions {
+        result["adapter_definitions"] = outcome;
+    }
     Ok(result)
 }
 
@@ -331,6 +343,14 @@ fn format_text(result: &Value) -> String {
             )),
             _ => {}
         }
+    }
+    if result["adapter_definitions"]["updated"] == Value::Bool(true) {
+        text.push_str(&format!(
+            "Adapter definitions updated to serial {}.\n",
+            result["adapter_definitions"]["serial"]
+                .as_u64()
+                .unwrap_or_default()
+        ));
     }
     if result["governance_pending"] == Value::Bool(true) {
         text.push_str(

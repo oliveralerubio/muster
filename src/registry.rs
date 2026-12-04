@@ -162,6 +162,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::agents::LIST_SPEC,
     crate::commands::agents::APPLY_SPEC,
     crate::commands::agents::INSTALL_SPEC,
+    crate::commands::agents::DEFINITIONS_SPEC,
+    crate::commands::agents::DEFINITIONS_UPDATE_SPEC,
     crate::commands::init::SPEC,
     crate::commands::schema::SPEC,
     crate::commands::status::SPEC,

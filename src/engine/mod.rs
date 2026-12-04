@@ -18,7 +18,7 @@ pub(crate) mod diff;
 pub mod dotfiles;
 pub mod effective;
 pub mod layer;
-mod ownership;
+pub(crate) mod ownership;
 pub(crate) mod store;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -742,21 +742,39 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             },
             ..desired
         };
-        match plan_adapter(
+        // Kept instruction files look unowned here, so they get no entry:
+        // their bytes and records stay untouched.
+        let adapter_ours = |path: &Path| ours(path).filter(|_| !frozen.contains(path));
+        let previous: Vec<(PathBuf, FileFormat, Vec<Vec<String>>)> = records
+            .iter()
+            .filter(|(_, r)| r.target == key && r.agent == adapter.id)
+            .map(|(path, r)| (PathBuf::from(path), r.format, r.owned.clone()))
+            .collect();
+        let planned = plan_adapter(
             adapter,
             &agent_desired,
             &roots,
             ctx_target,
-            // Kept instruction files look unowned here, so they get no
-            // entry: their bytes and records stay untouched.
-            &|path: &Path| ours(path).filter(|_| !frozen.contains(path)),
+            &adapter_ours,
             &entries,
             if project_overlay && !adapter.shared_project_instructions {
                 overlay.as_deref()
             } else {
                 None
             },
-        ) {
+        )
+        .and_then(|(planned, mut diagnostics)| {
+            diagnostics.extend(left_behind(
+                adapter,
+                &agent_desired,
+                &roots,
+                ctx_target,
+                &adapter_ours,
+                &previous,
+            )?);
+            Ok((planned, diagnostics))
+        });
+        match planned {
             Ok((planned, diagnostics)) => {
                 for d in diagnostics {
                     ctx.diag(d);
@@ -1017,6 +1035,129 @@ fn agent_installs(
 
 type Ours<'r> = dyn Fn(&Path) -> Option<&'r Record> + 'r;
 
+/// Where to look in an earlier file: its format, the parents of Muster's
+/// entries there, and the file the agent reads now (when known).
+type LeftBehind = (FileFormat, BTreeSet<Vec<String>>, Option<PathBuf>);
+
+/// Entries the user keeps in a file the installed agent version no longer
+/// reads: an earlier location of a moved file (from the definitions in use)
+/// or a file Muster wrote for this agent before and no longer manages.
+/// Muster cleans up its own entries there; the user's are reported, never
+/// moved without them.
+fn left_behind(
+    adapter: &'static Adapter,
+    desired: &Desired,
+    roots: &Roots,
+    target: &Target,
+    ours: &Ours<'_>,
+    previous: &[(PathBuf, FileFormat, Vec<Vec<String>>)],
+) -> Result<Vec<Diagnostic>, MusterError> {
+    let layout = adapters::definitions::layout(adapter);
+    if layout.is_none() && previous.is_empty() {
+        return Ok(Vec::new());
+    }
+    let project = matches!(target, Target::Project(_));
+    let logical = adapter.render_scoped_logical(desired, project)?;
+    let current: BTreeSet<PathBuf> = adapter
+        .files
+        .iter()
+        .filter_map(|f| roots.locate(f, target))
+        .collect();
+    // Earlier location -> (format, parents to look under, where it moved).
+    let mut candidates: BTreeMap<PathBuf, LeftBehind> = BTreeMap::new();
+    for file in adapter.files {
+        if !matches!(file.format, FileFormat::Json | FileFormat::Toml) {
+            continue;
+        }
+        let Some(new) = roots.locate(file, target) else {
+            continue;
+        };
+        let mut parents: BTreeSet<Vec<String>> = logical
+            .get(file.path)
+            .into_iter()
+            .flatten()
+            .filter(|key| key.len() >= 2)
+            .map(|key| key[..key.len() - 1].to_vec())
+            .collect();
+        if let Some(layout) = &layout {
+            parents.extend(layout.moved_parents(file, project));
+        }
+        for rel in adapters::definitions::known_locations(adapter, file, project) {
+            let path = match target {
+                Target::Global => roots.base(file.base).join(rel),
+                Target::Project(dir) => dir.join(rel),
+            };
+            if current.contains(&path) {
+                continue;
+            }
+            candidates
+                .entry(path)
+                .or_insert_with(|| (file.format, BTreeSet::new(), Some(new.clone())))
+                .1
+                .extend(parents.iter().cloned());
+        }
+    }
+    for (path, format, owned) in previous {
+        if current.contains(path) || !matches!(format, FileFormat::Json | FileFormat::Toml) {
+            continue;
+        }
+        candidates
+            .entry(path.clone())
+            .or_insert_with(|| (*format, BTreeSet::new(), None))
+            .1
+            .extend(
+                owned
+                    .iter()
+                    .filter(|key| key.len() >= 2)
+                    .map(|key| key[..key.len() - 1].to_vec()),
+            );
+    }
+    let version = adapters::definitions::installed_version(adapter)
+        .map(adapters::definitions::format_version)
+        .unwrap_or_else(|| "as installed".into());
+    let mut diagnostics = Vec::new();
+    for (old, (format, parents, new)) in candidates {
+        let Some(text) = read_optional(&old)? else {
+            continue;
+        };
+        let owned = ours(&old).map(|r| r.owned.clone()).unwrap_or_default();
+        for parent in parents {
+            let keys = adapters::definitions::left_behind(format, &text, &parent, &owned);
+            if keys.is_empty() {
+                continue;
+            }
+            let instead = new
+                .as_ref()
+                .map(|new| format!(" (it reads {})", new.display()))
+                .unwrap_or_default();
+            diagnostics.push(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "agent_config_left_behind",
+                    format!(
+                        "{} still has {} under `{}`, which {} {version} no longer reads{instead}",
+                        old.display(),
+                        keys.join(", "),
+                        parent.join("."),
+                        adapter.name,
+                    ),
+                )
+                .with_path(old.display().to_string())
+                .with_suggestion(match &new {
+                    Some(new) => format!(
+                        "move them to {} or declare them in muster.toml",
+                        new.display()
+                    ),
+                    None => "move them to the file the agent reads now (see `muster agents`) or \
+                             declare them in muster.toml"
+                        .into(),
+                }),
+            );
+        }
+    }
+    Ok(diagnostics)
+}
+
 /// Plan one adapter: prune its stale keys, render, and build its entries.
 /// All-or-nothing: any error fails only this adapter.
 fn plan_adapter(
@@ -1029,22 +1170,25 @@ fn plan_adapter(
     project_overlay: Option<&str>,
 ) -> Result<(Vec<Entry>, Vec<Diagnostic>), MusterError> {
     // What the adapter owns today = what it writes into an empty file.
-    let owned_now: BTreeMap<&str, Vec<Vec<String>>> = adapter
-        .render_scoped(
-            desired,
-            &Current::new(),
-            matches!(target, Target::Project(_)),
-            project_overlay,
-        )?
+    let empty = adapter.render_scoped(
+        desired,
+        &Current::new(),
+        matches!(target, Target::Project(_)),
+        project_overlay,
+    )?;
+    let owned_now: BTreeMap<&str, Vec<Vec<String>>> = empty
         .files
         .iter()
         .map(|f| {
-            (
-                f.file.path,
-                ownership::owned_keys(f.file.format, &f.contents),
-            )
+            let owned = empty
+                .owned
+                .get(f.file.path)
+                .cloned()
+                .unwrap_or_else(|| ownership::owned_keys(f.file.format, &f.contents));
+            (f.file.path, owned)
         })
         .collect();
+    let mut diagnostics = Vec::new();
 
     let mut files: Vec<(
         &'static ManagedFile,
@@ -1167,7 +1311,8 @@ fn plan_adapter(
             dotfile_mode: None,
         });
     }
-    Ok((entries, rendered.diagnostics))
+    diagnostics.extend(rendered.diagnostics);
+    Ok((entries, diagnostics))
 }
 
 fn is_empty_created_file(format: FileFormat, path: &Path, contents: &str) -> bool {
@@ -1394,6 +1539,90 @@ fn approvals(
     (approvals, next)
 }
 
+/// Native layout chosen for each agent this plan installs.
+pub type PlannedLayouts = Vec<(&'static Adapter, Option<String>)>;
+
+/// Plan, apply, and when the apply installed an agent version whose native
+/// layout differs from the one just written, plan and apply once more so a
+/// single sync leaves the new version's files in place.
+pub fn plan_and_apply(ctx: &mut Context, options: &Options) -> Result<Value, MusterError> {
+    let plan = self::plan(ctx, options)?;
+    apply_following_layouts(ctx, plan, options)
+}
+
+/// Applies `plan`; when it installed an agent version that reads another
+/// layout, plans and applies once more so its files land where it reads them.
+pub fn apply_following_layouts(
+    ctx: &mut Context,
+    plan: Plan,
+    options: &Options,
+) -> Result<Value, MusterError> {
+    let before = plan.installing_layouts();
+    let result = apply(ctx, plan)?;
+    let changed = before.iter().any(|(adapter, versions)| {
+        adapters::definitions::layout(adapter).map(|l| l.versions.clone()) != *versions
+    });
+    if !changed || ctx.dry_run {
+        return Ok(result);
+    }
+    let plan = self::plan(ctx, options)?;
+    let mut again = apply(ctx, plan)?;
+    merge_results(&mut again, result);
+    Ok(again)
+}
+
+/// One result for two applies of the same sync: what either applied,
+/// installed or changed counts.
+fn merge_results(second: &mut Value, first: Value) {
+    second["applied"] = Value::Bool(first["applied"] == true || second["applied"] == true);
+    second["changes"] = json!(
+        first["changes"].as_u64().unwrap_or_default()
+            + second["changes"].as_u64().unwrap_or_default()
+    );
+    let installs = merge_files(&first["installs"], &second["installs"]);
+    second["installs"] = installs;
+    let files = merge_files(&first["files"], &second["files"]);
+    second["files"] = files;
+    let mut agents = first["agents"].as_array().cloned().unwrap_or_default();
+    for later in second["agents"].as_array().cloned().unwrap_or_default() {
+        match agents.iter_mut().find(|a| a["id"] == later["id"]) {
+            Some(earlier) => {
+                let files = merge_files(&earlier["files"], &later["files"]);
+                let changed = files
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|f| f["changed"] == true));
+                let status = earlier["status"].clone();
+                *earlier = later;
+                earlier["files"] = files;
+                if changed && earlier["status"] == "unchanged" {
+                    earlier["status"] = status;
+                }
+            }
+            None => agents.push(later),
+        }
+    }
+    second["agents"] = Value::Array(agents);
+}
+
+/// One list of file results from two passes: the later entry for a path wins,
+/// unless it is unchanged and the earlier pass changed that file.
+fn merge_files(first: &Value, second: &Value) -> Value {
+    let mut merged = first.as_array().cloned().unwrap_or_default();
+    for later in second.as_array().cloned().unwrap_or_default() {
+        let same = later.get("path").and_then(|path| {
+            merged
+                .iter()
+                .position(|item| item.get("path") == Some(path))
+        });
+        match same {
+            Some(i) if later["changed"] != true && merged[i]["changed"] == true => {}
+            Some(i) => merged[i] = later,
+            None => merged.push(later),
+        }
+    }
+    Value::Array(merged)
+}
+
 impl Plan {
     /// The same plan without agent installs: `doctor` installs pinned agents
     /// through its own repair, which backs the old binary up first.
@@ -1401,6 +1630,19 @@ impl Plan {
         self.installs.clear();
         self.approvals.retain(|a| a.kind != "agent");
         self
+    }
+
+    fn installing_layouts(&self) -> PlannedLayouts {
+        self.installs
+            .iter()
+            .filter_map(|(agent, _)| adapters::find(agent))
+            .map(|adapter| {
+                (
+                    adapter,
+                    adapters::definitions::layout(adapter).map(|l| l.versions.clone()),
+                )
+            })
+            .collect()
     }
 
     pub fn has_changes(&self) -> bool {
@@ -1971,7 +2213,7 @@ impl Roots {
 
     /// User-scope path of a managed file.
     pub fn resolve(&self, file: &ManagedFile) -> PathBuf {
-        self.base(file.base).join(file.path)
+        self.base(file.base).join(file.native_path())
     }
 
     /// Path of `base` (user home or `$XDG_CONFIG_HOME`), where user-scope
@@ -1988,7 +2230,7 @@ impl Roots {
     fn locate(&self, file: &ManagedFile, target: &Target) -> Option<PathBuf> {
         match target {
             Target::Global => Some(self.resolve(file)),
-            Target::Project(dir) => file.project.map(|p| dir.join(p)),
+            Target::Project(dir) => file.native_project().map(|p| dir.join(p)),
         }
     }
 }
@@ -2190,7 +2432,7 @@ fn installed_items(
         let Some(adapter) = adapters::find(&record.agent) else {
             continue;
         };
-        let context = adapter.context_roots;
+        let context = adapter.context_roots();
         let dir = match (target, kind) {
             (Target::Global, Kind::Skill) => Some(roots.base(context.base).join(context.skills)),
             (Target::Global, Kind::Subagent) => context
