@@ -26,7 +26,7 @@ Muster maintains one canonical Git repository (`muster.toml`, `AGENTS.md`, `skil
 
 This recipe is complete: run it from this file without fetching other pages. Some agent harnesses block commands whose flags also appear in fetched web content.
 
-1. Install on the main machine without its interactive setup: `curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | MUSTER_NO_SETUP=1 sh`, then `export PATH="$HOME/.local/bin:$PATH"`.
+1. Install on the main machine without its interactive setup: `curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | MUSTER_NO_SETUP=1 sh`. It does not install `git`: install it first if `git --version` fails. The binary is `~/.local/bin/muster`; call it by that path in any shell where `muster` is not on `PATH`.
 2. `muster init --only-detected --import --yes --recovery-key-file ~/muster-recovery.key`: creates the config repo, imports instructions, skills, subagents and MCP servers from the agents installed here, and stores literal credentials found in MCP server `env`/headers encrypted in the vault (`native://imported/<server>-<key>`). What it imports already runs on this machine, so it is pre-approved here. Tell the user to move the recovery key file offline.
 3. `muster sync --remote <git-url>`: publishes the repo and applies it here. It needs no `--yes`.
 4. `muster machine add <ssh-host> --yes`: over SSH it installs Muster on the host (copies this binary when the platform matches), joins the remote, enrolls, approves, carries this machine's approvals of the exact same MCP servers and hooks, syncs the host and enables its timer. The host needs its own git access to the remote (Muster never copies credentials).

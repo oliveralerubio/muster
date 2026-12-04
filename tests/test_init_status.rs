@@ -266,3 +266,30 @@ fn init_twice_refuses_to_overwrite() {
     init_yes(&env);
     env.run(&["--yes", "init"]).assert().code(1);
 }
+
+#[test]
+fn init_without_git_writes_nothing_so_a_retry_after_installing_git_works() {
+    let env = support::MusterEnv::new();
+    let no_git = env.path().join("bin");
+    let output = env
+        .run(&["--format", "json", "--yes", "init"])
+        .env("PATH", &no_git)
+        .output()
+        .expect("run muster");
+    assert!(!output.status.success(), "init must fail without git");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("git_missing"), "{stdout}");
+    let state = state_dir(&env);
+    let leftovers: Vec<_> = std::fs::read_dir(&state)
+        .map(|dir| dir.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "init wrote {leftovers:?} before failing"
+    );
+    assert!(!env.config_dir().join("muster.toml").exists());
+
+    let (output, envelope) = init_yes(&env);
+    assert!(output.status.success(), "retry with git must succeed");
+    assert!(envelope.ok());
+}

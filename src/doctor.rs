@@ -1281,7 +1281,7 @@ fn check_git(ok: bool) -> Check {
 }
 
 /// The command that installs git with this machine's package manager.
-fn git_install_command() -> Option<&'static str> {
+pub(crate) fn git_install_command() -> Option<&'static str> {
     [
         ("brew", "brew install git"),
         ("pacman", "sudo pacman -S git"),
