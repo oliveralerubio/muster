@@ -39,8 +39,7 @@ use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::secrets::SecretValue;
 use store::recovery::{Applying, Effect, Staged};
-pub use store::Approved;
-use store::{Record, State};
+use store::{Approved, Record, State};
 
 /// Where the rendered files go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,42 +138,98 @@ impl Plan {
     }
 
     /// Whether every approval this plan needs is for exactly the code that
-    /// `approved` (another machine's own approvals) already holds: the same
-    /// hook, MCP server, provider, managed file content or agent artifact.
-    pub fn covered_by(&self, approved: &Approved) -> bool {
-        fn same<V: PartialEq>(
-            mine: &BTreeMap<String, V>,
-            theirs: &BTreeMap<String, V>,
-            name: &str,
-        ) -> bool {
-            mine.get(name).is_some_and(|v| theirs.get(name) == Some(v))
-        }
+    /// `approved` (another machine's own approvals, as digests) already
+    /// holds: the same hook, MCP server, provider, managed file content or
+    /// agent artifact.
+    pub fn covered_by(&self, approved: &ApprovalDigests) -> bool {
+        let mine = ApprovalDigests::of(&self.approved);
+        let same = |m: &BTreeMap<String, String>, t: &BTreeMap<String, String>, name: &str| {
+            m.get(name).is_some_and(|v| t.get(name) == Some(v))
+        };
         self.approvals.iter().all(|a| match a.kind {
-            "hook" => same(&self.approved.hooks, &approved.hooks, &a.name),
-            "mcp_server" => same(&self.approved.mcp, &approved.mcp, &a.name),
-            "ai_provider" => same(&self.approved.providers, &approved.providers, &a.name),
+            "hook" => same(&mine.hooks, &approved.hooks, &a.name),
+            "mcp_server" => same(&mine.mcp, &approved.mcp, &a.name),
+            "ai_provider" => same(&mine.providers, &approved.providers, &a.name),
             // Execute permissions are not part of the approved content hash.
             "dotfile" => {
                 !a.detail.starts_with("adds execute")
-                    && same(&self.approved.files, &approved.files, &a.name)
+                    && same(&mine.files, &approved.files, &portable_path(&a.name))
             }
             "agent" => self
                 .installs
                 .iter()
                 .find(|(name, _)| *name == a.name)
                 .and_then(|(name, pin)| installer::approval_identity(name, pin))
-                .is_some_and(|id| approved.agents.get(&a.name) == Some(&id)),
+                .is_some_and(|id| approved.agents.get(&a.name) == Some(&digest(&id))),
             _ => false,
         })
     }
 }
 
-/// What this machine approved for its global configuration (hooks, MCP
-/// servers, providers, managed files, agent artifacts) as of its last apply.
-pub fn global_approved(state_dir: &Path) -> Result<Approved, MusterError> {
-    Ok(store::latest(state_dir)?
+/// SHA-256 digests of approvals (name -> digest per kind): enough for
+/// another machine to tell whether it would run exactly the same code,
+/// without ever seeing a definition (which may hold a literal credential).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct ApprovalDigests {
+    #[serde(default)]
+    pub hooks: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mcp: BTreeMap<String, String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, String>,
+    /// Keyed by path relative to the home directory (`~/...`) when inside it.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub agents: BTreeMap<String, String>,
+}
+
+impl ApprovalDigests {
+    fn of(approved: &Approved) -> Self {
+        let map =
+            |m: &BTreeMap<String, Value>| m.iter().map(|(k, v)| (k.clone(), digest(v))).collect();
+        Self {
+            hooks: map(&approved.hooks),
+            mcp: map(&approved.mcp),
+            providers: map(&approved.providers),
+            files: approved
+                .files
+                .iter()
+                .map(|(k, v)| (portable_path(k), digest(v)))
+                .collect(),
+            agents: approved
+                .agents
+                .iter()
+                .map(|(k, v)| (k.clone(), digest(v)))
+                .collect(),
+        }
+    }
+}
+
+fn digest<T: Serialize>(value: &T) -> String {
+    crate::hash::sha256_hex(serde_json::to_string(value).unwrap_or_default().as_bytes())
+}
+
+/// `~/rest` for a path inside the home directory, so machines with
+/// different home directories compare the same dotfile.
+fn portable_path(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => path
+            .strip_prefix(home.trim_end_matches('/'))
+            .filter(|rest| rest.starts_with('/'))
+            .map_or_else(|| path.to_string(), |rest| format!("~{rest}")),
+        _ => path.to_string(),
+    }
+}
+
+/// Digests of what this machine approved for its global configuration
+/// (hooks, MCP servers, providers, managed files, agent artifacts) as of its
+/// last apply.
+pub fn global_approved(state_dir: &Path) -> Result<ApprovalDigests, MusterError> {
+    let approved = store::latest(state_dir)?
         .and_then(|(_, state)| state.approved.get(&Target::Global.key()).cloned())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    Ok(ApprovalDigests::of(&approved))
 }
 
 /// `muster plan` / `sync` / `agents apply` options.
@@ -3290,5 +3345,28 @@ mod tests {
         write_file(&cfg, "{\"a\":1}", true, false, None).unwrap();
         let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+
+    #[test]
+    fn approval_digests_hide_definitions_and_ignore_the_home_directory() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut approved = Approved::default();
+        approved.mcp.insert(
+            "api".into(),
+            json!({"url": "https://example.com", "headers": {"Authorization": "Bearer s3cret"}}),
+        );
+        approved
+            .files
+            .insert(format!("{home}/.gitconfig"), "abc".into());
+        let digests = ApprovalDigests::of(&approved);
+        let wire = serde_json::to_string(&digests).unwrap();
+        assert!(!wire.contains("s3cret"), "{wire}");
+        assert!(digests.files.contains_key("~/.gitconfig"), "{wire}");
+        assert_eq!(digests.mcp["api"].len(), 64);
     }
 }

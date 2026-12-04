@@ -160,8 +160,10 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     // machine that already pinned a fleet is verified in full like any
     // mutating command: `join` then only resumes an invitation it was
     // waiting on, and refuses everything else itself.
+    // (`join` runs `preflight` itself, except when it resumes a join through
+    // a hub that already admitted this machine.)
     if command == "join" && TrustAnchor::load(&ctx.state_dir)?.is_none() {
-        return crate::commands::join::preflight(ctx);
+        return Ok(());
     }
     // Every mutating command verifies in full, even one not listed as
     // security-consuming: otherwise `seal_if_changed` would sign (launder) an

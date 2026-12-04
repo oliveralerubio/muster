@@ -133,6 +133,11 @@ fn a_second_machine_joins_with_one_invite_and_syncs_both_ways() {
     // pin already written...
     let rejoined = ok(&beta, &["join", &ticket, "--name", "beta"]);
     assert_eq!(rejoined["machine"], "beta");
+    // ...with the config pulled but the pin not written yet...
+    std::fs::remove_file(beta.path().join(".local/state/muster/trust.json")).unwrap();
+    let rejoined = ok(&beta, &["join", &ticket, "--name", "beta"]);
+    assert_eq!(rejoined["machine"], "beta");
+    assert!(beta.path().join(".local/state/muster/trust.json").exists());
     // ...and with nothing written yet.
     std::fs::remove_dir_all(beta.config_dir()).unwrap();
     std::fs::remove_file(beta.path().join(".local/state/muster/trust.json")).unwrap();

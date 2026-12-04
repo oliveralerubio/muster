@@ -415,6 +415,9 @@ fn read_frame(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Largest JSON message either side accepts.
+const MAX_JSON: usize = 4 << 20;
+
 /// Sending half of an established channel.
 struct Sender {
     state: Arc<snow::StatelessTransportState>,
@@ -492,12 +495,24 @@ impl Channel {
         })
     }
 
+    /// A JSON message: its frames, then an empty frame.
     fn send_json(&mut self, value: &Value) -> Result<(), MusterError> {
-        self.tx.send(value.to_string().as_bytes())
+        self.tx.send(value.to_string().as_bytes())?;
+        self.tx.send(&[])
     }
 
     fn recv_json(&mut self) -> Result<Value, MusterError> {
-        let bytes = self.rx.recv()?;
+        let mut bytes = Vec::new();
+        loop {
+            let part = self.rx.recv()?;
+            if part.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&part);
+            if bytes.len() > MAX_JSON {
+                return Err(op("hub sent an oversized message"));
+            }
+        }
         serde_json::from_slice(&bytes).map_err(|_| op("hub sent a malformed message"))
     }
 }
@@ -792,6 +807,9 @@ pub fn serve(
     }
     let key = StaticKey::load_or_create(&paths.dir, &paths.key())?;
     let saved = listen_port(&paths);
+    // Until this hub listens, no record names a port: another program may
+    // hold the old one meanwhile, and nothing must hand it out.
+    let _ = std::fs::remove_file(paths.listen());
     let listener = bind(saved.unwrap_or(DEFAULT_PORT), saved.is_some())?;
     let port = listener.local_addr().map_err(|e| op(e.to_string()))?.port();
     write_json(
@@ -1171,7 +1189,7 @@ pub struct Admitted {
     /// Commit the hub served when it admitted this machine.
     pub head: String,
     /// The code the hub's own machine approved itself.
-    pub approved: crate::engine::Approved,
+    pub approved: crate::engine::ApprovalDigests,
 }
 
 /// Sends this machine's enrollment request to the hub named by `ticket`.
@@ -1427,8 +1445,9 @@ mod tests {
             while total < 200_000 {
                 total += channel.rx.recv().unwrap().len();
             }
+            // A reply larger than one frame arrives whole.
             channel
-                .send_json(&json!({"ok": true, "got": total}))
+                .send_json(&json!({"ok": true, "got": total, "pad": "x".repeat(150_000)}))
                 .unwrap();
             remote
         });
@@ -1441,6 +1460,7 @@ mod tests {
         channel.tx.send(&vec![1u8; 200_000]).unwrap();
         let reply = channel.recv_json().unwrap();
         assert_eq!(reply["got"], 200_000);
+        assert_eq!(reply["pad"].as_str().unwrap().len(), 150_000);
         assert_eq!(server.join().unwrap(), client.public);
 
         // A client that expects another hub key refuses this one.

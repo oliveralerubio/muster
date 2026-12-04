@@ -64,7 +64,7 @@ pub struct Context {
     /// Approvals another machine vouched for (a hub admitting this machine):
     /// the next apply needs no confirmation when everything it would ask
     /// about is exactly that code. Taken by the first `sync` apply.
-    pub vouched: Option<crate::engine::Approved>,
+    pub vouched: Option<crate::engine::ApprovalDigests>,
     diagnostics: Vec<Diagnostic>,
     failed: bool,
 }

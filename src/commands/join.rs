@@ -528,9 +528,9 @@ fn join_with_ticket(
         "sync": applied,
         "scheduled": scheduled,
         "vouched": vouched,
-        "next": if applied.is_null() {
-            json!(["run `muster sync` in a terminal to review the hooks and MCP servers the inviting machine did not approve itself"])
-        } else { json!([]) },
+        "next": if vouched { json!([]) } else {
+            json!(["run `muster sync` in a terminal to review the code (hooks, MCP servers, agent installs) the inviting machine did not approve itself"])
+        },
     });
     Ok(text::human(ctx, result, |r| {
         let mut t = format!(
