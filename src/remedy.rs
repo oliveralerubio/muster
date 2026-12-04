@@ -82,6 +82,11 @@ pub const CATALOG: &[Remedy] = &[
         "",
     ),
     r(
+        "hub_not_running",
+        "this machine is the fleet's hub and its background `muster hub serve` could not be started (port in use, permissions or a crashed earlier hub)",
+        "muster hub serve",
+    ),
+    r(
         "invite_approval_failed",
         "a machine used an invitation but approving it failed; the message gives the reason",
         "",
