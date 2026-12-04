@@ -96,19 +96,6 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         ensure_recovery_key_file_absent(path)?;
     }
     ensure_clean_for_init(&config_dir, &state_dir)?;
-    // Checked before anything is written, so installing git and running init
-    // again works.
-    if crate::git::version().is_none() {
-        return Err(MusterError::Unavailable(
-            "git is not installed or not on PATH; nothing was written, install git and run \
-             `muster init` again"
-                .into(),
-        )
-        .with_diagnostic(
-            "git_missing",
-            crate::doctor::git_install_command().map(String::from),
-        ));
-    }
     if let Some((ref path, _)) = key_file_target {
         ensure_recovery_key_file_absent(path)?;
     }
@@ -146,6 +133,19 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         return Ok(super::text::human(ctx, result, super::text::init));
     }
 
+    // Checked before anything is written, so installing git and running init
+    // again works.
+    if crate::git::version().is_none() {
+        return Err(MusterError::Unavailable(
+            "git is not installed or not on PATH; nothing was written, install git and run \
+             `muster init` again"
+                .into(),
+        )
+        .with_diagnostic(
+            "git_missing",
+            crate::doctor::git_install_command().map(String::from),
+        ));
+    }
     let identity = Identity::generate();
     let recovery = Identity::generate();
 

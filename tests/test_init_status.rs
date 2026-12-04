@@ -293,3 +293,19 @@ fn init_without_git_writes_nothing_so_a_retry_after_installing_git_works() {
     assert!(output.status.success(), "retry with git must succeed");
     assert!(envelope.ok());
 }
+
+#[test]
+fn init_dry_run_previews_without_git() {
+    let env = support::MusterEnv::new();
+    let output = env
+        .run(&["--format", "json", "--yes", "--dry-run", "init"])
+        .env("PATH", env.path().join("bin"))
+        .output()
+        .expect("run muster");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("\"dry_run\": true") || stdout.contains("\"dry_run\":true"),
+        "{stdout}"
+    );
+}
