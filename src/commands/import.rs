@@ -544,6 +544,8 @@ pub(crate) fn import_agent_configs(
     for d in std::mem::take(&mut scan.diagnostics) {
         ctx.diag(d);
     }
+    let literals = std::mem::take(&mut scan.mcp_literals);
+    let found_hooks = scan.hooks.clone();
     let mut manifest = Manifest::load(&ctx.config_dir)?;
     let mut changed = false;
     let mut writes: Vec<(PathBuf, String)> = Vec::new();
@@ -577,6 +579,9 @@ pub(crate) fn import_agent_configs(
     let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut added_here = std::collections::BTreeSet::new();
     let mut kept_native = std::mem::take(&mut scan.mcp_kept_native);
+    // Servers now in the manifest exactly as this machine's agents run them.
+    let mut adopted_mcp = std::collections::BTreeSet::new();
+    let mut used_references = std::collections::BTreeSet::new();
     for found in std::mem::take(&mut scan.mcp) {
         let name = found.name;
         let action = match manifest.mcp.get(&name) {
@@ -606,6 +611,15 @@ pub(crate) fn import_agent_configs(
             }
         };
         if action != "conflict" {
+            adopted_mcp.insert(name.clone());
+            used_references.extend(
+                found
+                    .server
+                    .env
+                    .values()
+                    .chain(found.server.headers.values())
+                    .cloned(),
+            );
             let refs = found
                 .server
                 .env
@@ -666,6 +680,33 @@ pub(crate) fn import_agent_configs(
         kept.push(item);
     }
 
+    // Literal credentials of adopted servers go to the vault (unless an earlier
+    // import already stored them there).
+    let vault = crate::vault::Vault::open(&ctx.config_dir)?;
+    let mut store_secrets = Vec::new();
+    for literal in literals {
+        if !used_references.contains(&literal.reference) {
+            continue;
+        }
+        let path = literal
+            .reference
+            .trim_start_matches("native://")
+            .to_string();
+        let (group, name) = path
+            .split_once('/')
+            .expect("imported references have a group");
+        if vault.groups()?.iter().any(|g| g == group)
+            && vault.list(group)?.iter().any(|s| s.name == name)
+        {
+            continue;
+        }
+        store_secrets.push((path, literal));
+    }
+    let stored: Vec<Value> = store_secrets
+        .iter()
+        .map(|(_, l)| json!({ "reference": l.reference, "server": l.server, "agent": l.agent }))
+        .collect();
+
     let subagents = plan_subagents(ctx, &mut manifest, &scan, &mut writes, &mut changed)?;
     let (instructions, adopt) = plan_instructions(ctx, &manifest, &scan, &mut writes)?;
 
@@ -679,6 +720,7 @@ pub(crate) fn import_agent_configs(
         "instructions": instructions,
         "mcp": mcp,
         "secrets": secret_access,
+        "stored_secrets": stored,
         "disabled": kept,
         "settings": settings,
         "providers": ai_providers,
@@ -686,6 +728,19 @@ pub(crate) fn import_agent_configs(
         "adopted": Vec::<String>::new(),
         "skills": Value::Null,
     });
+    if !ctx.dry_run {
+        for (path, literal) in store_secrets {
+            let mut params = Params::default();
+            params.set("path", json!(path));
+            let allow = manifest
+                .secrets
+                .get(&literal.reference)
+                .map(|policy| policy.allow_list().to_vec())
+                .unwrap_or_else(|| vec![literal.agent.to_string()]);
+            params.set("allow", json!(allow));
+            crate::commands::secret::add_with_value(ctx, &params, literal.value)?;
+        }
+    }
     if !ctx.dry_run && (changed || !writes.is_empty()) {
         if changed {
             manifest.save(&ctx.config_dir)?;
@@ -694,6 +749,35 @@ pub(crate) fn import_agent_configs(
             write(path, contents)?;
         }
         crate::trust::commit(ctx, "feat(import): import existing agent configuration")?;
+    }
+    if !ctx.dry_run {
+        // This machine already runs these servers and hooks: applying them
+        // here installs nothing new, so the next sync does not ask again.
+        let current = manifest.agents.clone().unwrap_or_default();
+        let preapproved = crate::engine::store::Approved {
+            mcp: adopted_mcp
+                .iter()
+                .filter_map(|name| manifest.mcp.get(name).map(|s| (name.clone(), s)))
+                .map(|(name, server)| {
+                    (
+                        name,
+                        serde_json::to_value(server).expect("server serializes"),
+                    )
+                })
+                .collect(),
+            hooks: found_hooks
+                .iter()
+                .filter(|(event, hook)| current.hooks.get(*event) == Some(*hook))
+                .map(|(event, hook)| {
+                    (
+                        event.clone(),
+                        serde_json::to_value(hook).expect("hook serializes"),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        crate::engine::store::add_preapproved(&ctx.state_dir, &preapproved)?;
     }
     if !ctx.dry_run {
         result["adopted"] = json!(adopt_instructions(&adopt)?);

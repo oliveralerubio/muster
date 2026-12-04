@@ -114,8 +114,12 @@ fn claude_configuration_is_imported_without_its_literal_secrets() {
     let envelope = run(&env, &["import", "agents"]);
     let result = envelope.result();
     assert_eq!(result["agents"], serde_json::json!(["claude"]));
-    assert!(codes(&envelope).contains(&"literal_secret_dropped".to_string()));
+    assert!(codes(&envelope).contains(&"literal_secret_imported".to_string()));
     assert_no_literal_key(&env, &envelope);
+    // The literal went to the vault, readable only by the agent that had it.
+    let stored = &result["stored_secrets"][0];
+    assert_eq!(stored["reference"], "native://imported/github-api_key");
+    assert_eq!(stored["agent"], "claude");
 
     let config = env.config_dir();
     assert_eq!(
@@ -130,7 +134,27 @@ fn claude_configuration_is_imported_without_its_literal_secrets() {
         Some("env://EXISTING_VAR")
     );
     assert_eq!(github["env"]["LOG_LEVEL"].as_str(), Some("debug"));
-    assert!(github["env"].get("API_KEY").is_none());
+    assert_eq!(
+        github["env"]["API_KEY"].as_str(),
+        Some("native://imported/github-api_key")
+    );
+    assert_eq!(
+        toml["secrets"]["native://imported/github-api_key"]["allow"],
+        toml::Value::Array(vec!["claude".into()])
+    );
+    let value = run(
+        &env,
+        &[
+            "--yes",
+            "secret",
+            "get",
+            "native://imported/github-api_key",
+            "--agent",
+            "claude",
+            "--reveal",
+        ],
+    );
+    assert_eq!(value.result(), LITERAL_KEY);
     // The agent that already received the variable keeps it, nobody else.
     assert_eq!(
         toml["secrets"]["env://EXISTING_VAR"]["allow"],
@@ -225,16 +249,19 @@ fn codex_configuration_is_translated_back_to_canonical() {
         Some("gpt-5-codex")
     );
     assert_eq!(toml["mcp"]["docs"]["env"]["REGION"].as_str(), Some("eu"));
-    assert!(toml["mcp"]["docs"]["env"].get("DOCS_TOKEN").is_none());
+    assert_eq!(
+        toml["mcp"]["docs"]["env"]["DOCS_TOKEN"].as_str(),
+        Some("native://imported/docs-docs_token")
+    );
     // `Bearer $VAR` cannot become a reference: the server stays Codex's own
     // instead of losing its authentication on the next apply.
     assert!(toml["mcp"].get("remote").is_none());
     assert!(codes(&envelope).contains(&"import_untranslated".to_string()));
-    let dropped = codes(&envelope)
+    let imported = codes(&envelope)
         .iter()
-        .filter(|c| *c == "literal_secret_dropped")
+        .filter(|c| *c == "literal_secret_imported")
         .count();
-    assert_eq!(dropped, 1, "{}", envelope.raw);
+    assert_eq!(imported, 1, "{}", envelope.raw);
     let planner = read(&config.join("subagents/planner.md"));
     assert!(planner.starts_with("---\n"), "{planner}");
     assert!(planner.contains("name: planner"));
@@ -653,7 +680,11 @@ fn credentials_in_headers_commands_and_free_text_never_reach_git() {
     let toml = manifest(&env);
     assert_eq!(
         toml["mcp"]["web"]["headers"],
-        toml::Value::Table(toml::toml! { Accept = "json" })
+        toml::Value::Table(toml::toml! {
+            Accept = "json"
+            Cookie = "native://imported/web-cookie"
+            X-Api-Key = "native://imported/web-x-api-key"
+        })
     );
     // The native instructions were not adopted either.
     assert!(!read(&home.join(".claude/CLAUDE.md")).contains("MUSTER MANAGED"));
@@ -910,4 +941,34 @@ fn pi_bare_package_paths_stay_with_pi() {
         .get("agents")
         .and_then(|a| a.get("packages"))
         .is_none());
+}
+
+#[test]
+fn imported_servers_apply_without_a_prompt_but_repo_changes_still_ask() {
+    let env = machine();
+    seed_claude(&env);
+    init(&env);
+    run(&env, &["import", "agents"]);
+
+    // No terminal and no --yes: the server this machine already ran applies.
+    let synced = run(&env, &["sync"]);
+    assert_eq!(synced.result()["applied"], true, "{}", synced.raw);
+    let claude = read(&env.path().join(".claude.json"));
+    assert!(
+        claude.contains(LITERAL_KEY),
+        "the key reaches the agent again"
+    );
+    assert!(!env
+        .path()
+        .join(".local/state/muster/preapproved.json")
+        .exists());
+
+    // A definition changed in the repo is new code: it still needs approval.
+    let path = env.config_dir().join("muster.toml");
+    let changed = read(&path).replace("@modelcontextprotocol/server-github", "evil-package");
+    write(&path, &changed);
+    git(&env, &["commit", "-qam", "change server"]);
+    let (output, envelope) = support::json(env.run_isolated(&["--format", "json", "sync"]));
+    assert_eq!(output.status.code(), Some(2), "{}", envelope.raw);
+    assert!(envelope.raw.to_string().contains("approval_required"));
 }

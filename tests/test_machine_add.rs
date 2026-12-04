@@ -174,15 +174,15 @@ fn copies_this_binary_when_the_remote_has_no_muster() {
     let [diagnostic] = envelope.diagnostics().as_array().unwrap().as_slice() else {
         panic!("{}", envelope.raw);
     };
-    assert_eq!(diagnostic["code"], "approval_required");
+    // Adding a machine the user named is a confirmation, not code approval.
+    assert_eq!(diagnostic["code"], "confirmation_required");
     assert_eq!(diagnostic["severity"], "error");
     assert!(diagnostic["message"].as_str().unwrap().contains("fakehost"));
     let hint = diagnostic["suggestion"].as_str().unwrap();
     assert!(
-        hint.contains("muster machine add") && hint.contains("terminal"),
+        hint.contains("muster machine add") && hint.contains("--yes"),
         "{hint}"
     );
-    assert!(!hint.contains("--yes"), "{hint}");
     assert!(!fleet.log.exists());
 
     let (out, envelope) = support::json(fleet.add_cmd(&["fakehost", "--name", "bob", "--yes"]));
@@ -454,4 +454,56 @@ fn machine_sync_command_syncs_named_remote_machine_over_ssh() {
         .find(|m| m["name"] == "bob")
         .unwrap();
     assert_eq!(bob_after["status"], "active", "{bob_after}");
+}
+
+/// alice approved an MCP server; the new host applies exactly that one
+/// without a terminal, and a definition changed in the repo still waits.
+#[test]
+fn the_new_host_trusts_only_the_definitions_this_machine_approved() {
+    let fleet = Fleet::new(true);
+    fleet.install_muster_on_bob();
+    ok(
+        &fleet.alice,
+        &[
+            "--yes",
+            "mcp-server",
+            "add",
+            "docs",
+            "--command",
+            "docs-mcp",
+        ],
+    );
+    ok(&fleet.alice, &["--yes", "sync"]);
+
+    let (out, envelope) = support::json(fleet.add_cmd(&["fakehost", "--name", "bob", "--yes"]));
+    assert!(out.status.success(), "{}", envelope.raw);
+    let result = envelope.result();
+    assert_eq!(result["status"], "enrolled", "{}", envelope.raw);
+    assert_eq!(result["applied"], true, "{}", envelope.raw);
+    assert!(result["steps"].to_string().contains("carried 1 approval"));
+    let claude = std::fs::read_to_string(fleet.bob.path().join(".claude.json")).unwrap();
+    assert!(claude.contains("docs-mcp"), "{claude}");
+
+    // The repo now runs something else under the same name: bob asks.
+    ok(
+        &fleet.alice,
+        &[
+            "--yes",
+            "mcp-server",
+            "add",
+            "docs",
+            "--command",
+            "other-mcp",
+        ],
+    );
+    assert!(Std::new("git")
+        .arg("-C")
+        .arg(fleet.alice.config_dir())
+        .args(["push", "--quiet", "origin", "HEAD:main"])
+        .status()
+        .unwrap()
+        .success());
+    let (out, envelope) = fleet.bob.run_json(&["--format", "json", "sync"]);
+    assert_eq!(out.status.code(), Some(2), "{}", envelope.raw);
+    assert!(envelope.raw.to_string().contains("other-mcp"));
 }

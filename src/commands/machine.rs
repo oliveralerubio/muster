@@ -272,10 +272,9 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "applied": false,
         }));
     }
-    ctx.confirm_approval(
-        &format!("Enroll the machine at '{host}', install Muster if needed, and grant it access to the fleet's secrets?"),
-        "Ask the user to repeat `muster machine add` with the same arguments in a terminal.",
-    )?;
+    ctx.confirm(&format!(
+        "Enroll the machine at '{host}', install Muster if needed, and grant it access to the fleet's secrets?"
+    ))?;
     if crate::git::status(&ctx.config_dir)?.changed != 0 {
         return Err(MusterError::Operational(
             "the config repo has uncommitted changes; run `muster sync` first".into(),
@@ -412,6 +411,24 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     crate::git::push(&ctx.config_dir)?;
     steps.push("approved and pushed".into());
 
+    // g0. A new host trusts exactly what this machine already approved (the
+    // same definitions, byte for byte), so its first sync does not stop on
+    // MCP servers and hooks its owner approved here. A change made in the
+    // config repo in between does not match and still needs approval there.
+    if !has_config {
+        match carry_approvals(ctx, &remote) {
+            Ok(0) => {}
+            Ok(n) => steps.push(format!(
+                "carried {n} approval(s) from this machine to {host}"
+            )),
+            Err(error) => ctx.diag(crate::output::Diagnostic::new(
+                crate::output::Severity::Warning,
+                "approvals_not_carried",
+                format!("approvals were not copied to {host}: {error}"),
+            )),
+        }
+    }
+
     // g. apply on the host and push its applied_profile record back to origin.
     // Without a terminal, sync leaves agent installs pending and refuses new
     // hooks/MCP servers (exit 2); both are reported, never auto-approved.
@@ -463,6 +480,48 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         "role": params.get_string("role"),
         "profile": params.get_string("profile"),
     }))
+}
+
+/// Shell line that writes stdin-free JSON (`$1`) to the host's
+/// `<state>/preapproved.json`, resolving the state directory as Muster does.
+const REMOTE_PREAPPROVED: &str = "umask 077; \
+    d=\"${XDG_STATE_HOME:+$XDG_STATE_HOME/muster}\"; \
+    if [ -z \"$d\" ]; then \
+      if [ \"$(uname -s)\" = Darwin ]; then d=\"$HOME/Library/Application Support/muster\"; \
+      else d=\"$HOME/.local/state/muster\"; fi; \
+    fi; \
+    mkdir -p \"$d\" && printf '%s' \"$1\" > \"$d/preapproved.json.tmp\" \
+      && mv \"$d/preapproved.json.tmp\" \"$d/preapproved.json\"";
+
+/// Copy the MCP server and hook definitions this machine approved to a new
+/// host's pre-approvals. Returns how many were copied.
+fn carry_approvals(ctx: &Context, remote: &Remote) -> Result<usize, MusterError> {
+    use crate::engine::store;
+    let mut approved = store::latest(&ctx.state_dir)?
+        .and_then(|(_, state)| state.approved.get("global").cloned())
+        .unwrap_or_default();
+    let pre = store::preapproved(&ctx.state_dir);
+    approved.mcp.extend(pre.mcp);
+    approved.hooks.extend(pre.hooks);
+    let carried = store::Approved {
+        mcp: approved.mcp,
+        hooks: approved.hooks,
+        ..Default::default()
+    };
+    let count = carried.mcp.len() + carried.hooks.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    let json = serde_json::to_string(&carried).expect("approvals serialize");
+    remote.run(
+        "copying approvals",
+        &format!(
+            "sh -c {} muster-preapprove {}",
+            shell_quote(REMOTE_PREAPPROVED),
+            shell_quote(&json)
+        ),
+    )?;
+    Ok(count)
 }
 
 /// Lowercase `[a-z0-9-]` form of a hostname's first label.

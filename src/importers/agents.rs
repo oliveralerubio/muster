@@ -16,7 +16,7 @@ use serde_json::Value;
 use yaml_rust2::yaml::Hash;
 use yaml_rust2::{Yaml, YamlEmitter};
 
-use super::cuartel::{env_var, looks_secret, sanitize};
+use super::cuartel::{env_var, looks_secret};
 use crate::adapters::config::{AiProvider, Hook, McpServer, Permissions};
 use crate::adapters::{unwrap_markdown_block, Base};
 use crate::engine::{ParsedFrontmatter, Roots};
@@ -166,6 +166,16 @@ pub struct FoundMcp {
     pub server: McpServer,
 }
 
+/// A literal credential found in an imported MCP server's `env` or `headers`.
+/// The server now names it by `reference`; the import stores `value` in the
+/// vault under that reference.
+pub struct FoundLiteral {
+    pub agent: &'static str,
+    pub server: String,
+    pub reference: String,
+    pub value: crate::secrets::SecretValue,
+}
+
 pub struct FoundSubagent {
     pub agent: &'static str,
     pub name: String,
@@ -181,6 +191,8 @@ pub struct Scan {
     /// MCP servers left in an agent's own file (agent, name): another
     /// agent's same-named server must not replace them on apply.
     pub mcp_kept_native: Vec<(&'static str, String)>,
+    /// Literal credentials of imported MCP servers, to store in the vault.
+    pub mcp_literals: Vec<FoundLiteral>,
     /// Model per adapter id.
     pub models: BTreeMap<String, String>,
     pub permissions: Option<Permissions>,
@@ -479,7 +491,13 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
             );
             continue;
         }
-        match scrub_server(name, server, &mut scan.diagnostics) {
+        match scrub_server(
+            agent,
+            name,
+            server,
+            &mut scan.mcp_literals,
+            &mut scan.diagnostics,
+        ) {
             Some(server) => scan.mcp.push(FoundMcp {
                 agent,
                 name: name.clone(),
@@ -491,10 +509,14 @@ fn read_mcp(agent: &'static str, path: &Path, format: McpFormat, scan: &mut Scan
 }
 
 /// Secret-free copy of `server`, or `None` (with a warning) when a literal
-/// secret sits where it cannot be replaced by a reference.
+/// secret sits where it cannot be replaced by a reference. A literal credential
+/// that is a whole `env` or header value becomes a `native://imported/...`
+/// reference, and its value goes to `literals` for the vault.
 fn scrub_server(
+    agent: &'static str,
     name: &str,
     mut server: McpServer,
+    literals: &mut Vec<FoundLiteral>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<McpServer> {
     // A credential built around a variable (`Bearer $TOKEN`) cannot become a
@@ -524,24 +546,43 @@ fn scrub_server(
         );
         return None;
     }
-    sanitize(name, "env", &mut server.env, diagnostics);
-    sanitize(name, "headers", &mut server.headers, diagnostics);
+    // `${VAR}` and `$VAR` become `env://VAR`; literal credentials are
+    // handled below.
+    for value in server.env.values_mut().chain(server.headers.values_mut()) {
+        if let Some(var) = env_var(value).map(str::to_owned) {
+            *value = format!("env://{var}");
+        }
+    }
     for (field, values) in [("env", &mut server.env), ("headers", &mut server.headers)] {
-        values.retain(|key, value| {
-            let secret_key = !is_placeholder(value) && secret_key(key);
-            if !secret_key && !looks_like_token(value) {
-                return true;
+        for (key, value) in values.iter_mut() {
+            let secret_key = !is_placeholder(value) && (secret_key(key) || looks_secret(key));
+            if (!secret_key && !looks_like_token(value)) || crate::secrets::is_reference(value) {
+                continue;
             }
-            diagnostics.push(literal_dropped(
-                format!(
-                    "MCP server `{name}` {field} `{key}` holds what looks like a credential; \
-                     it was not imported. Store it with `muster secret add <group>/<name> \
-                     --value-stdin` and reference it as native://<group>/<name>"
-                ),
-                format!("mcp.{name}.{field}.{key}"),
-            ));
-            false
-        });
+            let reference = literal_reference(agent, name, key, value, literals);
+            if !literals.iter().any(|l| l.reference == reference) {
+                literals.push(FoundLiteral {
+                    agent,
+                    server: name.to_string(),
+                    reference: reference.clone(),
+                    value: crate::secrets::SecretValue::new(value.clone()),
+                });
+                diagnostics.push(
+                    Diagnostic::new(
+                        Severity::Info,
+                        "literal_secret_imported",
+                        format!(
+                            "MCP server `{name}` {field} `{key}` held a credential; it is \
+                             stored encrypted in the vault as {reference}, readable only by the \
+                             agents whose own config held it"
+                        ),
+                    )
+                    .with_path(format!("mcp.{name}.{field}.{key}")),
+                );
+            }
+            secrecy::zeroize::Zeroize::zeroize(value);
+            *value = reference;
+        }
     }
     let leaks = secret_in_args(&server.args)
         || server.command.as_deref().is_some_and(looks_like_token)
@@ -559,6 +600,35 @@ fn scrub_server(
         return None;
     }
     Some(server)
+}
+
+/// `native://imported/<server>-<key>`, or with `-<agent>` appended when
+/// another agent's same-named server holds a different value.
+fn literal_reference(
+    agent: &str,
+    server: &str,
+    key: &str,
+    value: &str,
+    literals: &[FoundLiteral],
+) -> String {
+    let clean = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_start_matches('.')
+            .to_string()
+    };
+    let base = format!("native://imported/{}-{}", clean(server), clean(key));
+    match literals.iter().find(|l| l.reference == base) {
+        Some(found) if found.value.expose() != value => format!("{base}-{agent}"),
+        _ => base,
+    }
 }
 
 fn literal_dropped(message: String, path: String) -> Diagnostic {

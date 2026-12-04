@@ -339,10 +339,17 @@ fn format_text(result: &Value) -> String {
         text.push_str("Nothing to apply; already converged.\n");
     }
     if let Some(approvals) = result["approvals"].as_array().filter(|a| !a.is_empty()) {
-        text.push_str(&format!(
-            "Approvals pending: {} (run `muster sync` in a terminal to review them).\n",
-            approvals.len()
-        ));
+        if result["applied"] == Value::Bool(true) {
+            text.push_str(&format!(
+                "Approved: {} new or changed item(s).\n",
+                approvals.len()
+            ));
+        } else {
+            text.push_str(&format!(
+                "Approvals pending: {} (run `muster sync` in a terminal to review them).\n",
+                approvals.len()
+            ));
+        }
     }
     if let Some(updated) = result["skills_updated"]
         .as_array()

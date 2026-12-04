@@ -561,6 +561,35 @@ fn require_remote(dir: &Path) -> Result<(), MusterError> {
     }
 }
 
+/// Some agent shells (Gemini CLI) export `core.sshCommand=""` through
+/// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`, so every SSH fetch or push fails
+/// with "cannot run : No such file or directory". `GIT_SSH_COMMAND` wins over
+/// that setting: when it (and `GIT_SSH`) is unset and the override is empty,
+/// use plain `ssh`. Call once at startup, before threads exist.
+pub fn repair_empty_ssh_command() {
+    if let Some(value) = empty_ssh_command_override(|key| std::env::var(key).ok()) {
+        std::env::set_var("GIT_SSH_COMMAND", value);
+    }
+}
+
+fn empty_ssh_command_override(var: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    let set = |key: &str| var(key).is_some_and(|v| !v.trim().is_empty());
+    if set("GIT_SSH_COMMAND") || set("GIT_SSH") {
+        return None;
+    }
+    let count: usize = var("GIT_CONFIG_COUNT")?.trim().parse().ok()?;
+    let mut empty = false;
+    for n in 0..count.min(1000) {
+        if var(&format!("GIT_CONFIG_KEY_{n}"))
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("core.sshCommand"))
+        {
+            // The last occurrence wins, as in git.
+            empty = var(&format!("GIT_CONFIG_VALUE_{n}")).is_none_or(|v| v.trim().is_empty());
+        }
+    }
+    empty.then_some("ssh")
+}
+
 fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
     Command::new("git")
         .arg("-C")
@@ -749,4 +778,52 @@ pub fn recent_commits(dir: &Path, limit: usize) -> Vec<serde_json::Value> {
             }))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod ssh_command_tests {
+    use super::empty_ssh_command_override;
+    use std::collections::HashMap;
+
+    fn with(pairs: &[(&str, &str)]) -> Option<&'static str> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        empty_ssh_command_override(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn empty_ssh_command_from_agent_shell_falls_back_to_ssh() {
+        let gemini = [
+            ("GIT_CONFIG_COUNT", "2"),
+            ("GIT_CONFIG_KEY_0", "credential.helper"),
+            ("GIT_CONFIG_VALUE_0", ""),
+            ("GIT_CONFIG_KEY_1", "core.sshCommand"),
+            ("GIT_CONFIG_VALUE_1", ""),
+        ];
+        assert_eq!(with(&gemini), Some("ssh"));
+    }
+
+    #[test]
+    fn explicit_ssh_settings_are_left_alone() {
+        assert_eq!(with(&[]), None);
+        assert_eq!(
+            with(&[
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.sshCommand"),
+                ("GIT_CONFIG_VALUE_0", "ssh -i key"),
+            ]),
+            None
+        );
+        assert_eq!(
+            with(&[
+                ("GIT_SSH_COMMAND", "ssh -p 2222"),
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "core.sshCommand"),
+                ("GIT_CONFIG_VALUE_0", ""),
+            ]),
+            None
+        );
+    }
 }

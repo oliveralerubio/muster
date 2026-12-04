@@ -280,6 +280,77 @@ impl Pending {
     }
 }
 
+/// `<state>/preapproved.json`: exact MCP server and hook definitions this
+/// machine's operator already approved outside a sync. `muster import agents`
+/// records what it read from this machine's own agent files (that code already
+/// runs here), and `muster machine add` copies the approvals of the machine
+/// that runs it over SSH. A sync accepts an item without asking only when its
+/// definition is byte-for-byte the one recorded, so a change made in the
+/// config repo is never approved by this file.
+pub const PREAPPROVED: &str = "preapproved.json";
+
+/// The recorded pre-approvals; a missing or unreadable file approves nothing.
+pub fn preapproved(state_dir: &Path) -> Approved {
+    std::fs::read_to_string(state_dir.join(PREAPPROVED))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Approved>(&text).ok())
+        .map(|mut approved| {
+            // Only MCP servers and hooks travel this way.
+            approved.agents.clear();
+            approved.permissions = None;
+            approved.providers.clear();
+            approved.files.clear();
+            approved
+        })
+        .unwrap_or_default()
+}
+
+/// Add MCP server and hook definitions to the pre-approvals.
+pub fn add_preapproved(state_dir: &Path, add: &Approved) -> Result<(), MusterError> {
+    if add.mcp.is_empty() && add.hooks.is_empty() {
+        return Ok(());
+    }
+    let mut current = preapproved(state_dir);
+    current.mcp.extend(add.mcp.clone());
+    current.hooks.extend(add.hooks.clone());
+    write_preapproved(state_dir, &current)
+}
+
+/// Drop pre-approvals an applied generation now records as approved.
+pub fn prune_preapproved(state_dir: &Path, applied: &Approved) -> Result<(), MusterError> {
+    let path = state_dir.join(PREAPPROVED);
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut current = preapproved(state_dir);
+    current
+        .mcp
+        .retain(|name, value| applied.mcp.get(name) != Some(value));
+    current
+        .hooks
+        .retain(|event, value| applied.hooks.get(event) != Some(value));
+    if current.mcp.is_empty() && current.hooks.is_empty() {
+        return std::fs::remove_file(&path).map_err(|e| io_error(&path, e));
+    }
+    write_preapproved(state_dir, &current)
+}
+
+fn write_preapproved(state_dir: &Path, approved: &Approved) -> Result<(), MusterError> {
+    create_private_dir(state_dir)?;
+    let only = Approved {
+        mcp: approved.mcp.clone(),
+        hooks: approved.hooks.clone(),
+        ..Approved::default()
+    };
+    let path = state_dir.join(PREAPPROVED);
+    let partial = state_dir.join(format!("{PREAPPROVED}.partial-{}", std::process::id()));
+    write_private(
+        &partial,
+        &serde_json::to_string_pretty(&only).expect("approvals serialize"),
+    )?;
+    std::fs::rename(&partial, &path).map_err(|e| io_error(&path, e))
+}
+
 fn create_private_dir(dir: &Path) -> Result<(), MusterError> {
     std::fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
     #[cfg(unix)]

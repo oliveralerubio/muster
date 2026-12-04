@@ -786,10 +786,16 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         .and_then(|(_, s)| s.approved.get(&key))
         .cloned()
         .unwrap_or_default();
+    // Only user-scope definitions are pre-approved (`store::preapproved`).
+    let preapproved = match options.target {
+        Target::Global => store::preapproved(&ctx.state_dir),
+        Target::Project(_) => Approved::default(),
+    };
     let (mut approvals, mut approved) = approvals(
         &selected,
         &merged,
         previous,
+        &preapproved,
         &options.target,
         &shared_readers,
     );
@@ -1153,6 +1159,7 @@ fn approvals(
     selected: &[&'static Adapter],
     merged: &layer::Merged,
     previous: Approved,
+    preapproved: &Approved,
     target: &Target,
     shared_readers: &[&str],
 ) -> (Vec<Approval>, Approved) {
@@ -1171,7 +1178,9 @@ fn approvals(
                 continue;
             }
             let value = serde_json::to_value(hook).expect("hook serializes");
-            if previous.hooks.get(event) != Some(&value) {
+            if previous.hooks.get(event) != Some(&value)
+                && preapproved.hooks.get(event) != Some(&value)
+            {
                 approvals.push(Approval {
                     kind: "hook",
                     name: event.clone(),
@@ -1194,7 +1203,7 @@ fn approvals(
                 continue;
             }
             let value = serde_json::to_value(server).expect("server serializes");
-            if previous.mcp.get(name) != Some(&value) {
+            if previous.mcp.get(name) != Some(&value) && preapproved.mcp.get(name) != Some(&value) {
                 let detail = match server.transport() {
                     Ok(Transport::Stdio { command }) => std::iter::once(command.to_string())
                         .chain(server.args.iter().cloned())
@@ -1590,6 +1599,12 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     }
     interrupt_sync("before-commit");
     let generation = pending.commit(&next)?;
+    if plan.target == Target::Global {
+        // The generation now records them; a stale copy must not outlive it.
+        if let Err(error) = store::prune_preapproved(&ctx.state_dir, &plan.approved) {
+            ctx.detail(&format!("could not prune pre-approvals: {error}"));
+        }
+    }
     ctx.progress(&format!("Applied generation {generation}"));
     Ok(plan.to_json(false, true, Some(generation)))
 }
@@ -2987,13 +3002,27 @@ mod tests {
 
         // A project that grants itself rules must ask first.
         let merged = merged_with(allow(&["Bash", "Edit"]));
-        let (asks, approved) = approvals(&[claude], &merged, Approved::default(), &project, &[]);
+        let (asks, approved) = approvals(
+            &[claude],
+            &merged,
+            Approved::default(),
+            &Approved::default(),
+            &project,
+            &[],
+        );
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].kind, "permissions");
         assert_eq!(asks[0].detail, "Bash, Edit");
 
         // Once approved, the same rules do not ask again.
-        let (asks, approved) = approvals(&[claude], &merged, approved, &project, &[]);
+        let (asks, approved) = approvals(
+            &[claude],
+            &merged,
+            approved,
+            &Approved::default(),
+            &project,
+            &[],
+        );
         assert!(
             asks.is_empty(),
             "{:?}",
@@ -3002,13 +3031,27 @@ mod tests {
 
         // Expanding asks for the new rule only.
         let merged = merged_with(allow(&["Bash", "Edit", "*"]));
-        let (asks, approved) = approvals(&[claude], &merged, approved, &project, &[]);
+        let (asks, approved) = approvals(
+            &[claude],
+            &merged,
+            approved,
+            &Approved::default(),
+            &project,
+            &[],
+        );
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].detail, "*");
 
         // Narrowing never asks.
         let merged = merged_with(allow(&["Edit"]));
-        let (asks, _) = approvals(&[claude], &merged, approved, &project, &[]);
+        let (asks, _) = approvals(
+            &[claude],
+            &merged,
+            approved,
+            &Approved::default(),
+            &project,
+            &[],
+        );
         assert!(asks.is_empty());
 
         // The user's own (global) configuration is not gated.
@@ -3017,6 +3060,7 @@ mod tests {
             &[claude],
             &merged,
             Approved::default(),
+            &Approved::default(),
             &Target::Global,
             &[],
         );
