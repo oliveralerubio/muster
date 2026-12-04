@@ -402,7 +402,7 @@ fn format_text(result: &Value) -> String {
 /// `auto_update`, subscribed skills are updated unattended (when the manifest
 /// opts in) after pulling and before pushing, so the same run publishes and
 /// applies them. Returns the transport report and the updated skill names.
-fn transport(
+pub(crate) fn transport(
     ctx: &mut Context,
     params: &Params,
     auto_update: bool,

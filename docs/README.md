@@ -16,6 +16,7 @@ Index of documentation, references, guides, security notes, and architectural de
 
 - [CLI reference](reference/cli.md). Generated list of every registered command, its parameters, and whether it changes state.
 - [Muster overview](reference/overview.md). Problems Muster solves, team mode summary, security summary, and alternative comparisons.
+- [Doctor: errors and automatic repairs](reference/doctor-faults.md). What every diagnostic says (what, why, fix), what `muster doctor --fix` repairs, and the measured fault catalog.
 - [Installation and pinned agent CLIs](reference/installation.md). Installer environment variables, Cargo source builds, and `muster.lock` binary pins.
 - [Importing what your agents already use](reference/import.md). `muster import agents`: instructions, MCP servers, models, subagents and skills already on this machine.
 - [Agent Skills](reference/skills.md). Own and subscribed skills, `skills.lock`, imports, and opt-in auto-update.

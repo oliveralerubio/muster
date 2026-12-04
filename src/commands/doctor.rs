@@ -14,7 +14,7 @@ pub const SPEC: CommandSpec = CommandSpec {
     params: &[ParamSpec {
         name: "fix",
         about:
-            "Repair what can be repaired: chmod right away, anything destructive after confirmation",
+            "Apply each diagnostic's repair: safe ones right away, ones that overwrite, move or cancel something after confirmation (backups kept)",
         kind: ParamKind::Bool,
         required: false,
         positional: false,

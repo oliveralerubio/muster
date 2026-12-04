@@ -87,7 +87,17 @@ where
     if spec.name == crate::commands::secret::EXEC.name {
         return secret_exec(globals, &p);
     }
-    let (envelope, code) = execute(spec, globals, &p, true);
+    let (mut envelope, code) = execute(spec, globals, &p, true);
+    // The exact line to repeat; when it cannot be shown (a credential in the
+    // arguments) the suggestion says to repeat the command with --yes.
+    let line = repeat_with_yes(&args);
+    for d in envelope
+        .diagnostics
+        .iter_mut()
+        .filter(|d| d.code == "confirmation_required")
+    {
+        d.fix = line.clone();
+    }
     if spec.name == crate::commands::ui::SPEC.name && envelope.ok && envelope.result.is_null() {
         if format == Format::Text {
             output::render_stderr(&envelope.diagnostics, quiet);
@@ -96,6 +106,62 @@ where
     }
     output::render(&envelope, format, quiet);
     code
+}
+
+/// The command line the user ran, with `--yes` added (before a `--`): the
+/// exact fix for a confirmation no terminal could answer. `None` when an
+/// argument is not text or may carry a credential (a header, environment
+/// value, token or URL with a user part), which must never be echoed.
+fn repeat_with_yes(args: &[OsString]) -> Option<String> {
+    const SECRET_HINTS: [&str; 8] = [
+        "header", "env", "token", "secret", "password", "auth", "key", "bearer",
+    ];
+    let mut words = vec!["muster".to_string()];
+    let mut yes_added = false;
+    for arg in args.iter().skip(1) {
+        let arg = arg.to_str()?;
+        let lower = arg.to_ascii_lowercase();
+        let flag = lower.trim_start_matches('-');
+        let credential_url =
+            arg.contains("://") && arg.split("://").nth(1)?.split('/').next()?.contains('@');
+        let named_value = lower
+            .trim_start_matches('-')
+            .split_once('=')
+            .is_some_and(|(name, _)| SECRET_HINTS.iter().any(|h| name.contains(h)));
+        if credential_url
+            || named_value
+            || (lower.starts_with('-') && SECRET_HINTS.iter().any(|h| flag.contains(h)))
+            || arg.starts_with("-e")
+            || arg.starts_with("-H")
+            || lower.contains("authorization")
+            || lower.contains("bearer ")
+        {
+            return None;
+        }
+        if arg == "--" && !yes_added {
+            words.push("--yes".into());
+            yes_added = true;
+        }
+        if arg != "--yes" || yes_added {
+            words.push(shell_quote(arg));
+        }
+    }
+    if !yes_added {
+        words.push("--yes".into());
+    }
+    Some(words.join(" "))
+}
+
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
 }
 
 fn parse_args(args: &[OsString]) -> Result<ArgMatches, clap::Error> {
@@ -193,6 +259,10 @@ fn secret_exec(globals: Globals, params: &Params) -> i32 {
         diagnostics.push(error.to_diagnostic());
         error.exit_code()
     });
+    let diagnostics: Vec<_> = diagnostics
+        .into_iter()
+        .map(|d| crate::remedy::explain(d, crate::commands::secret::EXEC.name))
+        .collect();
     output::render_stderr(&diagnostics, quiet);
     code
 }
@@ -983,4 +1053,56 @@ fn requested_format(args: &[OsString]) -> Format {
         .filter(|v| matches!(v.as_str(), "text" | "json"))
         .or_else(|| std::env::var("MUSTER_FORMAT").ok());
     value.map_or(Format::Text, |v| parse_format(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn repeat_with_yes_keeps_the_arguments() {
+        let args = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            super::repeat_with_yes(&args(&["muster", "secret", "rm", "db/password"])).as_deref(),
+            Some("muster secret rm db/password --yes")
+        );
+        assert_eq!(
+            super::repeat_with_yes(&args(&[
+                "/usr/bin/muster",
+                "doctor",
+                "--fix",
+                "--yes",
+                "a b"
+            ]))
+            .as_deref(),
+            Some("muster doctor --fix 'a b' --yes")
+        );
+        assert_eq!(
+            super::repeat_with_yes(&args(&["muster", "sync", "--remote", "https://t:x@h/r"])),
+            None
+        );
+        assert_eq!(
+            super::repeat_with_yes(&args(&["muster", "mcp-server", "rm", "--", "sample"]))
+                .as_deref(),
+            Some("muster mcp-server rm --yes -- sample")
+        );
+        for leaky in [
+            &[
+                "muster",
+                "mcp-server",
+                "add",
+                "x",
+                "--header",
+                "Authorization: Bearer t",
+            ][..],
+            &["muster", "mcp-server", "add", "x", "--env", "API_KEY=t"],
+            &["muster", "mcp-server", "add", "x", "--env=TOKEN=t"],
+            &["muster", "mcp-server", "add", "x", "-H", "x"],
+            &["muster", "mcp-server", "add", "x", "--args", "API_TOKEN=t"],
+        ] {
+            assert_eq!(super::repeat_with_yes(&args(leaky)), None, "{leaky:?}");
+        }
+        assert!(
+            super::repeat_with_yes(&args(&["muster", "secret", "rm", "native://db/password"]))
+                .is_some()
+        );
+    }
 }

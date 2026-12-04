@@ -247,7 +247,7 @@ Changes state: yes.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `--fix` | `bool` | no | Repair what can be repaired: chmod right away, anything destructive after confirmation |
+| `--fix` | `bool` | no | Apply each diagnostic's repair: safe ones right away, ones that overwrite, move or cancel something after confirmation (backups kept) |
 | `--check-keys` | `bool` | no | Opt in to checking OPENROUTER_API_KEY validity, expiry and spending limit with OpenRouter |
 | `--offline` | `bool` | no | Skip optional API key network checks |
 

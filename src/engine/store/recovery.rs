@@ -221,6 +221,14 @@ impl Staged {
     }
 }
 
+/// Whether an application stopped before publishing its generation.
+pub(in crate::engine) fn interrupted(state_dir: &Path) -> bool {
+    fs::read_dir(root(state_dir)).is_ok_and(|dirs| {
+        dirs.flatten()
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(APPLYING))
+    })
+}
+
 pub(in crate::engine) fn recover(state_dir: &Path) -> Result<(), MusterError> {
     let generations = root(state_dir);
     let dirs = match fs::read_dir(&generations) {

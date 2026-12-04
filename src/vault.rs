@@ -702,6 +702,24 @@ pub(crate) fn validate_segment(kind: &str, value: &str) -> Result<(), MusterErro
     }
 }
 
+/// Whether `age` and `meta` would pass [`Vault::verify`] as the files of
+/// `group` (a candidate restore taken from the config repo's history).
+pub fn group_files_valid(group: &str, age: &[u8], meta: &[u8], id: Option<&Identity>) -> bool {
+    let Ok(meta) = serde_json::from_slice::<GroupMeta>(meta) else {
+        return false;
+    };
+    if age::Decryptor::new(age::armor::ArmoredReader::new(age)).is_err() {
+        return false;
+    }
+    match id.filter(|id| meta.recipients.contains(&id.recipient())) {
+        Some(id) => decrypt(age, id)
+            .ok()
+            .and_then(|plain| serde_json::from_slice::<GroupData>(&plain).ok())
+            .is_some_and(|data| data.group == group),
+        None => true,
+    }
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MusterError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

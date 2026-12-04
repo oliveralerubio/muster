@@ -105,11 +105,16 @@ impl Lock {
                 MusterError::Operational(format!("{}: {e}", path.display()))
             }
         })?;
+        Self::parse(&text, &path)
+    }
+
+    /// Parse and validate the text of a muster.lock (`path` names it in errors).
+    pub fn parse(text: &str, path: &Path) -> Result<Self, MusterError> {
         let invalid = |message: String| MusterError::InvalidConfig {
             message,
             path: Some(path.display().to_string()),
         };
-        let lock: Self = toml::from_str(&text).map_err(|e| invalid(e.message().to_string()))?;
+        let lock: Self = toml::from_str(text).map_err(|e| invalid(e.message().to_string()))?;
         for (agent, pin) in &lock.agents {
             let checksums = pin
                 .sha256

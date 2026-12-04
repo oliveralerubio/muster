@@ -254,9 +254,19 @@ impl MusterEnv {
             return;
         }
         let path = std::env::var_os("PATH").expect("PATH");
-        let target = std::env::split_paths(&path)
+        let found: Vec<std::path::PathBuf> = std::env::split_paths(&path)
             .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
+            .filter(|p| p.is_file())
+            .collect();
+        // A wrapper script (`#!/usr/bin/env bash`) cannot run on the isolated
+        // PATH, which has no interpreter: prefer the real executable behind it.
+        let script =
+            |p: &std::path::PathBuf| std::fs::read(p).is_ok_and(|bytes| bytes.starts_with(b"#!"));
+        let target = found
+            .iter()
+            .find(|p| !script(p))
+            .or(found.first())
+            .cloned()
             .unwrap_or_else(|| panic!("`{name}` not found on PATH"));
         std::os::unix::fs::symlink(target, link).expect("symlink system exe");
     }

@@ -1395,6 +1395,14 @@ fn approvals(
 }
 
 impl Plan {
+    /// The same plan without agent installs: `doctor` installs pinned agents
+    /// through its own repair, which backs the old binary up first.
+    pub(crate) fn without_agent_installs(mut self) -> Self {
+        self.installs.clear();
+        self.approvals.retain(|a| a.kind != "agent");
+        self
+    }
+
     pub fn has_changes(&self) -> bool {
         !self.installs.is_empty() || self.entries.iter().any(|e| e.action() != Action::Unchanged)
     }
@@ -1508,6 +1516,11 @@ pub(crate) fn recover(ctx: &Context) -> Result<(), MusterError> {
         store::recovery::recover(&ctx.state_dir)?;
     }
     Ok(())
+}
+
+/// Whether a previous application stopped half-way (`recover` finishes it).
+pub(crate) fn interrupted(state_dir: &std::path::Path) -> bool {
+    store::recovery::interrupted(state_dir)
 }
 
 /// Apply a plan: approvals, backups, atomic writes, ownership records and a

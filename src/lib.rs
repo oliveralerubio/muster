@@ -32,6 +32,7 @@ pub mod output;
 pub mod providers;
 pub mod receipts;
 pub mod registry;
+pub mod remedy;
 pub mod revocation_tx;
 pub mod secret_leases;
 pub mod secrets;

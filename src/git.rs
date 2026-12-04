@@ -480,6 +480,242 @@ pub fn status(dir: &Path) -> Result<RepoStatus, MusterError> {
     })
 }
 
+/// The fleet branch every Muster repo works on.
+pub const MAIN_BRANCH: &str = "main";
+
+/// Whether git can open the repository at all (a damaged `.git` cannot).
+pub fn opens(dir: &Path) -> bool {
+    run(dir, &["rev-parse", "--git-dir"]).is_ok_and(|o| o.status.success())
+}
+
+/// `.git/index.lock` when it exists: a git process holds the index, or one
+/// was killed while holding it.
+pub fn index_lock(dir: &Path) -> Option<PathBuf> {
+    git_path(dir, "index.lock").ok().filter(|p| p.exists())
+}
+
+/// Whether HEAD points at a commit instead of a branch.
+pub fn detached(dir: &Path) -> bool {
+    has_commits(dir) && !run(dir, &["symbolic-ref", "-q", "HEAD"]).is_ok_and(|o| o.status.success())
+}
+
+/// Puts a detached HEAD back on `main` without losing a commit: checks `main`
+/// out when it already contains HEAD, or moves `main` forward to HEAD when
+/// HEAD contains it. Refuses when both have commits of their own.
+pub fn attach_head(dir: &Path) -> Result<(), MusterError> {
+    let branch = format!("refs/heads/{MAIN_BRANCH}");
+    if !run(dir, &["rev-parse", "--verify", "--quiet", &branch])?
+        .status
+        .success()
+    {
+        return check(dir, &["checkout", "--quiet", "-b", MAIN_BRANCH]);
+    }
+    let contains = |ancestor: &str, descendant: &str| {
+        run(dir, &["merge-base", "--is-ancestor", ancestor, descendant])
+            .is_ok_and(|o| o.status.success())
+    };
+    if contains("HEAD", MAIN_BRANCH) {
+        check(dir, &["checkout", "--quiet", MAIN_BRANCH])
+    } else if contains(MAIN_BRANCH, "HEAD") {
+        check(dir, &["checkout", "--quiet", "-B", MAIN_BRANCH])
+    } else {
+        Err(MusterError::Operational(format!(
+            "HEAD and `{MAIN_BRANCH}` both have commits of their own; merge them by hand \
+             (`git -C {} merge HEAD` after `git checkout {MAIN_BRANCH}`)",
+            dir.display()
+        )))
+    }
+}
+
+/// Cancels the unfinished operation (or index conflict) `pending` describes,
+/// putting the repository back where it was before it started.
+pub fn abort_operation(dir: &Path, pending: &PendingOperation) -> Result<(), MusterError> {
+    let abort: &[&str] = match pending.operation {
+        Some("a merge") => &["merge", "--abort"],
+        Some("a rebase") => &["rebase", "--abort"],
+        Some("a `git am`") => &["am", "--abort"],
+        Some("a cherry-pick") | Some("a cherry-pick or revert sequence") => {
+            &["cherry-pick", "--abort"]
+        }
+        Some("a revert") => &["revert", "--abort"],
+        _ => &["reset", "--quiet", "--merge"],
+    };
+    if check(dir, abort).is_err() && pending.operation.is_some() {
+        // A sequence started by `git revert` refuses `cherry-pick --abort`.
+        check(dir, &["revert", "--abort"])?;
+    }
+    if !pending.unmerged.is_empty() && pending.operation.is_none() {
+        let mut args = vec!["checkout", "HEAD", "--"];
+        args.extend(pending.unmerged.iter().map(String::as_str));
+        check(dir, &args)?;
+    }
+    Ok(())
+}
+
+/// Re-creates a repository whose `.git` cannot be opened: the old one is
+/// moved to `aside`, a new one is fetched from `url` and the working tree is
+/// kept as uncommitted changes on top of the remote branch.
+pub fn rebuild(dir: &Path, url: &str, aside: &Path) -> Result<(), MusterError> {
+    std::fs::rename(dir.join(".git"), aside)
+        .map_err(|e| MusterError::Operational(format!("{}: {e}", aside.display())))?;
+    init_repo(dir)?;
+    check(dir, &["remote", "add", REMOTE, url])?;
+    check(dir, &["fetch", "--quiet", REMOTE])?;
+    let upstream = format!("{REMOTE}/{MAIN_BRANCH}");
+    if run(dir, &["rev-parse", "--verify", "--quiet", &upstream])?
+        .status
+        .success()
+    {
+        check(dir, &["reset", "--quiet", "--mixed", &upstream])?;
+        check(dir, &["branch", "--quiet", "--set-upstream-to", &upstream])?;
+    }
+    Ok(())
+}
+
+/// The `origin` URL read straight from `.git/config`, for a repository git
+/// itself can no longer open.
+pub fn remote_url_from_config(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(".git/config")).ok()?;
+    let mut in_origin = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_origin = line == "[remote \"origin\"]";
+        } else if in_origin {
+            if let Some(url) = line.strip_prefix("url").map(str::trim_start) {
+                return url.strip_prefix('=').map(|u| u.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Up to `limit` newest commits touching any of `paths`.
+pub fn commits_touching_any(dir: &Path, paths: &[&str], limit: usize) -> Vec<String> {
+    let limit = format!("-n{limit}");
+    let mut args = vec!["log", "--format=%H", limit.as_str(), "--"];
+    args.extend_from_slice(paths);
+    run(dir, &args)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Tracked files under `paths` whose working-tree copy differs from
+/// `commit` (changed, deleted, or absent from `commit`).
+pub fn differing_paths(dir: &Path, commit: &str, paths: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "--no-optional-locks",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        commit,
+        "--",
+    ];
+    args.extend_from_slice(paths);
+    run(dir, &args)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Files under `paths` (all when empty) whose index or working copy differs
+/// from HEAD, conflicted ones included.
+pub fn changed_paths(dir: &Path, paths: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=no",
+        "--",
+    ];
+    args.extend_from_slice(paths);
+    run(dir, &args)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split('\0')
+                .filter_map(|entry| entry.get(3..))
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The staged copy of `rel` when it differs from the working copy (a version
+/// only the index holds), `None` otherwise or for an unmerged path.
+pub fn staged_only(dir: &Path, rel: &str) -> Option<Vec<u8>> {
+    let differs = run(dir, &["--no-optional-locks", "diff", "--quiet", "--", rel])
+        .is_ok_and(|o| o.status.code() == Some(1));
+    if !differs {
+        return None;
+    }
+    run(dir, &["show", &format!(":0:{rel}")])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+}
+
+/// The index file, so a caller can put staged state back exactly.
+pub fn index_file(dir: &Path) -> Option<PathBuf> {
+    git_path(dir, "index").ok()
+}
+
+/// Tracked and untracked (not ignored) files under `paths`.
+pub fn listed(dir: &Path, paths: &[&str]) -> Vec<String> {
+    let mut args = vec![
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+    ];
+    args.extend_from_slice(paths);
+    let mut files: Vec<String> = run(dir, &args)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    files.dedup();
+    files
+}
+
+/// Untracked (and not ignored) files under `paths`.
+pub fn untracked(dir: &Path, paths: &[&str]) -> Vec<String> {
+    let mut args = vec!["ls-files", "--others", "--exclude-standard", "--"];
+    args.extend_from_slice(paths);
+    run(dir, &args)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn current_branch(dir: &Path) -> Result<String, MusterError> {
     let out = run(dir, &["symbolic-ref", "--short", "HEAD"])?;
     if !out.status.success() {

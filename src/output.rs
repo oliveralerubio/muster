@@ -42,6 +42,13 @@ pub struct Diagnostic {
     /// How to fix the problem (a command or a short instruction).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<String>,
+    /// Why it happened: the usual cause behind this code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// The exact command that fixes it (`muster doctor --fix` when doctor
+    /// repairs it on its own).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
 }
 
 impl Diagnostic {
@@ -52,6 +59,8 @@ impl Diagnostic {
             severity,
             path: None,
             suggestion: None,
+            cause: None,
+            fix: None,
         }
     }
 
@@ -68,6 +77,16 @@ impl Diagnostic {
         self.suggestion = Some(suggestion.into());
         self
     }
+
+    pub fn with_cause(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(cause.into());
+        self
+    }
+
+    pub fn with_fix(mut self, fix: impl Into<String>) -> Self {
+        self.fix = Some(fix.into());
+        self
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -80,13 +99,18 @@ pub struct Envelope {
 }
 
 impl Envelope {
+    /// Every diagnostic leaves with its cause and fix filled in from the
+    /// remedy catalog when the site that raised it did not set them.
     pub fn new(command: &str, ok: bool, result: Value, diagnostics: Vec<Diagnostic>) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
             command: command.to_string(),
             ok,
             result,
-            diagnostics,
+            diagnostics: diagnostics
+                .into_iter()
+                .map(|d| crate::remedy::explain(d, command))
+                .collect(),
         }
     }
 }
@@ -206,7 +230,13 @@ pub(crate) fn render_stderr(diagnostics: &[Diagnostic], quiet: bool) {
             .map(|p| format!(" ({p})"))
             .unwrap_or_default();
         let _ = writeln!(stderr, "{severity}[{}]: {}{at}", d.code, d.message);
-        if let Some(suggestion) = &d.suggestion {
+        if let Some(cause) = &d.cause {
+            let _ = writeln!(stderr, "  why: {cause}");
+        }
+        if let Some(fix) = &d.fix {
+            let _ = writeln!(stderr, "  fix: {fix}");
+        }
+        if let Some(suggestion) = d.suggestion.as_ref().filter(|s| Some(*s) != d.fix.as_ref()) {
             let _ = writeln!(stderr, "  hint: {suggestion}");
         }
     }

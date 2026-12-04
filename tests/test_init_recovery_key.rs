@@ -615,7 +615,7 @@ fn doctor_fix_does_not_chmod_symlink_target_of_recovery_key() {
         .expect("symlink recovery.key");
 
     let (doc_out, doc_env) = env.run_json(&["--format", "json", "doctor", "--offline", "--fix"]);
-    assert!(doc_out.status.success());
+    assert!(doc_out.status.success(), "{}", doc_env.raw);
     assert!(
         diag_by_code(&doc_env, "recovery_key_on_disk").is_some(),
         "doctor must still warn on recovery.key entry"

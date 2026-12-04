@@ -46,11 +46,6 @@ fn doctor_with_invalid_signed_state_reports_security_skips_checks_and_refuses_fi
     );
     std::fs::write(&path, text).unwrap();
 
-    // doctor --fix --yes must refuse
-    let (code, raw) = fail(&env, &["doctor", "--fix", "--yes"]);
-    assert_eq!(code, 5, "{raw}");
-    assert!(raw.to_string().contains("doctor --fix"), "{raw}");
-
     // doctor reports the invalid state and skips sensitive checks
     let (code, raw) = fail(&env, &["doctor", "--offline"]);
     assert_eq!(code, 1, "{raw}");
@@ -61,6 +56,49 @@ fn doctor_with_invalid_signed_state_reports_security_skips_checks_and_refuses_fi
         let needle = format!("{{\"name\":\"{name}\",\"status\":\"skipped\"}}");
         assert!(checks.contains(&needle), "{name} must be skipped: {checks}");
     }
+
+    // Without confirmation nothing changes.
+    let (_, raw) = fail(&env, &["doctor", "--fix"]);
+    assert!(manifest_text(&env).contains("[machines.evil]"), "{raw}");
+
+    // Confirmed, doctor never signs the edit: it restores the version the
+    // signature covers (the edited copy goes to the doctor backups).
+    let raw = ok(&env, &["doctor", "--fix", "--yes"]);
+    assert!(!manifest_text(&env).contains("[machines.evil]"), "{raw}");
+    let fixes = raw["result"]["fixes"].to_string();
+    assert!(fixes.contains("fleet_state_invalid"), "{raw}");
+    ok(&env, &["status"]);
+
+    // Without this machine's pin nothing says which signer is genuine:
+    // doctor restores nothing and leaves the staged copy alone.
+    let pin = env.path().join(".local/state/muster/trust.json");
+    let saved_pin = std::fs::read(&pin).unwrap();
+    std::fs::remove_file(&pin).unwrap();
+    std::fs::write(&path, format!("{}\n[machines.evil]\nrecipient = \"age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\"\nplatform = \"linux-x86_64\"\nmuster_version = \"0.1.0\"\n", manifest_text(&env))).unwrap();
+    git(&env, &["add", "muster.toml"]);
+    let out = env
+        .run_strict(&["--format", "json", "doctor", "--fix", "--yes"])
+        .output()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{raw}");
+    assert!(!raw.contains("restore muster.toml"), "{raw}");
+    assert!(manifest_text(&env).contains("[machines.evil]"), "{raw}");
+    assert!(
+        git(&env, &["show", ":muster.toml"]).contains("[machines.evil]"),
+        "{raw}"
+    );
+    std::fs::write(&pin, saved_pin).unwrap();
+    git(&env, &["checkout", "HEAD", "--", "muster.toml"]);
+    ok(&env, &["status"]);
+
+    // With no history to restore from, `--fix` still refuses.
+    std::fs::write(&path, format!("{}{}", manifest_text(&env), "\n[machines.evil]\nrecipient = \"age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq\"\nplatform = \"linux-x86_64\"\nmuster_version = \"0.1.0\"\n")).unwrap();
+    std::fs::remove_dir_all(env.config_dir().join(".git")).unwrap();
+    let (code, raw) = fail(&env, &["doctor", "--fix", "--yes"]);
+    assert_eq!(code, 5, "{raw}");
+    assert!(raw.to_string().contains("doctor --fix"), "{raw}");
+    assert!(manifest_text(&env).contains("[machines.evil]"), "{raw}");
 }
 
 #[test]
@@ -493,4 +531,19 @@ fn resign_reports_push_failure_instead_of_hiding_it() {
             .any(|d| d["code"] == "push_failed"),
         "{out}"
     );
+}
+
+fn git(env: &MusterEnv, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(env.config_dir())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }

@@ -269,6 +269,7 @@ fn doctor_fix_repairs_permissions_without_confirmation_because_chmod_is_not_dest
     let applied: Vec<_> = fixes
         .iter()
         .filter(|f| f["applied"] == true && f["destructive"] == false)
+        .filter(|f| f["code"] == "insecure_permissions")
         .collect();
     assert_eq!(applied.len(), 2, "{fixes:?}");
 }
