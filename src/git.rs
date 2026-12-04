@@ -574,7 +574,11 @@ pub fn repair_empty_ssh_command() {
 
 fn empty_ssh_command_override(var: impl Fn(&str) -> Option<String>) -> Option<String> {
     let set = |key: &str| var(key).filter(|v| !v.trim().is_empty());
-    if set("GIT_SSH_COMMAND").is_some() {
+    // `GIT_CONFIG_PARAMETERS` (`git -c`) outranks `GIT_CONFIG_COUNT`: when it
+    // names the setting, leave the decision to git.
+    let in_parameters = var("GIT_CONFIG_PARAMETERS")
+        .is_some_and(|p| p.to_ascii_lowercase().contains("core.sshcommand"));
+    if set("GIT_SSH_COMMAND").is_some() || in_parameters {
         return None;
     }
     let count: usize = var("GIT_CONFIG_COUNT")?.trim().parse().ok()?;
@@ -811,6 +815,9 @@ mod ssh_command_tests {
         let mut with_program = gemini.to_vec();
         with_program.push(("GIT_SSH", "/opt/my ssh"));
         assert_eq!(with(&with_program).as_deref(), Some("'/opt/my ssh'"));
+        let mut overridden = gemini.to_vec();
+        overridden.push(("GIT_CONFIG_PARAMETERS", "'core.sshCommand'='ssh -i k'"));
+        assert_eq!(with(&overridden), None);
     }
 
     #[test]

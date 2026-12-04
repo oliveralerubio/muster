@@ -581,11 +581,47 @@ pub(crate) fn import_agent_configs(
     let mut grants: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut added_here = std::collections::BTreeSet::new();
     let mut kept_native = std::mem::take(&mut scan.mcp_kept_native);
+    // A generated reference someone already declared (without a value in the
+    // vault) cannot take this credential: such servers stay in the agent's
+    // own file, so applying never strips their key.
+    let vault = crate::vault::Vault::open(&ctx.config_dir)?;
+    let mut blocked = std::collections::BTreeSet::new();
+    for literal in &literals {
+        let path = literal.reference.trim_start_matches("native://");
+        let (group, name) = path
+            .split_once('/')
+            .expect("imported references have a group");
+        let stored = vault.groups()?.iter().any(|g| g == group)
+            && vault.list(group)?.iter().any(|s| s.name == name);
+        if declared_before.contains(&literal.reference) && !stored {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "literal_secret_dropped",
+                    format!(
+                        "{} is already declared in {} without a stored value; MCP server `{}` \
+                         of {} was not imported and stays in its own file",
+                        literal.reference,
+                        manifest::FILE_NAME,
+                        literal.server,
+                        literal.agent
+                    ),
+                )
+                .with_path(literal.reference.clone()),
+            );
+            blocked.insert((literal.agent, literal.server.clone()));
+        }
+    }
     // Servers now in the manifest exactly as this machine's agents run them.
     let mut adopted_mcp = std::collections::BTreeSet::new();
     let mut used_references = std::collections::BTreeSet::new();
     for found in std::mem::take(&mut scan.mcp) {
         let name = found.name;
+        if blocked.contains(&(found.agent, name.clone())) {
+            kept_native.push((found.agent, name.clone()));
+            mcp.push(json!({ "name": name, "agent": found.agent, "action": "skipped" }));
+            continue;
+        }
         let action = match manifest.mcp.get(&name) {
             Some(current) if already_managed(current, &found.server) => "unchanged",
             Some(_) => {
@@ -691,7 +727,6 @@ pub(crate) fn import_agent_configs(
 
     // Literal credentials of adopted servers go to the vault (unless an earlier
     // import already stored them there).
-    let vault = crate::vault::Vault::open(&ctx.config_dir)?;
     let mut store_secrets = Vec::new();
     for literal in literals {
         if !used_references.contains(&literal.reference) {
@@ -725,27 +760,6 @@ pub(crate) fn import_agent_configs(
                     literal.reference.clone(),
                 );
             }
-            continue;
-        }
-        if declared_before.contains(&literal.reference) {
-            // A policy written before this import would decide who reads
-            // the credential: store nothing under it.
-            ctx.diag(
-                Diagnostic::new(
-                    Severity::Warning,
-                    "literal_secret_dropped",
-                    format!(
-                        "{} is already declared in {}; the credential from {}'s MCP server \
-                         `{}` was not stored. Store it with `muster secret add` under another \
-                         name and point the server at it",
-                        literal.reference,
-                        manifest::FILE_NAME,
-                        literal.agent,
-                        literal.server
-                    ),
-                )
-                .with_path(literal.reference.clone()),
-            );
             continue;
         }
         store_secrets.push((path, literal));

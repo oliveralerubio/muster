@@ -1017,3 +1017,65 @@ fn a_changed_literal_on_reimport_keeps_the_vault_value_and_warns() {
     assert!(warned, "{}", again.raw);
     assert!(!again.raw.to_string().contains("sk-live-other-654321"));
 }
+
+#[test]
+fn a_predeclared_generated_reference_leaves_the_server_native() {
+    let env = machine();
+    seed_claude(&env);
+    init(&env);
+    let path = env.config_dir().join("muster.toml");
+    let text = read(&path);
+    write(
+        &path,
+        &format!("{text}\n[secrets.\"native://imported/github-api_key\"]\nallow = [\"codex\"]\n"),
+    );
+    git(&env, &["commit", "-qam", "declare"]);
+    run(&env, &["--yes", "trust", "resign"]);
+    let envelope = run(&env, &["import", "agents"]);
+    assert!(
+        manifest(&env)
+            .get("mcp")
+            .and_then(|m| m.get("github"))
+            .is_none(),
+        "{}",
+        envelope.raw
+    );
+    run(&env, &["sync"]);
+    // Claude keeps its own working server and key.
+    assert!(read(&env.path().join(".claude.json")).contains(LITERAL_KEY));
+}
+
+#[test]
+fn a_newer_import_replaces_the_older_pre_approval() {
+    let env = machine();
+    let native = env.path().join(".claude.json");
+    write(
+        &native,
+        r#"{"mcpServers": {"docs": {"command": "docs-old"}}}"#,
+    );
+    init(&env);
+    run(&env, &["import", "agents"]);
+    let pre = env.path().join(".local/state/muster/preapproved.json");
+    let first = read(&pre);
+    // Both the repo and the native file move to a new command.
+    let path = env.config_dir().join("muster.toml");
+    write(&path, &read(&path).replace("docs-old", "docs-new"));
+    git(&env, &["commit", "-qam", "new docs"]);
+    write(
+        &native,
+        r#"{"mcpServers": {"docs": {"command": "docs-new"}}}"#,
+    );
+    run(&env, &["import", "agents"]);
+    let second = read(&pre);
+    let digests = |text: &str| -> Vec<String> {
+        let v: Value = serde_json::from_str(text).unwrap();
+        v["mcp"]["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(digests(&second).len(), 1, "{second}");
+    assert_ne!(digests(&first), digests(&second));
+}

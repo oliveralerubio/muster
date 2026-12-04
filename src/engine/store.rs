@@ -376,7 +376,10 @@ pub fn add_preapproved(state_dir: &Path, approved: &Approved) -> Result<(), Must
     }
     let path = state_dir.join(PREAPPROVED);
     let mut current = read_preapproved(&path);
-    current.extend(add);
+    // The latest import is what runs here now: it replaces older digests of
+    // the same names, so a superseded definition is not approved anymore.
+    current.mcp.extend(add.mcp);
+    current.hooks.extend(add.hooks);
     write_preapproved(state_dir, &path, &current)
 }
 
