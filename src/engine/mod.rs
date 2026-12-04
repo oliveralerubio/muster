@@ -39,7 +39,8 @@ use crate::output::{Diagnostic, Severity};
 use crate::providers::Providers;
 use crate::secrets::SecretValue;
 use store::recovery::{Applying, Effect, Staged};
-use store::{Approved, Record, State};
+pub use store::Approved;
+use store::{Record, State};
 
 /// Where the rendered files go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +137,44 @@ impl Plan {
     pub fn needs_approval(&self) -> bool {
         !self.approvals.is_empty()
     }
+
+    /// Whether every approval this plan needs is for exactly the code that
+    /// `approved` (another machine's own approvals) already holds: the same
+    /// hook, MCP server, provider, managed file content or agent artifact.
+    pub fn covered_by(&self, approved: &Approved) -> bool {
+        fn same<V: PartialEq>(
+            mine: &BTreeMap<String, V>,
+            theirs: &BTreeMap<String, V>,
+            name: &str,
+        ) -> bool {
+            mine.get(name).is_some_and(|v| theirs.get(name) == Some(v))
+        }
+        self.approvals.iter().all(|a| match a.kind {
+            "hook" => same(&self.approved.hooks, &approved.hooks, &a.name),
+            "mcp_server" => same(&self.approved.mcp, &approved.mcp, &a.name),
+            "ai_provider" => same(&self.approved.providers, &approved.providers, &a.name),
+            // Execute permissions are not part of the approved content hash.
+            "dotfile" => {
+                !a.detail.starts_with("adds execute")
+                    && same(&self.approved.files, &approved.files, &a.name)
+            }
+            "agent" => self
+                .installs
+                .iter()
+                .find(|(name, _)| *name == a.name)
+                .and_then(|(name, pin)| installer::approval_identity(name, pin))
+                .is_some_and(|id| approved.agents.get(&a.name) == Some(&id)),
+            _ => false,
+        })
+    }
+}
+
+/// What this machine approved for its global configuration (hooks, MCP
+/// servers, providers, managed files, agent artifacts) as of its last apply.
+pub fn global_approved(state_dir: &Path) -> Result<Approved, MusterError> {
+    Ok(store::latest(state_dir)?
+        .and_then(|(_, state)| state.approved.get(&Target::Global.key()).cloned())
+        .unwrap_or_default())
 }
 
 /// `muster plan` / `sync` / `agents apply` options.

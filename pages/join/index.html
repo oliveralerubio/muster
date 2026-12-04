@@ -62,7 +62,7 @@
   // The token stays in the URL fragment: browsers never send it to this server.
   const token = decodeURIComponent(location.hash.slice(1)).trim();
   if (/^mi1\.[A-Za-z0-9_-]{60,}$/.test(token)) {
-    const cmd = "curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh -s -- join '" + token + "'";
+    const cmd = "curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | MUSTER_INVITE='" + token + "' sh";
     document.getElementById("cmd").textContent = cmd;
     document.getElementById("ok").hidden = false;
     const button = document.getElementById("copy");

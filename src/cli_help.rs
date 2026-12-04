@@ -284,6 +284,10 @@ Examples:
 
   # Enable Muster's built-in MCP server
   muster mcp-server builtin --on",
+        "hub" => "\
+Examples:
+  # Print a line that adds another machine through this one
+  muster hub invite",
         "schedule" => "\
 Examples:
   # Enable periodic background sync every 15 minutes
@@ -470,8 +474,26 @@ Examples:
   muster enroll --name laptop-linux",
         "join" => "\
 Examples:
+  # Join with a machine invite from `muster hub invite` (kept out of the process list)
+  MUSTER_INVITE=mj1... muster join
+
   # Clone an existing fleet repository and request enrollment
   muster join git@github.com:org/muster-config.git --name workstation",
+        "start" => "\
+Examples:
+  # Create a fleet from what your agents use and print the line for your next machine
+  muster start",
+        "hub.invite" => "\
+Examples:
+  # Print a one-use, one-hour line that adds another machine
+  muster hub invite
+
+  # Put a VPN address first in the invite
+  MUSTER_HUB_ADDRS=100.64.0.5 muster hub invite",
+        "hub.serve" => "\
+Examples:
+  # Serve the fleet in the foreground (`muster hub invite` and `muster sync` start it in the background)
+  muster hub serve",
         "approve" => "\
 Examples:
   # Approve a pending machine and assign it to a member and profile

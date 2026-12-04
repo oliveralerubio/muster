@@ -9,7 +9,7 @@ set -euo pipefail
 
 # Hermetic even with ambient MUSTER_* in the environment.
 unset MUSTER_VERSION MUSTER_INSTALL_DIR MUSTER_REPO MUSTER_INSTALL_SKIP_MAIN MUSTER_CONFIG \
-    MUSTER_DOWNLOAD_BASE MUSTER_NO_SETUP MUSTER_NO_MODIFY_PATH XDG_CONFIG_HOME ZDOTDIR
+    MUSTER_RELEASE_URL MUSTER_INVITE MUSTER_NO_SETUP MUSTER_NO_MODIFY_PATH XDG_CONFIG_HOME ZDOTDIR
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL_SH="$REPO_ROOT/install.sh"
@@ -526,6 +526,12 @@ RUN_INSTALL_ARGS="join mj1abcdef" run_install sh MUSTER_VERSION=v0.1.0 \
     MUSTER_INSTALL_DIR="$dest" HOME="$home" MUSTER_NO_SETUP=0 MOCK_OLD_MUSTER=1
 assert_eq "an older release refuses an invite" "$status" "1"
 assert_contains "an older release explains the invite refusal" "$output" "cannot use invites yet"
+
+RUN_INSTALL_ARGS="join mi1.TESTTOKEN" run_install sh MUSTER_VERSION=v0.1.0 \
+    MUSTER_INSTALL_DIR="$dest" HOME="$home" MUSTER_NO_SETUP=0 MOCK_OLD_MUSTER=1
+assert_eq "an older release still joins an invitation link" "$status" "0"
+assert_contains "an older release gets the invitation link as an argument" "$output" \
+    "muster-fixture-v0.1.0-x86_64-unknown-linux-gnu join mi1.TESTTOKEN"
 
 RUN_INSTALL_ARGS="bogus" run_install sh MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest"
 assert_eq "unknown arguments are refused" "$status" "1"

@@ -645,12 +645,39 @@ pub fn is_hub(state_dir: &Path) -> bool {
     HubPaths::new(state_dir).repo().join("HEAD").exists()
 }
 
-/// Starts `muster hub serve` in the background unless a hub already answers.
+/// Whether a `muster hub serve` process holds this machine's hub lock. An
+/// open port alone proves nothing: another program may have taken it.
+fn hub_serving(paths: &HubPaths) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.serve_lock())
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Starts `muster hub serve` in the background unless a hub already serves.
 /// Returns the port it listens on.
 pub fn ensure_running(config_dir: &Path, state_dir: &Path) -> Result<u16, MusterError> {
     let paths = HubPaths::new(state_dir);
-    if let Some(port) = listen_port(&paths).filter(|p| hub_answers(*p)) {
-        return Ok(port);
+    if hub_serving(&paths) {
+        // A hub runs (maybe still starting): wait for it to answer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(port) = listen_port(&paths).filter(|p| hub_answers(*p)) {
+                return Ok(port);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(op(format!(
+                    "the hub on this machine does not answer; see {}",
+                    paths.log().display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     // The saved port stays: the new hub binds it again, so machines that
     // joined keep reaching it.
@@ -684,7 +711,7 @@ pub fn ensure_running(config_dir: &Path, state_dir: &Path) -> Result<u16, Muster
     while std::time::Instant::now() < deadline {
         let current = read_json::<Listen>(&paths.listen()).ok().flatten();
         if let Some(listen) = current.filter(|l| Some(l.pid) != previous_pid) {
-            if hub_answers(listen.port) {
+            if hub_serving(&paths) && hub_answers(listen.port) {
                 return Ok(listen.port);
             }
         }
@@ -735,8 +762,8 @@ fn bind(preferred: u16, saved: bool) -> Result<TcpListener, MusterError> {
 /// What the hub does with an enrollment: write and approve the request
 /// (`readmit = false`), or, for a machine whose key the hub already admitted
 /// (`readmit = true`), only publish and describe the fleet again. Returns
-/// `machine`, `signer`, `head` (the commit the hub serves), `vouched` (this
-/// machine itself approved every hook and MCP server at `head`) and
+/// `machine`, `signer`, `head` (the commit the hub serves), `approved` (the
+/// code this machine approved itself, see `engine::global_approved`) and
 /// `pushed`.
 pub type Admit = dyn Fn(&Path, Value, bool) -> Result<Value, MusterError> + Send + Sync;
 
@@ -996,7 +1023,7 @@ fn reply(info: Value) -> Result<Value, MusterError> {
         "machine": info["machine"],
         "signer": info["signer"],
         "head": info["head"],
-        "vouched": info["vouched"],
+        "approved": info["approved"],
     }))
 }
 
@@ -1040,19 +1067,32 @@ fn relay_child(channel: Channel, sub: &str, repo: &Path) -> Result<bool, MusterE
 }
 
 /// After another machine pushed, bring this machine's own config up to date.
+/// A sync that finds another muster command running skips; it is tried
+/// again until it runs, so the push is never left unapplied here.
 fn sync_after_push(config_dir: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let _ = Command::new(exe)
-        .arg("--config")
-        .arg(config_dir)
-        .args(["--quiet", "sync"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|mut child| std::thread::spawn(move || child.wait()));
+    let config_dir = config_dir.to_path_buf();
+    std::thread::spawn(move || {
+        for _ in 0..120 {
+            let output = Command::new(&exe)
+                .arg("--config")
+                .arg(&config_dir)
+                .args(["--quiet", "--format", "json", "sync"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            let skipped = output.is_ok_and(|o| {
+                serde_json::from_slice::<Value>(&o.stdout)
+                    .is_ok_and(|v| v["result"]["skipped"] == "locked")
+            });
+            if !skipped {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
 }
 
 /// Addresses other machines can try, best first.
@@ -1108,6 +1148,15 @@ pub fn issue_ticket(state_dir: &Path, port: u16) -> Result<(Ticket, u64), Muster
 // ---------------------------------------------------------------------------
 // Joining side
 
+/// Whether this machine already enrolled through the hub `ticket` names (a
+/// join that stopped after the hub admitted it): running it again resumes.
+pub fn joined_through(state_dir: &Path, ticket: &Ticket) -> bool {
+    read_json::<PeerHub>(&PeerPaths::new(state_dir).hub())
+        .ok()
+        .flatten()
+        .is_some_and(|hub| hub.public == to_hex(&ticket.hub_public))
+}
+
 #[derive(Serialize, Deserialize)]
 struct PeerHub {
     public: String,
@@ -1121,8 +1170,8 @@ pub struct Admitted {
     pub signer: String,
     /// Commit the hub served when it admitted this machine.
     pub head: String,
-    /// The hub's own machine approved every hook and MCP server at `head`.
-    pub vouched: bool,
+    /// The code the hub's own machine approved itself.
+    pub approved: crate::engine::Approved,
 }
 
 /// Sends this machine's enrollment request to the hub named by `ticket`.
@@ -1169,7 +1218,7 @@ pub fn enroll_with_ticket(
         machine,
         signer,
         head: reply["head"].as_str().unwrap_or_default().to_string(),
-        vouched: reply["vouched"] == true,
+        approved: serde_json::from_value(reply["approved"].clone()).unwrap_or_default(),
     })
 }
 

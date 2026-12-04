@@ -173,6 +173,14 @@ pub(crate) fn join_pull(ctx: &mut Context, params: &Params) -> Result<Value, Mus
     Ok(joined)
 }
 
+/// Pulls the config repo (verified exactly like `sync --pull`) without
+/// applying or pushing anything.
+pub(crate) fn pull_verified(ctx: &mut Context) -> Result<Value, MusterError> {
+    let mut params = Params::default();
+    params.set("pull", Value::Bool(true));
+    Ok(transport(ctx, &params, false)?.0)
+}
+
 /// The lock file remains in place: unlinking it would allow a second inode
 /// to be locked while a waiting process still owns the first one.
 fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
@@ -261,7 +269,20 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             agent: None,
         },
     )?;
-    let mut result = engine::apply(ctx, plan)?;
+    // A hub that admitted this machine vouched for the code it approved
+    // itself: checked on this exact plan, after the pull above.
+    let vouched = ctx
+        .vouched
+        .take()
+        .map(|approved| plan.covered_by(&approved));
+    let asked_yes = ctx.yes;
+    ctx.yes = asked_yes || vouched == Some(true);
+    let applied = engine::apply(ctx, plan);
+    ctx.yes = asked_yes;
+    let mut result = applied?;
+    if let Some(vouched) = vouched {
+        result["vouched"] = Value::Bool(vouched);
+    }
     if global {
         // Freeze the signed receipt BEFORE `team::record_applied` commits
         // bookkeeping: the receipt attests the applied accepted revision,

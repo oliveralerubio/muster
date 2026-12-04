@@ -331,24 +331,29 @@ main() {
         return 0
     fi
     log ""
-    # A release older than this script cannot onboard on its own yet.
-    if ! "$bin" hub invite --help >/dev/null 2>&1; then
-        [ -z "$join_arg" ] ||
-            die "the latest Muster release cannot use invites yet; run this command again in a few minutes"
-        log "Next steps:"
-        log "  muster init --only-detected --import   initialize and import local agent config"
-        return 0
-    fi
+    # A release older than this script has no hub: it cannot start a fleet
+    # or use a machine invite (mj1...), and reads an invitation link only
+    # from its arguments.
+    new_release=1
+    "$bin" hub invite --help >/dev/null 2>&1 || new_release=0
     if [ -n "$join_arg" ]; then
+        case "$join_arg" in
+            mj1*) [ "$new_release" = 1 ] ||
+                die "the latest Muster release cannot use invites yet; run this command again in a few minutes" ;;
+        esac
         ensure_git
+        if [ "$new_release" = 1 ]; then set -- join; else set -- join "$join_arg"; fi
         # `curl ... | sh` feeds this script on stdin: give `muster join` the
         # terminal when there is one, so it can ask before installing code
         # (MCP servers, hooks) nobody vouched for. The invite goes in the
         # environment, never in the process arguments.
         if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
-            MUSTER_INVITE="$join_arg" exec "$bin" join </dev/tty
+            MUSTER_INVITE="$join_arg" exec "$bin" "$@" </dev/tty
         fi
-        MUSTER_INVITE="$join_arg" exec "$bin" join </dev/null
+        MUSTER_INVITE="$join_arg" exec "$bin" "$@" </dev/null
+    elif [ "$new_release" = 0 ]; then
+        log "Next steps:"
+        log "  muster init --only-detected --import   initialize and import local agent config"
     elif [ -f "$(muster_config_dir)/muster.toml" ]; then
         log "Muster is already set up here. Add another machine: muster hub invite"
     else

@@ -87,7 +87,10 @@ fn invited_machine_joins_once_with_its_group_secrets() {
     );
     let link = invite["link"].as_str().unwrap().to_string();
     assert!(link.contains("#mi1."), "{invite}");
-    assert!(invite["command"].as_str().unwrap().contains(" join 'mi1."));
+    assert!(invite["command"]
+        .as_str()
+        .unwrap()
+        .contains("| MUSTER_INVITE='mi1."));
     assert_eq!(invite["approved"], Value::Array(Vec::new()));
 
     // The new machine publishes its request and stops waiting.

@@ -134,10 +134,19 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             return invited(ctx, params, token, &remote, &name, Value::Null);
         }
     }
-    preflight(ctx)?;
     if crate::hub::is_ticket(&remote) {
+        // A join through this hub that stopped after the hub admitted this
+        // machine (config or pin already written) picks up where it stopped.
+        let resuming = crate::hub::Ticket::decode(&remote)
+            .is_ok_and(|t| crate::hub::joined_through(&ctx.state_dir, &t))
+            && crate::git::remote_url(&ctx.config_dir)
+                .map_or(true, |url| url.starts_with(crate::hub::URL_SCHEME));
+        if !resuming {
+            preflight(ctx)?;
+        }
         return join_with_ticket(ctx, &remote, &name);
     }
+    preflight(ctx)?;
     let shown = text::display_url(&remote);
     if ctx.dry_run {
         let result = json!({
@@ -486,16 +495,21 @@ fn join_with_ticket(
     pull.set("remote", Value::from(admitted.url.as_str()));
     pull.set("pull", Value::Bool(true));
     let transport = super::sync::join_pull(ctx, &pull)?;
-    // The inviting machine vouched for the hooks and MCP servers it approved
-    // itself at the commit it served: when that is exactly what arrived,
-    // this machine applies them without asking. Anything else (a change
-    // pushed meanwhile) waits for this machine's own approval.
-    let vouched = admitted.vouched
-        && crate::git::head_commit(&ctx.config_dir).ok().as_deref() == Some(&admitted.head);
+    // The inviting machine vouched for the code it approved itself (hooks,
+    // MCP servers, providers, managed files, agent artifacts): `sync` applies
+    // without asking only when everything its plan would ask about is exactly
+    // that code. Anything else waits for this machine's own approval.
     let asked_yes = ctx.yes;
-    ctx.yes = asked_yes || vouched;
+    ctx.vouched = Some(admitted.approved);
     ctx.progress("Applying the fleet's configuration...");
-    let applied = (super::sync::SPEC.handler)(ctx, &Params::default())?;
+    let applied = match (super::sync::SPEC.handler)(ctx, &Params::default()) {
+        Ok(applied) => applied,
+        // No terminal to ask on: the machine joined; applying waits for it.
+        Err(e) if !ctx.is_tty && e.to_string().contains("approval required") => Value::Null,
+        Err(e) => return Err(e),
+    };
+    ctx.vouched = None;
+    let vouched = applied["vouched"] == true || (asked_yes && !applied.is_null());
     // Keep pulling on its own where a scheduler exists (best effort).
     ctx.yes = true;
     let scheduled = (super::schedule::ENABLE.handler)(ctx, &super::hub::schedule_params())
@@ -514,9 +528,9 @@ fn join_with_ticket(
         "sync": applied,
         "scheduled": scheduled,
         "vouched": vouched,
-        "next": if vouched { json!([]) } else {
-            json!(["run `muster sync` in a terminal to review the hooks and MCP servers that changed after the invite"])
-        },
+        "next": if applied.is_null() {
+            json!(["run `muster sync` in a terminal to review the hooks and MCP servers the inviting machine did not approve itself"])
+        } else { json!([]) },
     });
     Ok(text::human(ctx, result, |r| {
         let mut t = format!(

@@ -120,7 +120,11 @@ impl Token {
 
     /// The one line to paste on the new machine.
     pub fn command(&self) -> String {
-        format!("curl -fsSL {INSTALLER} | sh -s -- join '{}'", self.encode())
+        // The token goes in the environment, never in a process's arguments.
+        format!(
+            "curl -fsSL {INSTALLER} | MUSTER_INVITE='{}' sh",
+            self.encode()
+        )
     }
 }
 

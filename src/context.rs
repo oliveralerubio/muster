@@ -61,6 +61,10 @@ pub struct Context {
     pub governance_pending: bool,
     /// Fleet state is invalid (bad signature, forged vault, tampered governance).
     pub fleet_state_invalid: bool,
+    /// Approvals another machine vouched for (a hub admitting this machine):
+    /// the next apply needs no confirmation when everything it would ask
+    /// about is exactly that code. Taken by the first `sync` apply.
+    pub vouched: Option<crate::engine::Approved>,
     diagnostics: Vec<Diagnostic>,
     failed: bool,
 }
@@ -85,6 +89,7 @@ impl Context {
             is_tty: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
             recovery_signer: None,
             expect_signer: None,
+            vouched: None,
             sync_cloud_pull: false,
             read_only: false,
             expect_state: None,
@@ -264,6 +269,7 @@ mod tests {
             is_tty: false,
             recovery_signer: None,
             expect_signer: None,
+            vouched: None,
             sync_cloud_pull: false,
             read_only: false,
             expect_state: None,

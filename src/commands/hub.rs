@@ -317,6 +317,9 @@ fn admit(config_dir: &Path, request: Value, readmit: bool) -> Result<Value, Must
         (None, None, false, false),
         false,
         |ctx| {
+            // Machines that joined push here: start from what they pushed
+            // (verified, like any pull), or publishing the approval fails.
+            super::sync::pull_verified(ctx)?;
             let manifest = Manifest::load(&ctx.config_dir)?;
             member_name(ctx, &manifest)?;
             let existing = manifest
@@ -357,24 +360,19 @@ fn admit(config_dir: &Path, request: Value, readmit: bool) -> Result<Value, Must
                     name
                 }
             };
-            let pushed = git::push(&ctx.config_dir).is_ok();
+            // One more try when a machine pushed meanwhile.
+            let pushed = git::push(&ctx.config_dir).is_ok()
+                || (super::sync::pull_verified(ctx).is_ok() && git::push(&ctx.config_dir).is_ok());
             let state = FleetState::load(&ctx.config_dir)?
                 .ok_or_else(|| MusterError::Operational("the fleet has no signed state".into()))?;
-            // What this machine approved itself (hooks, MCP servers): the new
-            // machine applies the same without asking, and only that.
-            let vouched = crate::engine::plan(
-                ctx,
-                &crate::engine::Options {
-                    target: crate::engine::Target::Global,
-                    agent: None,
-                },
-            )
-            .is_ok_and(|plan| !plan.needs_approval());
+            // What this machine approved itself: the new machine applies
+            // exactly that code without asking, and nothing else.
+            let approved = crate::engine::global_approved(&ctx.state_dir)?;
             Ok(json!({
                 "machine": name,
                 "signer": state.payload.signer,
                 "head": git::head_commit(&ctx.config_dir)?,
-                "vouched": vouched,
+                "approved": approved,
                 "pushed": pushed,
             }))
         },

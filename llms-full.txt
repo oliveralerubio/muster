@@ -2731,16 +2731,17 @@ channel (X25519, ChaCha20-Poly1305, SHA-256):
   **approves it itself**, so its vault groups are re-encrypted for the new
   machine. It then tells the new machine the fleet signer, which the new
   machine pins before it accepts any history, exactly like `--expect-signer`.
-- The hub also tells the new machine the commit it serves and whether its own
-  machine approved every hook and MCP server at that commit. Only then, and
-  only when that exact commit arrives, does the new machine apply them without
-  asking. A change pushed in between waits for the new machine's own approval
-  (`muster sync` in a terminal).
+- The hub also sends the code its own machine approved itself (hooks, MCP
+  servers, AI providers, managed files, agent builds). The new machine applies
+  without asking only when everything it would ask about is exactly that
+  code; anything else (a change the hub never applied, or one meant for agents
+  the hub does not run) waits for the new machine's own approval (`muster
+  sync` in a terminal).
 - The invite travels in the `MUSTER_INVITE` environment variable, never in a
   process's arguments, so other accounts on a shared machine cannot read it
   from the process list.
-- A join cut off after the hub admitted the machine can simply be run again:
-  the hub recognises the machine's key and answers again without a new invite.
+- A join cut off after the hub admitted the machine can simply be run again,
+  even with the invite already used: the hub recognises the machine's key.
 - Only one hub runs per machine, and it keeps its port across restarts so
   machines that joined keep reaching it.
 - After that the hub serves Git only to the static keys it admitted whose

@@ -129,7 +129,11 @@ fn a_second_machine_joins_with_one_invite_and_syncs_both_ways() {
     );
 
     // A join cut off after the hub admitted the machine runs again with the
-    // same (now used) invite: the hub knows beta's key.
+    // same (now used) invite: the hub knows beta's key. With its config and
+    // pin already written...
+    let rejoined = ok(&beta, &["join", &ticket, "--name", "beta"]);
+    assert_eq!(rejoined["machine"], "beta");
+    // ...and with nothing written yet.
     std::fs::remove_dir_all(beta.config_dir()).unwrap();
     std::fs::remove_file(beta.path().join(".local/state/muster/trust.json")).unwrap();
     let rejoined = ok(&beta, &["join", &ticket, "--name", "beta"]);
@@ -208,4 +212,51 @@ fn a_damaged_invite_is_refused_before_anything_is_written() {
         envelope.raw
     );
     assert!(!beta.config_dir().join("muster.toml").exists());
+}
+
+#[test]
+fn the_hub_vouches_only_for_code_it_approved_itself() {
+    let alpha = machine();
+    std::fs::write(alpha.path().join(".claude.json"), "{}").unwrap();
+    let started = ok(&alpha, &["start"]);
+    let _hub = Hub(&alpha);
+    let ticket = started["invite"]["ticket"].as_str().unwrap().to_string();
+
+    // An MCP server reaches the fleet, but alpha never approves it: its sync
+    // publishes the change and stops before applying it.
+    ok(
+        &alpha,
+        &[
+            "--yes",
+            "mcp-server",
+            "add",
+            "unvetted",
+            "--command",
+            "echo",
+            "--args",
+            "hi",
+        ],
+    );
+    let (_, envelope) = support::json(alpha.run_isolated(&["--format", "json", "sync"]));
+    assert!(
+        envelope.raw.to_string().contains("approval required"),
+        "{}",
+        envelope.raw
+    );
+
+    let beta = machine();
+    std::fs::write(beta.path().join(".claude.json"), "{}").unwrap();
+    let mut join = beta.run_isolated(&["--format", "json", "join", "--name", "beta"]);
+    join.env("MUSTER_INVITE", &ticket);
+    let (output, envelope) = support::json(join);
+    assert!(output.status.success() && envelope.ok(), "{}", envelope.raw);
+    let joined = envelope.result();
+    assert_eq!(joined["status"], "member");
+    assert_eq!(joined["vouched"], false);
+    assert!(joined["next"][0].as_str().unwrap().contains("muster sync"));
+    let claude = std::fs::read_to_string(beta.path().join(".claude.json")).unwrap();
+    assert!(
+        !claude.contains("unvetted"),
+        "beta installed an MCP server nobody approved: {claude}"
+    );
 }
