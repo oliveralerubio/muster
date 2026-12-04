@@ -1,6 +1,6 @@
 //! Facts about the local machine: its fleet name, platform and installed agents.
 
-use std::fs;
+use crate::platform::fs;
 use std::path::{Path, PathBuf};
 
 use crate::errors::MusterError;
@@ -104,7 +104,7 @@ pub fn detect_agents() -> Vec<String> {
 
 /// First executable named `name` on `PATH`.
 pub fn find_executable(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = crate::platform::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable(candidate))
@@ -113,8 +113,9 @@ pub fn find_executable(name: &str) -> Option<PathBuf> {
 /// First line `<exe> --version` prints, or why it could not be read. Gives up
 /// after a few seconds so a hung CLI never hangs the caller.
 pub fn version_output(exe: &Path) -> Result<String, String> {
+    use crate::platform::time::Instant;
     use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let mut child = Command::new(exe)
         .arg("--version")
@@ -152,5 +153,5 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
-    path.is_file() || path.with_extension("exe").is_file()
+    crate::platform::is_file(&path) || crate::platform::is_file(&path.with_extension("exe"))
 }

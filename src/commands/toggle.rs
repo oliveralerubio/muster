@@ -87,7 +87,7 @@ fn edit(ctx: &mut Context, params: &Params, action: &str) -> Result<Value, Muste
     let path = project
         .map(|p| std::path::Path::new(p).join(".muster/muster.toml"))
         .unwrap_or_else(|| ctx.config_dir.join("muster.toml"));
-    let text = std::fs::read_to_string(&path)
+    let text = crate::platform::fs::read_to_string(&path)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
     Manifest::parse(&text, &path.display().to_string())?;
     let mut doc: DocumentMut = text

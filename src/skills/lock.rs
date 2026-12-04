@@ -65,7 +65,7 @@ impl SkillsLock {
     /// Load `<config_dir>/skills.lock`; a missing file is an empty lock.
     pub fn load(config_dir: &Path) -> Result<Self, MusterError> {
         let path = path(config_dir);
-        let text = match std::fs::read_to_string(&path) {
+        let text = match crate::platform::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(MusterError::Operational(format!("{}: {e}", path.display()))),

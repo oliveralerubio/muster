@@ -224,7 +224,7 @@ impl Context {
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
+    crate::platform::env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }

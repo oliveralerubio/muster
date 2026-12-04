@@ -125,7 +125,7 @@ fn parse_name(name: &str, is_dir: bool) -> Result<Name, &'static str> {
 
 /// Scan a chezmoi source directory. Never writes.
 pub fn scan(dir: &Path) -> Result<Scan, MusterError> {
-    if !dir.is_dir() {
+    if !crate::platform::is_dir(&dir) {
         return Err(MusterError::Usage(format!(
             "chezmoi source directory {} does not exist",
             dir.display()
@@ -135,7 +135,7 @@ pub fn scan(dir: &Path) -> Result<Scan, MusterError> {
     if let Some(sub) = read(&dir.join(".chezmoiroot"))? {
         root = dir.join(sub.trim());
     }
-    if !root.is_dir() {
+    if !crate::platform::is_dir(&root) {
         return Err(MusterError::Usage(format!(
             ".chezmoiroot points to {}, which does not exist",
             root.display()
@@ -158,7 +158,7 @@ fn walk(
     rules: &[String],
     scan: &mut Scan,
 ) -> Result<(), MusterError> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut entries: Vec<PathBuf> = crate::platform::fs::read_dir(dir)
         .map_err(|e| io(dir, e))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .collect();
@@ -174,7 +174,7 @@ fn walk(
             .unwrap_or(&path)
             .display()
             .to_string();
-        let is_dir = path.is_dir();
+        let is_dir = crate::platform::is_dir(&path);
         let parsed = match parse_name(&name, is_dir) {
             Ok(parsed) => parsed,
             Err(reason) => {
@@ -198,7 +198,7 @@ fn walk(
             walk(root, &path, &target, private, rules, scan)?;
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(|e| io(&path, e))?;
+        let bytes = crate::platform::fs::read(&path).map_err(|e| io(&path, e))?;
         let Ok(contents) = String::from_utf8(bytes) else {
             scan.skipped.push(Skipped {
                 source,
@@ -279,7 +279,7 @@ fn segment(p: &[u8], s: &[u8]) -> bool {
 }
 
 fn read(path: &Path) -> Result<Option<String>, MusterError> {
-    match std::fs::read_to_string(path) {
+    match crate::platform::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io(path, e)),

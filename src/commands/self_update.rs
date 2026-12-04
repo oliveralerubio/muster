@@ -9,9 +9,10 @@
 //! `SHA256SUMS` file of that release. One request for `SHA256SUMS` gives the
 //! version (asset names carry the tag), the targets and the checksums.
 
+use crate::platform::time::Instant;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -158,7 +159,7 @@ fn parse_tag(raw: &str) -> Result<String, MusterError> {
 /// The release origin and how to reach it. The override is checked before
 /// any download, so a typo never sends a request anywhere.
 pub(crate) fn origin() -> Result<(String, FetchPolicy), MusterError> {
-    parse_origin(std::env::var_os(ORIGIN_ENV))
+    parse_origin(crate::platform::env::var_os(ORIGIN_ENV))
 }
 
 fn parse_origin(raw: Option<std::ffi::OsString>) -> Result<(String, FetchPolicy), MusterError> {
@@ -199,7 +200,7 @@ fn parse_origin(raw: Option<std::ffi::OsString>) -> Result<(String, FetchPolicy)
 fn current_exe() -> Result<PathBuf, MusterError> {
     let exe = std::env::current_exe()
         .map_err(|e| MusterError::Operational(format!("cannot locate the muster binary: {e}")))?;
-    std::fs::canonicalize(&exe)
+    crate::platform::fs::canonicalize(&exe)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", exe.display())))
 }
 
@@ -216,7 +217,7 @@ fn install_location(exe: &Path, dry_run: bool) -> Result<(), MusterError> {
         )));
     }
     let dir = exe.parent().expect("an executable path has a parent");
-    let read_only = std::fs::metadata(dir)
+    let read_only = crate::platform::fs::metadata(dir)
         .map(|m| m.permissions().readonly())
         .unwrap_or(true);
     let writable = !read_only && (dry_run || probe_writable(dir));
@@ -230,14 +231,17 @@ fn install_location(exe: &Path, dry_run: bool) -> Result<(), MusterError> {
 }
 
 fn probe_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".muster.update-probe-{}", std::process::id()));
-    let created = std::fs::OpenOptions::new()
+    let probe = dir.join(format!(
+        ".muster.update-probe-{}",
+        crate::platform::process::id()
+    ));
+    let created = crate::platform::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
         .is_ok();
     if created {
-        let _ = std::fs::remove_file(&probe);
+        let _ = crate::platform::fs::remove_file(&probe);
     }
     created
 }
@@ -326,7 +330,7 @@ impl Scratch {
             .map_err(|e| MusterError::Operational(format!("no randomness for a temp dir: {e}")))?;
         let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let dir = std::env::temp_dir().join(format!("muster-self-update-{name}"));
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = crate::platform::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -341,7 +345,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = crate::platform::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -349,9 +353,9 @@ impl Drop for Scratch {
 fn extract(dir: &Path, name: &str, tarball: &[u8]) -> Result<Vec<u8>, MusterError> {
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", dir.display()));
     let archive = dir.join("release.tar.gz");
-    std::fs::write(&archive, tarball).map_err(io)?;
+    crate::platform::fs::write(&archive, tarball).map_err(io)?;
     let out = dir.join("extract");
-    std::fs::create_dir(&out).map_err(io)?;
+    crate::platform::fs::create_dir(&out).map_err(io)?;
     let tar = crate::machine::find_executable("tar").ok_or_else(|| {
         MusterError::Unavailable("unpacking the release needs `tar` on PATH".into())
     })?;
@@ -367,13 +371,14 @@ fn extract(dir: &Path, name: &str, tarball: &[u8]) -> Result<Vec<u8>, MusterErro
         .status()
         .map_err(|e| MusterError::Unavailable(format!("cannot run tar: {e}")))?;
     let binary = out.join("muster");
-    let regular = std::fs::symlink_metadata(&binary).is_ok_and(|m| m.file_type().is_file());
+    let regular =
+        crate::platform::fs::symlink_metadata(&binary).is_ok_and(|m| m.file_type().is_file());
     if !status.success() || !regular {
         return Err(MusterError::Operational(format!(
             "{name} does not contain a `muster` executable; nothing was installed"
         )));
     }
-    std::fs::read(&binary).map_err(io)
+    crate::platform::fs::read(&binary).map_err(io)
 }
 
 /// Write `bytes` next to `exe`, check it starts and reports `version`, then
@@ -384,9 +389,9 @@ fn replace(exe: &Path, bytes: &[u8], version: &str) -> Result<(), MusterError> {
         MusterError::Operational(format!("{}: {e}", path.display()))
     };
     let dir = exe.parent().expect("an executable path has a parent");
-    let staged = Staged(dir.join(format!(".muster.update-{}", std::process::id())));
-    let _ = std::fs::remove_file(&staged.0);
-    let mut file = std::fs::OpenOptions::new()
+    let staged = Staged(dir.join(format!(".muster.update-{}", crate::platform::process::id())));
+    let _ = crate::platform::fs::remove_file(&staged.0);
+    let mut file = crate::platform::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&staged.0)
@@ -394,12 +399,12 @@ fn replace(exe: &Path, bytes: &[u8], version: &str) -> Result<(), MusterError> {
     file.write_all(bytes).map_err(|e| io(&staged.0, e))?;
     file.sync_all().map_err(|e| io(&staged.0, e))?;
     drop(file);
-    let mode = std::fs::metadata(exe)
+    let mode = crate::platform::fs::metadata(exe)
         .map_err(|e| io(exe, e))?
         .permissions();
-    std::fs::set_permissions(&staged.0, mode).map_err(|e| io(&staged.0, e))?;
+    crate::platform::fs::set_permissions(&staged.0, mode).map_err(|e| io(&staged.0, e))?;
     smoke_test(&staged.0, version)?;
-    std::fs::rename(&staged.0, exe).map_err(|e| io(exe, e))?;
+    crate::platform::fs::rename(&staged.0, exe).map_err(|e| io(exe, e))?;
     std::mem::forget(staged);
     Ok(())
 }
@@ -409,7 +414,7 @@ struct Staged(PathBuf);
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = crate::platform::fs::remove_file(&self.0);
     }
 }
 
@@ -466,28 +471,38 @@ fn smoke_test(binary: &Path, version: &str) -> Result<(), MusterError> {
 
 /// An exclusive lock on the file now at `exe`. A lock taken on a file that
 /// another update renamed away is dropped and taken again on the new one.
-fn lock_exe(exe: &Path) -> Result<std::fs::File, MusterError> {
+fn lock_exe(exe: &Path) -> Result<crate::platform::fs::File, MusterError> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", exe.display()));
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        let file = std::fs::File::open(exe).map_err(io)?;
+        let file = crate::platform::fs::File::open(exe).map_err(io)?;
         match file.try_lock() {
             Ok(()) => {
                 let locked = file.metadata().map_err(io)?;
-                let now = std::fs::metadata(exe).map_err(io)?;
-                if (locked.dev(), locked.ino()) == (now.dev(), now.ino()) {
+                let now = crate::platform::fs::metadata(exe).map_err(io)?;
+                #[cfg(unix)]
+                let same = (locked.dev(), locked.ino()) == (now.dev(), now.ino());
+                // No inode identity without Unix (the WebAssembly build has no
+                // executable to replace anyway).
+                #[cfg(not(unix))]
+                let same = {
+                    let _ = (&locked, &now);
+                    true
+                };
+                if same {
                     return Ok(file);
                 }
             }
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
+            Err(crate::platform::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {}
+            Err(crate::platform::fs::TryLockError::WouldBlock) => {
                 return Err(MusterError::Operational(format!(
                     "another `muster self update` is replacing {}; try again when it finishes",
                     exe.display()
                 )))
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
+            Err(crate::platform::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -515,17 +530,20 @@ fn record(state_dir: &Path, result: &Result<Value, MusterError>) {
             "error": e.to_string(),
         }),
     };
-    let _ = std::fs::create_dir_all(state_dir);
+    let _ = crate::platform::fs::create_dir_all(state_dir);
     // A per-process name: two updates writing at once never share the file.
-    let pending = state_dir.join(format!("{STATUS_FILE}.{}.partial", std::process::id()));
-    if std::fs::write(&pending, status.to_string()).is_ok() {
-        let _ = std::fs::rename(&pending, state_dir.join(STATUS_FILE));
+    let pending = state_dir.join(format!(
+        "{STATUS_FILE}.{}.partial",
+        crate::platform::process::id()
+    ));
+    if crate::platform::fs::write(&pending, status.to_string()).is_ok() {
+        let _ = crate::platform::fs::rename(&pending, state_dir.join(STATUS_FILE));
     }
 }
 
 /// The last recorded self-update on this machine, or `null`.
 pub fn last(state_dir: &Path) -> Value {
-    std::fs::read(state_dir.join(STATUS_FILE))
+    crate::platform::fs::read(state_dir.join(STATUS_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null)

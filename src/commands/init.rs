@@ -1,10 +1,10 @@
 //! `muster init`: create the config repo, this machine's identity, the offline
 //! recovery key and an empty vault.
 
-use std::fs;
+use crate::platform::fs;
+use crate::platform::process::Command;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use serde_json::{json, Value};
 
@@ -361,13 +361,13 @@ const STATE_ARTIFACTS: &[&str] = &[
 ];
 
 fn ensure_clean_for_init(config_dir: &Path, state_dir: &Path) -> Result<(), MusterError> {
-    if config_dir.join(manifest::FILE_NAME).exists() {
+    if crate::platform::exists(&config_dir.join(manifest::FILE_NAME)) {
         return Err(MusterError::Operational(format!(
             "already initialized: {} exists",
             config_dir.join(manifest::FILE_NAME).display()
         )));
     }
-    if config_dir.join(crate::fleet_state::STATE_FILE).exists() {
+    if crate::platform::exists(&config_dir.join(crate::fleet_state::STATE_FILE)) {
         return Err(MusterError::Operational(format!(
             "already initialized: {} exists",
             config_dir.join(crate::fleet_state::STATE_FILE).display()
@@ -376,7 +376,7 @@ fn ensure_clean_for_init(config_dir: &Path, state_dir: &Path) -> Result<(), Must
     let found: Vec<&str> = STATE_ARTIFACTS
         .iter()
         .copied()
-        .filter(|name| state_dir.join(name).exists())
+        .filter(|name| crate::platform::exists(&state_dir.join(name)))
         .collect();
     if !found.is_empty() {
         return Err(MusterError::Operational(format!(
@@ -397,7 +397,7 @@ fn create_dir(path: &Path) -> Result<(), MusterError> {
 }
 
 fn git_init(dir: &Path) -> Result<(), MusterError> {
-    if dir.join(".git").exists() {
+    if crate::platform::exists(&dir.join(".git")) {
         return Ok(());
     }
     let init = |extra: &[&str]| {
@@ -466,7 +466,8 @@ fn resolve_recovery_key_target(
         }
         return Ok(Some((abs, false)));
     }
-    if !interactive && !crate::adapters::detect_calling_agents(|k| std::env::var(k).ok()).is_empty()
+    if !interactive
+        && !crate::adapters::detect_calling_agents(|k| crate::platform::env::var(k).ok()).is_empty()
     {
         let abs = absolutize(&state_dir.join(RECOVERY_KEY_FILE))?;
         return Ok(Some((abs, true)));
@@ -553,7 +554,7 @@ fn resolve_canonical_path(path: &Path) -> Result<PathBuf, MusterError> {
 }
 
 fn ensure_recovery_key_file_absent(path: &Path) -> Result<(), MusterError> {
-    if path.symlink_metadata().is_ok() {
+    if crate::platform::symlink_metadata(&path).is_ok() {
         return Err(MusterError::Usage(format!(
             "recovery key file already exists: {} (refusing to overwrite)",
             path.display()

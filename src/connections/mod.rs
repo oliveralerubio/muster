@@ -14,6 +14,7 @@
 //! own persistence; the self-hosted implementations are
 //! [`store::FileTokenStore`] and [`VaultApps`].
 
+#[cfg(feature = "native")]
 pub mod loopback;
 pub mod oauth;
 pub mod providers;

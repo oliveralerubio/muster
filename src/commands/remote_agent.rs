@@ -97,12 +97,12 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let mut declared_now = false;
     if !manifest.remote_agents.iter().any(|r| r == id) {
         let path = ctx.config_dir.join(crate::manifest::FILE_NAME);
-        let original = std::fs::read_to_string(&path).ok();
+        let original = crate::platform::fs::read_to_string(&path).ok();
         manifest.remote_agents.push(id.to_owned());
         manifest.save(&ctx.config_dir)?;
         if let Err(e) = crate::trust::commit(ctx, &format!("feat(remote-agent): declare {id}")) {
             if let Some(text) = original {
-                let _ = std::fs::write(&path, text);
+                let _ = crate::platform::fs::write(&path, text);
             }
             return Err(e);
         }

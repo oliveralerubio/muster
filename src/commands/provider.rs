@@ -326,7 +326,8 @@ pub(crate) fn login_commands(
 }
 
 pub(crate) fn logged_in(binary: &std::path::Path, args: &[&str]) -> bool {
-    use std::time::{Duration, Instant};
+    use crate::platform::time::Instant;
+    use std::time::Duration;
     let Ok(mut child) = std::process::Command::new(binary)
         .args(args)
         .stdin(std::process::Stdio::null())

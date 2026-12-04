@@ -339,7 +339,7 @@ fn file_get(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .ok_or_else(|| MusterError::Usage("path is required".into()))?;
     let (dir, _) = skills_dir(ctx, &manifest)?;
     let target = contained_skill_file(&dir, &name, rel)?;
-    let metadata = std::fs::symlink_metadata(&target).map_err(|e| {
+    let metadata = crate::platform::fs::symlink_metadata(&target).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MusterError::Usage(format!("{rel:?} does not exist in skill '{name}'"))
         } else {
@@ -356,7 +356,7 @@ fn file_get(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "file exceeds maximum allowed size of {MAX_SKILL_FILE_BYTES} bytes"
         )));
     }
-    let content = std::fs::read_to_string(&target).map_err(|e| io_error(&target, e))?;
+    let content = crate::platform::fs::read_to_string(&target).map_err(|e| io_error(&target, e))?;
     Ok(json!({ "name": name, "path": rel, "content": content, "size": metadata.len() }))
 }
 
@@ -379,14 +379,14 @@ fn file_set(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let (dir, _) = skills_dir(ctx, &manifest)?;
     let target = contained_skill_file(&dir, &name, rel)?;
     // `symlink_metadata` also sees dangling symlinks, which `exists()` misses.
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+    if let Ok(meta) = crate::platform::fs::symlink_metadata(&target) {
         if meta.file_type().is_symlink() {
             return Err(MusterError::Usage("cannot overwrite symlinks".into()));
         }
     }
     if !ctx.dry_run {
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+            crate::platform::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
         }
         crate::manifest::write_atomic(&target, content.as_bytes())
             .map_err(|e| io_error(&target, e))?;
@@ -436,7 +436,7 @@ fn files_list(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> 
     let name = required_name(params)?;
     let (dir, _) = skills_dir(ctx, &manifest)?;
     let skill_dir = contained(&dir, &name, None)?;
-    if !skill_dir.is_dir() {
+    if !crate::platform::is_dir(&skill_dir) {
         return Err(MusterError::Usage(format!(
             "skill '{name}' does not exist on disk"
         )));
@@ -458,14 +458,14 @@ pub fn contained_skill_file(
     let skill_dir = contained(skills_dir, name, None).map_err(|_| escape())?;
     let target = contained(skills_dir, name, Some(rel)).map_err(|_| escape())?;
 
-    let canonical_root = match skills_dir.canonicalize() {
+    let canonical_root = match crate::platform::canonicalize(&skills_dir) {
         Ok(p) => p,
         // Nothing exists yet, so nothing can be redirected.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(target),
         Err(e) => return Err(io_error(skills_dir, e)),
     };
     // The skill directory itself must be a real directory inside the skills root.
-    match std::fs::symlink_metadata(&skill_dir) {
+    match crate::platform::fs::symlink_metadata(&skill_dir) {
         Ok(meta) if meta.file_type().is_symlink() => return Err(escape()),
         Ok(_) => {
             let canonical_dir = skill_dir
@@ -482,7 +482,7 @@ pub fn contained_skill_file(
     let mut current = skill_dir;
     for component in Path::new(rel).components() {
         current.push(component);
-        match std::fs::symlink_metadata(&current) {
+        match crate::platform::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => return Err(escape()),
             Ok(_) => {}
             // The rest does not exist yet, so it cannot be a symlink.
@@ -601,7 +601,7 @@ fn edit_manifest(
     edit: impl FnOnce(&mut Table) -> Result<(), MusterError>,
 ) -> Result<(), MusterError> {
     let path = ctx.config_dir.join(manifest::FILE_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
+    let text = crate::platform::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
     let invalid = |message: String| MusterError::InvalidConfig {
         message,
         path: Some(path.display().to_string()),
@@ -626,7 +626,7 @@ fn edit_manifest(
     edit(skills)?;
     let out = doc.to_string();
     Manifest::parse(&out, &path.display().to_string())?;
-    std::fs::write(&path, out).map_err(|e| io_error(&path, e))
+    crate::platform::fs::write(&path, out).map_err(|e| io_error(&path, e))
 }
 
 fn add_remote_entry(skills: &mut Table, remote: &SkillRemote) -> Result<(), MusterError> {
@@ -732,7 +732,7 @@ fn skill_view(
 /// Skill directories present in the skills source (non-hidden directories).
 fn disk_skills(dir: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>, MusterError> {
     let mut out = BTreeMap::new();
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::platform::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(io_error(dir, e)),
@@ -947,14 +947,14 @@ impl PreviewTempDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir();
-        let pid = std::process::id();
+        let pid = crate::platform::process::id();
         for _ in 0..32 {
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
+            let nanos = crate::platform::time::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
             let dir = base.join(format!("muster-skill-preview-{pid}-{nanos}-{seq}"));
-            let mut builder = std::fs::DirBuilder::new();
+            let mut builder = crate::platform::fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
@@ -979,7 +979,7 @@ impl PreviewTempDir {
 
 impl Drop for PreviewTempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = crate::platform::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1097,7 +1097,7 @@ fn add_local(
     let (dir, source) = skills_dir(ctx, manifest)?;
     let mut lock = SkillsLock::load(&ctx.config_dir)?;
     let skill_dir = dir.join(&name);
-    if skill_dir.exists() || lock.get(&name).is_some() {
+    if crate::platform::exists(&skill_dir) || lock.get(&name).is_some() {
         return Err(MusterError::Usage(format!("skill '{name}' already exists")));
     }
     let description = params
@@ -1166,7 +1166,7 @@ fn find_in(
     let dirs = crate::commands::effective::skill_roots(config_dir, enabled, &roots, None)?;
     let mut found: BTreeMap<String, Vec<OnDisk>> = BTreeMap::new();
     for (adapter, root) in dirs {
-        let Ok(entries) = std::fs::read_dir(&root) else {
+        let Ok(entries) = crate::platform::fs::read_dir(&root) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -1181,10 +1181,10 @@ fn find_in(
                 continue;
             }
             // Follows a symlink; only one that lands on a directory counts.
-            let Ok(dir) = entry.path().canonicalize() else {
+            let Ok(dir) = crate::platform::canonicalize(&entry.path()) else {
                 continue;
             };
-            if dir.is_dir() {
+            if crate::platform::is_dir(&dir) {
                 found.entry(name).or_default().push(OnDisk { adapter, dir });
             }
         }
@@ -1264,7 +1264,7 @@ fn unmanaged_skills(
                 .iter()
                 .map(|place| {
                     let md = place.dir.join("SKILL.md");
-                    let files = std::fs::read_to_string(&md)
+                    let files = crate::platform::fs::read_to_string(&md)
                         .ok()
                         .filter(|_| md.is_file())
                         .map(|text| BTreeMap::from([("SKILL.md".to_string(), text)]))
@@ -1357,7 +1357,7 @@ fn read_provenance(ctx: &mut Context) -> BTreeMap<String, Provenance> {
     let path = roots
         .base(crate::adapters::Base::Home)
         .join(".agents/.skill-lock.json");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::platform::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
         Err(e) => {
@@ -1499,7 +1499,7 @@ fn prepare_import(
     lock: &SkillsLock,
     screen_secrets: bool,
 ) -> Result<Prepared, MusterError> {
-    if dir.join(name).exists() || lock.get(name).is_some() {
+    if crate::platform::exists(&dir.join(name)) || lock.get(name).is_some() {
         return Err(MusterError::Usage(format!("skill '{name}' already exists")));
     }
     if crate::skills::builtin::is_builtin(name) {
@@ -2142,7 +2142,7 @@ fn add_remote(
             ));
             continue;
         }
-        if dir.join(name).exists() || lock.get(name).is_some() {
+        if crate::platform::exists(&dir.join(name)) || lock.get(name).is_some() {
             return Err(MusterError::Usage(format!(
                 "skill '{name}' already exists in the config repo; remove it first or narrow --include"
             )));
@@ -2649,7 +2649,7 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let skill_dir = dir.join(&name);
     let mut lock = SkillsLock::load(&ctx.config_dir)?;
     let entry = lock.get(&name).cloned();
-    if entry.is_none() && !skill_dir.exists() {
+    if entry.is_none() && !crate::platform::exists(&skill_dir) {
         return Err(MusterError::Usage(format!("skill '{name}' does not exist")));
     }
     let origin = entry
@@ -2703,8 +2703,8 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     if ctx.dry_run {
         return Ok(result);
     }
-    if skill_dir.exists() {
-        std::fs::remove_dir_all(&skill_dir).map_err(|e| io_error(&skill_dir, e))?;
+    if crate::platform::exists(&skill_dir) {
+        crate::platform::fs::remove_dir_all(&skill_dir).map_err(|e| io_error(&skill_dir, e))?;
     }
     if lock.remove(&name).is_some() {
         lock.save(&ctx.config_dir)?;

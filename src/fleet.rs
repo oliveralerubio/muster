@@ -1,6 +1,6 @@
 //! Machine enrollment requests: files under `<config_dir>/enroll/<name>.toml`.
 
-use std::fs;
+use crate::platform::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -217,7 +217,7 @@ impl EnrollmentRequest {
 
     pub fn remove(config_dir: &Path, name: &str) -> Result<(), MusterError> {
         let path = Self::file_path(config_dir, name);
-        if path.exists() {
+        if crate::platform::exists(&path) {
             fs::remove_file(&path)
                 .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
         }

@@ -1,0 +1,30 @@
+[package]
+name = "muster-wasm"
+version = "0.2.0"
+edition = "2021"
+description = "Muster's engine, vault and fleet commands compiled to WebAssembly, over an in-memory filesystem and git"
+license = "Apache-2.0"
+repository = "https://github.com/oliveralerubio/muster"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# WebAssembly only: on other targets this crate is empty, so `cargo check
+# --workspace` never builds Muster without its `native` feature for an OS
+# (the Unix code paths there expect the real `std::fs`).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+muster = { path = "../..", default-features = false, features = ["wasm"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+
+[features]
+default = ["all-commands"]
+# Link every Muster command so `Fleet.run` accepts any of them. Without it
+# only the demo's commands are linked (smaller module).
+all-commands = []
+
+[package.metadata.wasm-pack.profile.release]
+# Size passes are run explicitly (see tests/wasm/size.sh) so each variant is measured.
+wasm-opt = false

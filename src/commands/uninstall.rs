@@ -39,14 +39,14 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         .unwrap_or_default();
 
     let state_dir = ctx.state_dir.clone();
-    let state_exists = state_dir.symlink_metadata().is_ok();
+    let state_exists = crate::platform::symlink_metadata(&state_dir).is_ok();
     if state_exists {
         ensure_muster_state_dir(&state_dir)?;
     }
 
     let units = crate::commands::schedule::remove_units(ctx)?;
     let recovery_key = state_dir.join(RECOVERY_KEY_FILE);
-    let recovery_key_present = recovery_key.symlink_metadata().is_ok();
+    let recovery_key_present = crate::platform::symlink_metadata(&recovery_key).is_ok();
     if state_exists && !ctx.dry_run {
         if recovery_key_present {
             remove_state_except_recovery_key(&state_dir)?;
@@ -94,7 +94,7 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
 /// `muster` directory (a misconfigured XDG path must never wipe `$HOME`).
 fn remove_state(dir: &Path) -> Result<(), MusterError> {
     ensure_muster_state_dir(dir)?;
-    std::fs::remove_dir_all(dir)
+    crate::platform::fs::remove_dir_all(dir)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", dir.display())))
 }
 
@@ -102,7 +102,7 @@ fn remove_state(dir: &Path) -> Result<(), MusterError> {
 /// break-glass key is never silently lost on uninstall.
 fn remove_state_except_recovery_key(dir: &Path) -> Result<(), MusterError> {
     ensure_muster_state_dir(dir)?;
-    let entries = std::fs::read_dir(dir)
+    let entries = crate::platform::fs::read_dir(dir)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", dir.display())))?;
     for entry in entries {
         let entry =
@@ -115,9 +115,9 @@ fn remove_state_except_recovery_key(dir: &Path) -> Result<(), MusterError> {
             .file_type()
             .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
         let res = if file_type.is_dir() {
-            std::fs::remove_dir_all(&path)
+            crate::platform::fs::remove_dir_all(&path)
         } else {
-            std::fs::remove_file(&path)
+            crate::platform::fs::remove_file(&path)
         };
         res.map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
     }
@@ -131,7 +131,7 @@ fn ensure_muster_state_dir(dir: &Path) -> Result<(), MusterError> {
             dir.display()
         )));
     }
-    if std::fs::symlink_metadata(dir)
+    if crate::platform::fs::symlink_metadata(dir)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", dir.display())))?
         .file_type()
         .is_symlink()

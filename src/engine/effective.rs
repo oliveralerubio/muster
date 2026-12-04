@@ -533,7 +533,7 @@ fn instructions(
         .rev()
         .find(|l| l.agents.instructions.is_some())
         .or_else(|| layers.first());
-    let bytes = match std::fs::read(&path) {
+    let bytes = match crate::platform::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(_) => return Ok(Vec::new()),
     };
@@ -554,7 +554,9 @@ fn instructions(
         }
         let mut current = Current::new();
         for file in adapter.files {
-            if let Ok(content) = std::fs::read_to_string(locate_file(&roots, file, project)) {
+            if let Ok(content) =
+                crate::platform::fs::read_to_string(locate_file(&roots, file, project))
+            {
                 current.insert(file.path, content);
             }
         }
@@ -626,7 +628,7 @@ fn mcp(
         Vec::new()
     };
     let mut items = Vec::new();
-    let config_dir = std::path::absolute(inputs.config_dir)
+    let config_dir = crate::platform::absolute(inputs.config_dir)
         .map_err(|e| MusterError::Operational(format!("resolve config path: {e}")))?;
     let builtin_name = super::BUILTIN_MCP_NAME;
     let builtin = (register_builtin_mcp
@@ -682,7 +684,9 @@ fn mcp(
             let desired = empty.desired_with_mcp(&config_dir, &mcp);
             let mut current = Current::new();
             for file in adapter.files {
-                if let Ok(content) = std::fs::read_to_string(locate_file(roots, file, project)) {
+                if let Ok(content) =
+                    crate::platform::fs::read_to_string(locate_file(roots, file, project))
+                {
                     current.insert(
                         file.path,
                         scrub_mcp_secrets(&content, name, &env_secrets, &header_secrets),
@@ -778,7 +782,7 @@ fn subagents(
     let Some(dir) = merged.subagents_path()? else {
         return Ok(items);
     };
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
+    let mut entries: Vec<_> = crate::platform::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -792,7 +796,7 @@ fn subagents(
         let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(source) = std::fs::read_to_string(&path) else {
+        let Ok(source) = crate::platform::fs::read_to_string(&path) else {
             continue;
         };
         let Some(rest) = source.strip_prefix("---\n") else {
@@ -842,7 +846,7 @@ fn subagents(
             let rendered = adapter.render(&desired, &Current::new())?;
             if let Some(file) = rendered.tree.first() {
                 let path = locate_tree(&roots, file, project);
-                let state = match std::fs::read_to_string(path) {
+                let state = match crate::platform::fs::read_to_string(path) {
                     Err(_) => State::Missing,
                     Ok(current) if current == file.contents => State::InSync,
                     Ok(_) => State::Drifted,
@@ -894,7 +898,12 @@ fn skills(
         let mut names: Vec<_> = merged
             .skills_path()?
             .into_iter()
-            .flat_map(|dir| std::fs::read_dir(dir).into_iter().flatten().flatten())
+            .flat_map(|dir| {
+                crate::platform::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
             .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
@@ -959,12 +968,13 @@ fn skills(
                         // Toggles remove the skill from this adapter, so its
                         // absence on disk is the desired state, not drift.
                         State::Disabled
-                    } else if paths.is_empty() || paths.iter().any(|(p, _)| !p.exists()) {
-                        State::Missing
-                    } else if paths
-                        .iter()
-                        .any(|(p, c)| std::fs::read_to_string(p).ok().as_ref() != Some(*c))
+                    } else if paths.is_empty()
+                        || paths.iter().any(|(p, _)| !crate::platform::exists(&p))
                     {
+                        State::Missing
+                    } else if paths.iter().any(|(p, c)| {
+                        crate::platform::fs::read_to_string(p).ok().as_ref() != Some(*c)
+                    }) {
                         State::Drifted
                     } else {
                         State::Installed
@@ -995,7 +1005,7 @@ fn skills(
     let extra_on_disk: BTreeMap<_, Vec<_>> = skill_dirs
         .into_iter()
         .map(|(id, dir)| {
-            let mut extra: Vec<_> = std::fs::read_dir(dir)
+            let mut extra: Vec<_> = crate::platform::fs::read_dir(dir)
                 .into_iter()
                 .flatten()
                 .flatten()

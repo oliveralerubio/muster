@@ -71,7 +71,7 @@ fn write_event(
     let path = state_dir.join(FILE);
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", path.display()));
     crate::lock::create_private_dir(state_dir)?;
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = crate::platform::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -82,7 +82,7 @@ fn write_event(
 /// Recorded events, oldest first. A missing file means no events.
 pub fn events(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
     let path = state_dir.join(FILE);
-    let text = match std::fs::read_to_string(&path) {
+    let text = match crate::platform::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(MusterError::Operational(format!("{}: {e}", path.display()))),

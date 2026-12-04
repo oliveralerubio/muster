@@ -173,6 +173,7 @@ pub fn authorization_request(
     })
 }
 
+#[cfg(feature = "native")]
 fn agent() -> ureq::Agent {
     ureq::config::Config::builder()
         .max_redirects(0)
@@ -225,6 +226,7 @@ impl<'a> TokenRequest<'a> {
         self.field(name, value)
     }
 
+    #[cfg(feature = "native")]
     fn send(
         self,
         result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
@@ -240,6 +242,12 @@ impl<'a> TokenRequest<'a> {
     fn field(mut self, name: &'static str, value: &str) -> Self {
         self.fields.push((name, Zeroizing::new(value.to_owned())));
         self
+    }
+
+    /// Without the `native` feature there is no HTTP client.
+    #[cfg(not(feature = "native"))]
+    fn post(self, _url: &str) -> Result<Answer, OAuthError> {
+        Err(offline(self.spec))
     }
 
     /// The `Authorization: Basic` value. Its encoded client id and secret
@@ -262,6 +270,7 @@ impl<'a> TokenRequest<'a> {
     }
 
     /// POST to `url` and return the provider's answer.
+    #[cfg(feature = "native")]
     fn post(mut self, url: &str) -> Result<Answer, OAuthError> {
         let basic = self.spec.client_auth == ClientAuth::Basic;
         if !basic {
@@ -298,6 +307,28 @@ impl<'a> TokenRequest<'a> {
     }
 }
 
+#[cfg(not(feature = "native"))]
+fn offline(spec: &ProviderSpec) -> OAuthError {
+    OAuthError::Transport(format!(
+        "cannot reach {}: this build has no network access",
+        spec.display_name
+    ))
+}
+
+/// Without the `native` feature there is no HTTP client.
+#[cfg(not(feature = "native"))]
+pub fn revoke(
+    spec: &ProviderSpec,
+    _app: &OAuthApp,
+    _record: &TokenRecord,
+) -> Result<bool, OAuthError> {
+    match (&spec.revocation_url, &spec.revocation) {
+        (None, _) | (_, Revocation::None) => Ok(false),
+        _ => Err(offline(spec)),
+    }
+}
+
+#[cfg(feature = "native")]
 fn read_response(
     spec: &ProviderSpec,
     result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
@@ -443,6 +474,7 @@ pub fn refresh(
 
 /// Revoke the grant behind `record` at the provider. `Ok(false)`: the
 /// provider has no revocation endpoint.
+#[cfg(feature = "native")]
 pub fn revoke(
     spec: &ProviderSpec,
     app: &OAuthApp,

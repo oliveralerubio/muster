@@ -177,7 +177,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             // If the sidecar was tampered to drop the target, restore it to the authentic
             // ciphertext recipients so read_verified_readers validates the authentic state.
             let meta_path = shadow.join("vault").join(format!("{group}.meta.json"));
-            if let Ok(text) = std::fs::read_to_string(&meta_path) {
+            if let Ok(text) = crate::platform::fs::read_to_string(&meta_path) {
                 if let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(&text) {
                     let sidecar_recs: std::collections::BTreeSet<_> = meta["recipients"]
                         .as_array()

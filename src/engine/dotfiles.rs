@@ -68,7 +68,7 @@ pub fn is_relative_inside(path: &str) -> bool {
 
 /// Effective mode of an existing dotfile and the permissions sync will write.
 pub(super) struct Mode {
-    pub(super) permissions: std::fs::Permissions,
+    pub(super) permissions: crate::platform::fs::Permissions,
     pub(super) changed: bool,
     added_execute: u32,
 }
@@ -82,7 +82,7 @@ impl Mode {
     ) -> Result<Option<Self>, MusterError> {
         use std::os::unix::fs::PermissionsExt;
 
-        let current = match std::fs::metadata(path) {
+        let current = match crate::platform::fs::metadata(path) {
             Ok(metadata) => metadata.permissions().mode() & 0o7777,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(super::io_error(path, e)),
@@ -91,7 +91,7 @@ impl Mode {
         let retained = if private { current & 0o600 } else { current };
         let desired = retained | execute;
         Ok(Some(Self {
-            permissions: std::fs::Permissions::from_mode(desired),
+            permissions: crate::platform::fs::Permissions::from_mode(desired),
             changed: desired != current,
             added_execute: execute & !current,
         }))

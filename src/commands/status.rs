@@ -73,7 +73,7 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     }
 
     let team = crate::team::drift(&ctx.config_dir, &manifest);
-    let sync = match std::fs::read(ctx.state_dir.join("sync-status.json")) {
+    let sync = match crate::platform::fs::read(ctx.state_dir.join("sync-status.json")) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .map_err(|e| MusterError::Operational(format!("invalid sync status: {e}")))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,

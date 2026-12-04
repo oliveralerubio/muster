@@ -199,7 +199,7 @@ fn set(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             ))
         }
         (Some(path), None) => {
-            let text = std::fs::read_to_string(path)
+            let text = crate::platform::fs::read_to_string(path)
                 .map_err(|e| MusterError::Usage(format!("cannot read {path}: {e}")))?;
             (text, Some(path.to_owned()))
         }

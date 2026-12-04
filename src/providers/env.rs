@@ -22,7 +22,7 @@ impl Provider for Env {
 
     fn locate(&mut self, reference: &SecretRef) -> Result<bool, MusterError> {
         let var = &reference.segments()[0];
-        if std::env::var_os(var).is_none() {
+        if crate::platform::env::var_os(var).is_none() {
             return Err(ProviderError::new(
                 ProviderErrorKind::NotFound,
                 format!("environment variable {var} is not set ({reference})"),
@@ -34,7 +34,7 @@ impl Provider for Env {
 
     fn resolve(&mut self, reference: &SecretRef) -> Result<SecretValue, MusterError> {
         let var = &reference.segments()[0];
-        match std::env::var(var) {
+        match crate::platform::env::var(var) {
             Ok(value) => Ok(SecretValue::new(value)),
             Err(std::env::VarError::NotPresent) => Err(ProviderError::new(
                 ProviderErrorKind::NotFound,

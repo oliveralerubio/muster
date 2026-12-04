@@ -283,13 +283,7 @@ pub fn pull(ctx: &mut Context, link: &CloudLink) -> Result<PullOutcome, MusterEr
     }
 }
 
-/// Whether `revision` is a canonical lowercase 40- or 64-hex Git object ID.
-pub(crate) fn is_canonical_object_id(revision: &str) -> bool {
-    matches!(revision.len(), 40 | 64)
-        && revision
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+pub(crate) use crate::hash::is_canonical_object_id;
 
 fn load_accepted_for_link(link: &CloudLink, dir: &Path) -> Option<String> {
     let bytes = std::fs::read(dir.join("accepted.json")).ok()?;

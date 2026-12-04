@@ -118,11 +118,11 @@ struct Units {
 
 impl Units {
     fn locate() -> Result<Self, MusterError> {
-        let home = std::env::var_os("HOME")
+        let home = crate::platform::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| MusterError::Operational("HOME is not set".into()))?;
-        let config = std::env::var_os("XDG_CONFIG_HOME")
+        let config = crate::platform::env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
@@ -145,13 +145,13 @@ impl Units {
         let launchd = std::iter::once((Backend::Launchd, self.plist.clone()));
         systemd
             .chain(launchd)
-            .filter(|(_, p)| p.is_file())
+            .filter(|(_, p)| crate::platform::is_file(&p))
             .collect()
     }
 }
 
 fn current_exe() -> Result<PathBuf, MusterError> {
-    std::env::current_exe()
+    crate::platform::env::current_exe()
         .map_err(|e| MusterError::Operational(format!("cannot locate the muster binary: {e}")))
 }
 
@@ -173,7 +173,7 @@ fn runs_self_update(text: &str) -> bool {
 /// The scheduled command line: this binary, this config repo, `sync`.
 fn sync_command(ctx: &Context, params: &Params) -> Result<Vec<String>, MusterError> {
     let exe = current_exe()?;
-    let config = std::path::absolute(&ctx.config_dir)
+    let config = crate::platform::absolute(&ctx.config_dir)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", ctx.config_dir.display())))?;
     let mut command = vec![
         exe.display().to_string(),
@@ -332,17 +332,17 @@ fn status(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let backend = installed.first().map(|(b, _)| b.as_str());
     let files: Vec<&PathBuf> = installed.iter().map(|(_, p)| p).collect();
     let pull = installed.iter().any(|(_, path)| {
-        std::fs::read_to_string(path)
+        crate::platform::fs::read_to_string(path)
             .map(|s| s.contains("--pull"))
             .unwrap_or(false)
     });
     let self_update = installed.iter().any(|(_, path)| {
-        std::fs::read_to_string(path)
+        crate::platform::fs::read_to_string(path)
             .map(|s| runs_self_update(&s))
             .unwrap_or(false)
     });
     let interval_minutes = installed.iter().find_map(|(b, path)| {
-        let text = std::fs::read_to_string(path).ok()?;
+        let text = crate::platform::fs::read_to_string(path).ok()?;
         installed_interval(*b, path, &text)
     });
     let result = json!({
@@ -403,7 +403,7 @@ pub fn remove_units(ctx: &mut Context) -> Result<Vec<PathBuf>, MusterError> {
     }
     let mut removed = Vec::new();
     for (_, path) in installed {
-        std::fs::remove_file(&path)
+        crate::platform::fs::remove_file(&path)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
         removed.push(path);
     }
@@ -448,8 +448,9 @@ fn activate(ctx: &mut Context, tool: &str, calls: &[&[&str]]) -> bool {
 
 fn write_file(path: &Path, text: &str) -> Result<(), MusterError> {
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", path.display()));
-    std::fs::create_dir_all(path.parent().expect("unit path has a parent")).map_err(io)?;
-    std::fs::write(path, text).map_err(io)
+    crate::platform::fs::create_dir_all(path.parent().expect("unit path has a parent"))
+        .map_err(io)?;
+    crate::platform::fs::write(path, text).map_err(io)
 }
 
 /// Scheduled runs must use the state directory this shell uses, or their
@@ -457,10 +458,11 @@ fn write_file(path: &Path, text: &str) -> Result<(), MusterError> {
 /// `muster status` never looks. A scheduler does not inherit
 /// `XDG_STATE_HOME`, so a set value is written into the unit.
 fn with_state_env(backend: Backend, unit: String) -> Result<String, MusterError> {
-    let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) else {
+    let Some(state) = crate::platform::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty())
+    else {
         return Ok(unit);
     };
-    let state = std::path::absolute(&state)
+    let state = crate::platform::absolute(&state)
         .map_err(|e| MusterError::Operational(format!("XDG_STATE_HOME: {e}")))?
         .display()
         .to_string();

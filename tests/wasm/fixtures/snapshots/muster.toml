@@ -1,0 +1,26 @@
+version = 1
+
+[agents]
+enabled = ["claude", "codex", "opencode", "antigravity"]
+
+[agents.models]
+claude = "opus"
+codex = "gpt-5.1-codex"
+opencode = "anthropic/claude-sonnet-4"
+
+[agents.permissions]
+allow = ["Bash(ls:*)"]
+deny = ["Read(./.env)"]
+
+[agents.hooks.pre_tool_use]
+matcher = "Bash"
+command = "lint"
+
+[mcp.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_TOKEN = "${GITHUB_TOKEN}" }
+
+[mcp.docs]
+url = "https://mcp.example.com/mcp"
+headers = { X-Team = "core" }

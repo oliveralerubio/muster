@@ -10,8 +10,8 @@
 //!
 //! See `docs/adr/0005-signed-fleet-state.md`.
 
+use crate::platform::fs;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};

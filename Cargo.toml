@@ -1,4 +1,5 @@
 [workspace]
+members = ["crates/muster-wasm"]
 exclude = ["fuzz"]
 resolver = "2"
 
@@ -15,8 +16,8 @@ keywords = ["ai-agents", "claude-code", "mcp", "dotfiles", "secrets"]
 categories = ["command-line-utilities", "config", "development-tools"]
 
 [dependencies]
-clap = { version = "4.5", features = ["color", "env", "error-context", "help", "std", "suggestions", "usage"], default-features = false }
-clap_complete = "4.6"
+clap = { version = "4.5", optional = true, features = ["color", "env", "error-context", "help", "std", "suggestions", "usage"], default-features = false }
+clap_complete = { version = "4.6", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 regex = "1"
 strsim = "0.11"
@@ -24,13 +25,13 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 schemars = "1"
 same-file = "1"
 thiserror = "2"
-ctrlc = "3.4"
+ctrlc = { version = "3.4", optional = true }
 toml = "1.1.8"
 age = { version = "0.12", features = ["armor"] }
 secrecy = "0.10"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 toml_edit = "0.25.17"
-tiny_http = "0.12"
+tiny_http = { version = "0.12", optional = true }
 # SHA-256 of pinned agent CLI artifacts (`agents install`); already in the tree via `age`.
 sha2 = "0.10"
 # Pure-Rust YAML 1.2 parser (no `unsafe-libyaml` dependency) for agent and
@@ -43,10 +44,19 @@ hkdf = "0.12"
 # Invitation proofs (HMAC-SHA256); already in the tree via `age`.
 hmac = "0.12"
 # Invitation QR codes for the terminal and the web panel (no image crate).
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.14", optional = true, default-features = false, features = ["svg"] }
 # Blocking HTTPS client for `muster cloud` (rustls, no OpenSSL).
-ureq = { version = "3.5", default-features = false, features = ["rustls", "json"] }
-snow = "0.9"
+ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls", "json"] }
+snow = { version = "0.9", optional = true }
+
+[features]
+default = ["native"]
+# The command-line program: CLI parsing, git and agent processes, HTTP (Cloud,
+# OAuth, the web panel), signals. Off for the WebAssembly build, which runs the
+# same engine over an in-memory filesystem and git repository.
+native = ["dep:clap", "dep:clap_complete", "dep:ctrlc", "dep:tiny_http", "dep:qrcode", "dep:ureq", "dep:snow"]
+# wasm32-unknown-unknown: randomness and the clock come from JavaScript.
+wasm = ["getrandom/js", "time/wasm-bindgen"]
 
 [dev-dependencies]
 assert_cmd = "2.0"
@@ -58,6 +68,19 @@ tempfile = "3.10"
 # Release binaries carry no debug symbols: smaller downloads.
 [profile.release]
 strip = true
+
+# WebAssembly size profiles (crates/muster-wasm, tests/wasm/size.sh); the
+# native binary keeps `release`.
+[profile.wasm-z]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.wasm-s]
+inherits = "wasm-z"
+opt-level = "s"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

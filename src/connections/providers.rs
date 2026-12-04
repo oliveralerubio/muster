@@ -253,7 +253,7 @@ impl Catalog {
     /// Built-in providers plus `<state_dir>/connections/providers.toml`.
     pub fn load(state_dir: &Path) -> Result<Self, MusterError> {
         let path = state_dir.join(LOCAL_FILE);
-        match std::fs::read_to_string(&path) {
+        match crate::platform::fs::read_to_string(&path) {
             Ok(text) => Self::with_extra_toml(&text).map_err(|e| match e {
                 MusterError::InvalidConfig { message, .. } => MusterError::InvalidConfig {
                     message,

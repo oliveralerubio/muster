@@ -178,7 +178,7 @@ fn install(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
 fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     // Listing works before `muster init`; an existing manifest must still be valid.
-    let manifest = if ctx.config_dir.join(manifest::FILE_NAME).is_file() {
+    let manifest = if crate::platform::is_file(&ctx.config_dir.join(manifest::FILE_NAME)) {
         Some(Manifest::load(&ctx.config_dir)?)
     } else {
         None

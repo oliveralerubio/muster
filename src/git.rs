@@ -1,7 +1,10 @@
 //! Thin wrapper over the `git` binary for the config repo (commit, remote,
 //! push, pull). Git is the spec's only external dependency.
 
+#[cfg(not(feature = "native"))]
+use crate::platform::memgit::Output;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "native")]
 use std::process::{Command, Output};
 
 use crate::errors::MusterError;
@@ -23,7 +26,7 @@ pub enum Pulled {
 const JOIN_BACKUP_REF: &str = "refs/muster/pre-join";
 
 pub fn is_repo(dir: &Path) -> bool {
-    dir.join(".git").exists()
+    crate::platform::exists(&dir.join(".git"))
 }
 
 /// A Git operation the user started in the config repo and has not finished,
@@ -125,20 +128,20 @@ pub fn pending_operation(dir: &Path) -> Result<Option<PendingOperation>, MusterE
     let mut found = None;
     for marker in &OPERATION_MARKERS {
         let path = git_path(dir, marker.0)?;
-        if path.exists() {
+        if crate::platform::exists(&path) {
             found = Some((marker, path));
             break;
         }
     }
     // A stopped rebase records the commit it replays onto.
     let rebase_onto = |state: &Path| {
-        std::fs::read_to_string(state.join("onto"))
+        crate::platform::fs::read_to_string(state.join("onto"))
             .ok()
             .map(|onto| onto.trim().to_owned())
     };
     let pending = match found {
         // `git am` keeps its state in `rebase-apply` too, plus an `applying` file.
-        Some((("rebase-apply", _, _), path)) if path.join("applying").exists() => {
+        Some((("rebase-apply", _, _), path)) if crate::platform::exists(&path.join("applying")) => {
             Some(PendingOperation {
                 operation: Some("a `git am`"),
                 finish: "Finish it with `git am --continue` or cancel it with `git am --abort`",
@@ -246,7 +249,7 @@ pub fn remote_url(dir: &Path) -> Result<String, MusterError> {
 /// branch>`, so the host's configured default branch would silently never
 /// match what the fleet serves.
 pub fn init_repo(dir: &Path) -> Result<(), MusterError> {
-    std::fs::create_dir_all(dir)
+    crate::platform::fs::create_dir_all(dir)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", dir.display())))?;
     if is_repo(dir) {
         return Ok(());
@@ -400,12 +403,12 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
         check(dest, &args)?;
         check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
     } else {
-        if dest.exists() {
-            std::fs::remove_dir_all(dest)
+        if crate::platform::exists(&dest) {
+            crate::platform::fs::remove_dir_all(dest)
                 .map_err(|e| MusterError::Operational(format!("{}: {e}", dest.display())))?;
         }
         let parent = dest.parent().unwrap_or(dest);
-        std::fs::create_dir_all(parent)
+        crate::platform::fs::create_dir_all(parent)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", parent.display())))?;
         let dest_text = dest.to_string_lossy();
         let mut args = SOURCE_TRANSPORT.to_vec();
@@ -433,10 +436,15 @@ pub fn head_commit(dir: &Path) -> Result<String, MusterError> {
 
 /// `git --version`, or `None` when git cannot be run.
 pub fn version() -> Option<String> {
-    let out = Command::new("git").arg("--version").output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    #[cfg(not(feature = "native"))]
+    return Some("git version 2 (in-memory)".into());
+    #[cfg(feature = "native")]
+    {
+        let out = Command::new("git").arg("--version").output().ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
 }
 
 /// Local view of the config repo, without touching the network.
@@ -491,7 +499,9 @@ pub fn opens(dir: &Path) -> bool {
 /// `.git/index.lock` when it exists: a git process holds the index, or one
 /// was killed while holding it.
 pub fn index_lock(dir: &Path) -> Option<PathBuf> {
-    git_path(dir, "index.lock").ok().filter(|p| p.exists())
+    git_path(dir, "index.lock")
+        .ok()
+        .filter(|p| crate::platform::exists(&p))
 }
 
 /// Whether HEAD points at a commit instead of a branch.
@@ -556,7 +566,7 @@ pub fn abort_operation(dir: &Path, pending: &PendingOperation) -> Result<(), Mus
 /// moved to `aside`, a new one is fetched from `url` and the working tree is
 /// kept as uncommitted changes on top of the remote branch.
 pub fn rebuild(dir: &Path, url: &str, aside: &Path) -> Result<(), MusterError> {
-    std::fs::rename(dir.join(".git"), aside)
+    crate::platform::fs::rename(dir.join(".git"), aside)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", aside.display())))?;
     init_repo(dir)?;
     check(dir, &["remote", "add", REMOTE, url])?;
@@ -575,7 +585,7 @@ pub fn rebuild(dir: &Path, url: &str, aside: &Path) -> Result<(), MusterError> {
 /// The `origin` URL read straight from `.git/config`, for a repository git
 /// itself can no longer open.
 pub fn remote_url_from_config(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(".git/config")).ok()?;
+    let text = crate::platform::fs::read_to_string(dir.join(".git/config")).ok()?;
     let mut in_origin = false;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -803,7 +813,7 @@ fn require_remote(dir: &Path) -> Result<(), MusterError> {
 /// that setting: when it (and `GIT_SSH`) is unset and the override is empty,
 /// use plain `ssh`. Call once at startup, before threads exist.
 pub fn repair_empty_ssh_command() {
-    if let Some(value) = empty_ssh_command_override(|key| std::env::var(key).ok()) {
+    if let Some(value) = empty_ssh_command_override(|key| crate::platform::env::var(key).ok()) {
         std::env::set_var("GIT_SSH_COMMAND", value);
     }
 }
@@ -889,6 +899,11 @@ fn quoted_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
+    // The WebAssembly build has no processes: an in-memory git interprets
+    // the same arguments (see `platform::memgit`).
+    #[cfg(not(feature = "native"))]
+    return Ok(crate::platform::memgit::run(dir, args));
+    #[cfg(feature = "native")]
     Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -922,7 +937,7 @@ pub fn restore_after_pull(dir: &Path, previous: Option<&str>) -> Result<(), Must
             let listed = run(dir, &["ls-files", "-z"])?;
             for rel in String::from_utf8_lossy(&listed.stdout).split('\0') {
                 if !rel.is_empty() {
-                    let _ = std::fs::remove_file(dir.join(rel));
+                    let _ = crate::platform::fs::remove_file(dir.join(rel));
                 }
             }
             check(dir, &["update-ref", "-d", "HEAD"])?;
@@ -1016,7 +1031,7 @@ pub fn restore_paths(dir: &Path, commit: &str, paths: &[&str]) -> Result<(), Mus
                     path,
                 ],
             )?;
-        } else if dir.join(path).exists() {
+        } else if crate::platform::exists(&dir.join(path)) {
             let _ = check(dir, &["rm", "-rf", "--quiet", "--ignore-unmatch", path]);
         }
     }

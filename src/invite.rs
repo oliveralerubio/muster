@@ -114,7 +114,8 @@ impl Token {
     }
 
     pub fn link(&self) -> String {
-        let page = std::env::var("MUSTER_INVITE_PAGE").unwrap_or_else(|_| DEFAULT_PAGE.into());
+        let page =
+            crate::platform::env::var("MUSTER_INVITE_PAGE").unwrap_or_else(|_| DEFAULT_PAGE.into());
         format!("{page}#{}", self.encode())
     }
 
@@ -231,7 +232,7 @@ impl Pending {
     }
 
     pub fn remove(state_dir: &Path, id: &str) -> Result<(), MusterError> {
-        match std::fs::remove_file(Self::path(state_dir, id)) {
+        match crate::platform::fs::remove_file(Self::path(state_dir, id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(MusterError::Operational(format!("invitation {id}: {e}"))),
@@ -240,19 +241,19 @@ impl Pending {
 
     /// Unexpired invitations of this machine; expired ones are deleted.
     pub fn all(state_dir: &Path) -> Vec<Self> {
-        let Ok(entries) = std::fs::read_dir(state_dir.join(INVITES_DIR)) else {
+        let Ok(entries) = crate::platform::fs::read_dir(state_dir.join(INVITES_DIR)) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for entry in entries.flatten() {
-            let Ok(bytes) = std::fs::read(entry.path()) else {
+            let Ok(bytes) = crate::platform::fs::read(entry.path()) else {
                 continue;
             };
             let Ok(pending) = serde_json::from_slice::<Self>(&bytes) else {
                 continue;
             };
             if pending.expired() {
-                let _ = std::fs::remove_file(entry.path());
+                let _ = crate::platform::fs::remove_file(entry.path());
             } else {
                 out.push(pending);
             }
@@ -300,6 +301,7 @@ pub fn parse_ttl(text: &str) -> Result<time::Duration, MusterError> {
 /// QR code of `text` for a terminal: two rows per character with half blocks,
 /// dark modules drawn as spaces on a light quiet zone so it scans on dark and
 /// light themes.
+#[cfg(feature = "native")]
 pub fn qr_terminal(text: &str) -> Option<String> {
     let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L).ok()?;
     let width = code.width();
@@ -330,6 +332,7 @@ pub fn qr_terminal(text: &str) -> Option<String> {
 }
 
 /// QR code of `text` as an SVG document (for the web panel).
+#[cfg(feature = "native")]
 pub fn qr_svg(text: &str) -> Option<String> {
     let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L).ok()?;
     Some(
@@ -338,6 +341,13 @@ pub fn qr_svg(text: &str) -> Option<String> {
             .quiet_zone(true)
             .build(),
     )
+}
+
+/// Without the `native` feature there is no QR renderer: the link is shown
+/// as text only.
+#[cfg(not(feature = "native"))]
+pub fn qr_terminal(_text: &str) -> Option<String> {
+    None
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

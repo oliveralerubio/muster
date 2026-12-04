@@ -13,7 +13,7 @@
 //!    transaction (roll forward) or discards an unjournaled one (roll back).
 //!    Nothing for the user to do.
 
-use std::fs;
+use crate::platform::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -103,7 +103,7 @@ impl Txn {
         fs::create_dir_all(&shadow).map_err(|e| io(&shadow, e))?;
         for file in TRACKED_FILES {
             let src = ctx.config_dir.join(file);
-            if src.exists() {
+            if crate::platform::exists(&src) {
                 fs::copy(&src, shadow.join(file)).map_err(|e| io(&src, e))?;
             }
         }
@@ -144,7 +144,7 @@ impl Txn {
 
         let mut staged = Vec::new();
         for file in TRACKED_FILES {
-            if self.shadow.join(file).exists() {
+            if crate::platform::exists(&self.shadow.join(file)) {
                 staged.push(file.to_string());
             }
         }
@@ -168,7 +168,7 @@ impl Txn {
             .collect();
         let delete: Vec<String> = live
             .into_iter()
-            .filter(|rel| !self.shadow.join(rel).exists())
+            .filter(|rel| !crate::platform::exists(&self.shadow.join(rel)))
             .collect();
         let journal = Journal {
             write,
@@ -190,7 +190,7 @@ impl Txn {
 /// between group writes.
 fn injected_failure(written: usize) -> Result<(), MusterError> {
     #[cfg(debug_assertions)]
-    if std::env::var("MUSTER_TEST_REVOCATION_FAIL_AFTER")
+    if crate::platform::env::var("MUSTER_TEST_REVOCATION_FAIL_AFTER")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         == Some(written)
@@ -337,7 +337,7 @@ fn apply(
 
 /// Whether a staged or journaled transaction exists under `state_dir`.
 pub fn pending(state_dir: &Path) -> bool {
-    root(state_dir).exists()
+    crate::platform::exists(&root(state_dir))
 }
 
 /// Finishes a journaled transaction, or discards an unjournaled one. Returns

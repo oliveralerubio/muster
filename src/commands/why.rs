@@ -160,7 +160,7 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 context.project_subagents,
             ),
         };
-        if let Ok(entries) = std::fs::read_dir(base.join(skills)) {
+        if let Ok(entries) = crate::platform::fs::read_dir(base.join(skills)) {
             for e in entries.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
                     let p = e.path().join("SKILL.md");
@@ -176,7 +176,7 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             }
         }
         if let Some(subagents) = subagents {
-            if let Ok(entries) = std::fs::read_dir(base.join(subagents)) {
+            if let Ok(entries) = crate::platform::fs::read_dir(base.join(subagents)) {
                 for e in entries.flatten() {
                     let p = e.path();
                     if matches!(p.extension().and_then(|s| s.to_str()), Some("md" | "toml"))
@@ -209,7 +209,7 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         if !safe_file(&file, &search_roots) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&file) else {
+        let Ok(text) = crate::platform::fs::read_to_string(&file) else {
             continue;
         };
         let mut managed = canonical;
@@ -241,7 +241,7 @@ fn safe_file(path: &Path, roots: &[&Path]) -> bool {
         .find_map(|root| path.strip_prefix(root).ok().map(|rel| (*root, rel)))
     else {
         return path.file_name().is_some_and(|name| !sensitive(name))
-            && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
+            && crate::platform::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
     };
     let mut current = root.to_path_buf();
     for component in relative.components() {
@@ -249,11 +249,12 @@ fn safe_file(path: &Path, roots: &[&Path]) -> bool {
             return false;
         }
         current.push(component);
-        if std::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+        if crate::platform::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink())
+        {
             return false;
         }
     }
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+    crate::platform::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
 fn sensitive(name: &std::ffi::OsStr) -> bool {

@@ -67,7 +67,7 @@ struct Remote<'a> {
 
 impl Remote<'_> {
     fn program(var: &str, default: &str) -> std::ffi::OsString {
-        std::env::var_os(var)
+        crate::platform::env::var_os(var)
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| default.into())
     }
@@ -323,7 +323,7 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 "muster is not installed on '{host}' ({platform}) and this machine is {local}, so the binary cannot be copied. Install muster on {host} (see the install instructions) and retry"
             )));
         }
-        let exe = std::env::current_exe().map_err(|e| {
+        let exe = crate::platform::env::current_exe().map_err(|e| {
             MusterError::Operational(format!("cannot locate the muster binary: {e}"))
         })?;
         remote.run("creating ~/.local/bin", "mkdir -p \"$HOME/.local/bin\"")?;
@@ -799,7 +799,7 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     } else {
         // Machine is not enrolled (may have already been revoked); remove any lingering enrollment
         ctx.confirm(&format!("Remove machine record '{name}'?"))?;
-        let pending = EnrollmentRequest::file_path(&ctx.config_dir, name).exists();
+        let pending = crate::platform::exists(&EnrollmentRequest::file_path(&ctx.config_dir, name));
         if ctx.dry_run {
             return Ok(json!({ "dry_run": true, "removed": name, "pending_request": pending }));
         }
@@ -1024,7 +1024,7 @@ fn sync_one_remote(
 /// remote, or inside a remote hop (`MUSTER_FLEET_HOP=1`).
 pub fn sync_fleet_after_local_sync(ctx: &mut Context) -> Result<Value, MusterError> {
     if ctx.dry_run
-        || std::env::var_os("MUSTER_FLEET_HOP").is_some()
+        || crate::platform::env::var_os("MUSTER_FLEET_HOP").is_some()
         || !crate::git::has_remote(&ctx.config_dir)
     {
         return Ok(Value::Null);

@@ -55,7 +55,7 @@ pub fn target(params: &Params) -> Result<Target, MusterError> {
         None => Ok(Target::Global),
         Some(dir) => {
             let dir = PathBuf::from(dir);
-            let dir = dir.canonicalize().map_err(|e| {
+            let dir = crate::platform::canonicalize(&dir).map_err(|e| {
                 MusterError::Usage(format!("project directory {}: {e}", dir.display()))
             })?;
             Ok(Target::Project(dir))

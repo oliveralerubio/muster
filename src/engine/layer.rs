@@ -152,7 +152,7 @@ pub fn digest(config_dir: &Path, manifest: &Manifest, machine: &str) -> String {
     let instructions = merged
         .instructions_path()
         .ok()
-        .and_then(|(path, _)| std::fs::read_to_string(path).ok());
+        .and_then(|(path, _)| crate::platform::fs::read_to_string(path).ok());
     let mut canonical = serde_json::json!({
         "agents": merged.agents,
         "toggles": merged.toggles,
@@ -204,7 +204,7 @@ pub fn explain(layers: &[Layer]) -> serde_json::Value {
 pub fn project_layers(project: &Path) -> Result<Vec<Layer>, MusterError> {
     let dir = project.join(PROJECT_DIR);
     let path = dir.join(manifest::FILE_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|e| {
+    let text = crate::platform::fs::read_to_string(&path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MusterError::Operational(format!(
                 "no project configuration: {} does not exist",

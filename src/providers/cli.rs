@@ -372,7 +372,7 @@ impl Provider for Cli {
 }
 
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    let path = crate::platform::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(name);
         if is_executable(&candidate) {
@@ -386,7 +386,7 @@ fn is_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        path.is_file()
+        crate::platform::is_file(&path)
             && path
                 .metadata()
                 .map(|m| m.permissions().mode() & 0o111 != 0)
@@ -394,7 +394,7 @@ fn is_executable(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        path.is_file()
+        crate::platform::is_file(&path)
     }
 }
 

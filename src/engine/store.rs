@@ -111,7 +111,7 @@ fn root(state_dir: &Path) -> PathBuf {
 /// Committed generation numbers, ascending.
 pub fn numbers(state_dir: &Path) -> Result<Vec<u64>, MusterError> {
     let dir = root(state_dir);
-    let entries = match std::fs::read_dir(&dir) {
+    let entries = match crate::platform::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(io_error(&dir, e)),
@@ -130,7 +130,8 @@ pub fn summaries(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
     let mut out = Vec::new();
     for n in numbers(state_dir)? {
         let meta_path = root(state_dir).join(n.to_string()).join(META);
-        let text = std::fs::read_to_string(&meta_path).map_err(|e| io_error(&meta_path, e))?;
+        let text =
+            crate::platform::fs::read_to_string(&meta_path).map_err(|e| io_error(&meta_path, e))?;
         let disk: DiskGeneration = serde_json::from_str(&text).map_err(|e| {
             MusterError::Operational(format!("{}: corrupt generation: {e}", meta_path.display()))
         })?;
@@ -157,7 +158,7 @@ pub fn latest(state_dir: &Path) -> Result<Option<(u64, State)>, MusterError> {
 pub fn load(state_dir: &Path, n: u64) -> Result<State, MusterError> {
     let dir = root(state_dir).join(n.to_string());
     let meta_path = dir.join(META);
-    let text = match std::fs::read_to_string(&meta_path) {
+    let text = match crate::platform::fs::read_to_string(&meta_path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(MusterError::Usage(format!("generation {n} does not exist")))
@@ -170,7 +171,8 @@ pub fn load(state_dir: &Path, n: u64) -> Result<State, MusterError> {
     let mut files = BTreeMap::new();
     for (path, r) in disk.files {
         let snap = dir.join(&r.snapshot);
-        let contents = std::fs::read_to_string(&snap).map_err(|e| io_error(&snap, e))?;
+        let contents =
+            crate::platform::fs::read_to_string(&snap).map_err(|e| io_error(&snap, e))?;
         files.insert(
             path,
             Record {
@@ -204,9 +206,12 @@ pub fn begin(state_dir: &Path) -> Result<Pending, MusterError> {
     create_private_dir(state_dir)?;
     create_private_dir(&root)?;
     let number = numbers(state_dir)?.last().map_or(1, |n| n + 1);
-    let dir = root.join(format!("{number}.partial-{}", std::process::id()));
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+    let dir = root.join(format!(
+        "{number}.partial-{}",
+        crate::platform::process::id()
+    ));
+    if crate::platform::exists(&dir) {
+        crate::platform::fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
     }
     Pending::new(state_dir, number, dir)
 }
@@ -275,7 +280,7 @@ impl Pending {
         let text = serde_json::to_string_pretty(&disk).expect("generation serializes");
         write_private(&self.dir.join(META), &text)?;
         let final_dir = root(&self.state_dir).join(self.number.to_string());
-        std::fs::rename(&self.dir, &final_dir).map_err(|e| io_error(&final_dir, e))?;
+        crate::platform::fs::rename(&self.dir, &final_dir).map_err(|e| io_error(&final_dir, e))?;
         Ok(self.number)
     }
 }
@@ -355,7 +360,7 @@ fn listed(map: &BTreeMap<String, Vec<String>>, name: &str, value: &Value) -> boo
 }
 
 fn read_preapproved(path: &Path) -> Preapproved {
-    std::fs::read_to_string(path)
+    crate::platform::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -380,14 +385,15 @@ pub fn add_preapproved(state_dir: &Path, approved: &Approved) -> Result<(), Must
     // the same names (also carried ones), so a superseded definition is not
     // approved anymore.
     let carried_path = state_dir.join(PREAPPROVED_CARRIED);
-    if carried_path.exists() {
+    if crate::platform::exists(&carried_path) {
         let mut carried = read_preapproved(&carried_path);
         carried.mcp.retain(|name, _| !add.mcp.contains_key(name));
         carried
             .hooks
             .retain(|event, _| !add.hooks.contains_key(event));
         if carried.is_empty() {
-            std::fs::remove_file(&carried_path).map_err(|e| io_error(&carried_path, e))?;
+            crate::platform::fs::remove_file(&carried_path)
+                .map_err(|e| io_error(&carried_path, e))?;
         } else {
             write_preapproved(state_dir, &carried_path, &carried)?;
         }
@@ -413,7 +419,7 @@ pub fn approvals_to_carry(state_dir: &Path) -> Result<Preapproved, MusterError> 
 pub fn prune_preapproved(state_dir: &Path, applied: &Approved) -> Result<(), MusterError> {
     for file in [PREAPPROVED, PREAPPROVED_CARRIED] {
         let path = state_dir.join(file);
-        if !path.exists() {
+        if !crate::platform::exists(&path) {
             continue;
         }
         let mut current = read_preapproved(&path);
@@ -424,7 +430,7 @@ pub fn prune_preapproved(state_dir: &Path, applied: &Approved) -> Result<(), Mus
             .hooks
             .retain(|event, _| !applied.hooks.contains_key(event));
         if current.is_empty() {
-            std::fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
+            crate::platform::fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
         } else {
             write_preapproved(state_dir, &path, &current)?;
         }
@@ -438,27 +444,30 @@ fn write_preapproved(
     approved: &Preapproved,
 ) -> Result<(), MusterError> {
     create_private_dir(state_dir)?;
-    let partial = path.with_extension(format!("partial-{}", std::process::id()));
+    let partial = path.with_extension(format!("partial-{}", crate::platform::process::id()));
     write_private(
         &partial,
         &serde_json::to_string_pretty(approved).expect("approvals serialize"),
     )?;
-    std::fs::rename(&partial, path).map_err(|e| io_error(path, e))
+    crate::platform::fs::rename(&partial, path).map_err(|e| io_error(path, e))
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), MusterError> {
-    std::fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
+    crate::platform::fs::create_dir_all(dir).map_err(|e| io_error(dir, e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| io_error(dir, e))?;
+        crate::platform::fs::set_permissions(
+            dir,
+            crate::platform::fs::Permissions::from_mode(0o700),
+        )
+        .map_err(|e| io_error(dir, e))?;
     }
     Ok(())
 }
 
 fn write_private(path: &Path, contents: &str) -> Result<(), MusterError> {
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = crate::platform::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -466,7 +475,7 @@ fn write_private(path: &Path, contents: &str) -> Result<(), MusterError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        file.set_permissions(crate::platform::fs::Permissions::from_mode(0o600))
             .map_err(|e| io_error(path, e))?;
     }
     file.write_all(contents.as_bytes())

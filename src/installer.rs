@@ -83,8 +83,7 @@ impl Lock {
     /// An absent lock is valid when planning configuration-only syncs.
     pub fn load_or_default(config_dir: &Path) -> Result<Self, MusterError> {
         let path = config_dir.join(LOCK_FILE);
-        if path
-            .try_exists()
+        if crate::platform::try_exists(&path)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?
         {
             Self::load(config_dir)
@@ -95,7 +94,7 @@ impl Lock {
 
     pub fn load(config_dir: &Path) -> Result<Self, MusterError> {
         let path = config_dir.join(LOCK_FILE);
-        let text = std::fs::read_to_string(&path).map_err(|e| {
+        let text = crate::platform::fs::read_to_string(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 MusterError::Operational(format!(
                     "no {LOCK_FILE} in {}: pin agent versions there first",
@@ -300,7 +299,7 @@ pub fn default_bin<'a>(agent: &'a str, pin: &'a Pin) -> &'a str {
 
 /// Shared destination for pinned agent executables.
 pub fn bin_dir() -> Result<PathBuf, MusterError> {
-    std::env::var_os("HOME")
+    crate::platform::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".local/bin"))
         .ok_or_else(|| MusterError::Operational("HOME is not set".into()))
@@ -316,7 +315,7 @@ pub fn installed_version(
     let binary = default_bin(agent, pin);
     crate::machine::validate_name(binary)?;
     let local = bin_dir.join(binary);
-    let executable = if local.is_file() {
+    let executable = if crate::platform::is_file(&local) {
         Some(local)
     } else {
         crate::machine::find_executable(binary)
@@ -342,7 +341,7 @@ pub fn installed_version(
     }
     let artifact = pin.resolve_artifact(&crate::machine::platform());
     Ok(artifact.and_then(|artifact| {
-        std::fs::read(path)
+        crate::platform::fs::read(path)
             .ok()
             .filter(|bytes| sha256_hex(bytes).eq_ignore_ascii_case(&artifact.sha256))
             .map(|_| pin.version.clone())
@@ -370,7 +369,7 @@ fn fetch(url: &str) -> Result<Vec<u8>, MusterError> {
 pub(crate) fn fetch_with(url: &str, policy: FetchPolicy) -> Result<Vec<u8>, MusterError> {
     const MAX_BYTES: u64 = 512 * 1024 * 1024;
     if let Some(path) = url.strip_prefix("file://") {
-        let file = std::fs::File::open(path)
+        let file = crate::platform::fs::File::open(path)
             .map_err(|e| MusterError::Operational(format!("cannot read {url}: {e}")))?;
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1)
@@ -460,21 +459,25 @@ pub(crate) fn fetch_with(url: &str, policy: FetchPolicy) -> Result<Vec<u8>, Must
 fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), MusterError> {
     let io = |e: std::io::Error| MusterError::Operational(format!("{}: {e}", path.display()));
     let dir = path.parent().expect("bin path has a parent");
-    std::fs::create_dir_all(dir).map_err(io)?;
+    crate::platform::fs::create_dir_all(dir).map_err(io)?;
     let tmp = dir.join(format!(
         ".{}.muster-{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("agent"),
-        std::process::id()
+        crate::platform::process::id()
     ));
-    let mut file = std::fs::File::create(&tmp).map_err(io)?;
+    let mut file = crate::platform::fs::File::create(&tmp).map_err(io)?;
     file.write_all(bytes).map_err(io)?;
     file.sync_all().map_err(io)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(io)?;
+        crate::platform::fs::set_permissions(
+            &tmp,
+            crate::platform::fs::Permissions::from_mode(0o755),
+        )
+        .map_err(io)?;
     }
-    std::fs::rename(&tmp, path).map_err(io)
+    crate::platform::fs::rename(&tmp, path).map_err(io)
 }
 
 #[cfg(test)]

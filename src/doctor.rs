@@ -622,7 +622,7 @@ impl Repair {
                         path.display()
                     )));
                 }
-                std::fs::remove_file(path).map_err(|e| io(path, e))
+                crate::platform::fs::remove_file(path).map_err(|e| io(path, e))
             }
             Self::AbortGitOperation { pending } => {
                 let files: Vec<PathBuf> = pending.unmerged.iter().map(|p| config.join(p)).collect();
@@ -680,7 +680,7 @@ impl Repair {
             }
             Self::LinkAgent { from, to } => {
                 if let Some(dir) = to.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+                    crate::platform::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
                 }
                 symlink(from, to)
             }
@@ -737,7 +737,7 @@ fn examine(ctx: &mut Context) -> Checkup {
     let held = ctx.governance_pending || ctx.fleet_state_invalid;
     let mut repairs = Vec::new();
     let git_ok = git::version().is_some();
-    let initialized = ctx.config_dir.join(manifest::FILE_NAME).is_file();
+    let initialized = crate::platform::is_file(&ctx.config_dir.join(manifest::FILE_NAME));
     let (config, manifest) = check_config(ctx, initialized, git_ok, &mut repairs);
 
     let mut checks = vec![
@@ -852,7 +852,7 @@ fn backup_dir(ctx: &Context) -> Result<PathBuf, MusterError> {
     let mut current = RUN_BACKUPS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(dir) = current
         .as_ref()
-        .filter(|d| d.starts_with(backups_root(ctx)) && d.is_dir())
+        .filter(|d| d.starts_with(backups_root(ctx)) && crate::platform::is_dir(&d))
     {
         return Ok(dir.clone());
     }
@@ -876,7 +876,7 @@ fn new_backup_dir(ctx: &Context) -> Result<PathBuf, MusterError> {
     // Unique per run, even for two runs in the same second.
     let mut dir = backups_root(ctx).join(&stamp);
     let mut n = 1;
-    while dir.exists() {
+    while crate::platform::exists(&dir) {
         n += 1;
         dir = backups_root(ctx).join(format!("{stamp}-{n}"));
     }
@@ -894,13 +894,13 @@ fn backup(ctx: &Context, files: &[PathBuf], take: bool) -> Result<(), MusterErro
 fn backup_to(ctx: &Context, files: &[PathBuf], take: bool, root: &str) -> Result<(), MusterError> {
     let existing: Vec<&PathBuf> = files
         .iter()
-        .filter(|f| f.symlink_metadata().is_ok())
+        .filter(|f| crate::platform::symlink_metadata(f).is_ok())
         .collect();
     if existing.is_empty() {
         return Ok(());
     }
     let dir = backup_dir(ctx)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::platform::env::var_os("HOME").map(PathBuf::from);
     for file in existing {
         let rel = file
             .strip_prefix(&ctx.config_dir)
@@ -912,32 +912,30 @@ fn backup_to(ctx: &Context, files: &[PathBuf], take: bool, root: &str) -> Result
             .unwrap_or_else(|_| file.strip_prefix("/").unwrap_or(file).to_path_buf());
         let target = dir.join(rel);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+            crate::platform::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
         }
         // The first copy taken in a run is the user's: keep it.
-        if target.symlink_metadata().is_ok() && !take {
+        if crate::platform::symlink_metadata(&target).is_ok() && !take {
             continue;
         }
-        if file
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
+        if crate::platform::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink())
             && !take
         {
-            let link = std::fs::read_link(file).map_err(|e| io(file, e))?;
+            let link = crate::platform::fs::read_link(file).map_err(|e| io(file, e))?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(&link, &target).map_err(|e| io(&target, e))?;
             #[cfg(not(unix))]
-            std::fs::write(&target, link.to_string_lossy().as_bytes())
+            crate::platform::fs::write(&target, link.to_string_lossy().as_bytes())
                 .map_err(|e| io(&target, e))?;
             continue;
         }
         if take {
-            if std::fs::rename(file, &target).is_err() {
-                std::fs::copy(file, &target).map_err(|e| io(file, e))?;
-                std::fs::remove_file(file).map_err(|e| io(file, e))?;
+            if crate::platform::fs::rename(file, &target).is_err() {
+                crate::platform::fs::copy(file, &target).map_err(|e| io(file, e))?;
+                crate::platform::fs::remove_file(file).map_err(|e| io(file, e))?;
             }
         } else {
-            std::fs::copy(file, &target).map_err(|e| io(file, e))?;
+            crate::platform::fs::copy(file, &target).map_err(|e| io(file, e))?;
         }
     }
     Ok(())
@@ -946,7 +944,8 @@ fn backup_to(ctx: &Context, files: &[PathBuf], take: bool, root: &str) -> Result
 #[cfg(unix)]
 fn chmod(path: &Path, mode: u32) -> Result<(), MusterError> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| io(path, e))
+    crate::platform::fs::set_permissions(path, crate::platform::fs::Permissions::from_mode(mode))
+        .map_err(|e| io(path, e))
 }
 
 #[cfg(not(unix))]
@@ -961,14 +960,16 @@ fn symlink(from: &Path, to: &Path) -> Result<(), MusterError> {
 
 #[cfg(not(unix))]
 fn symlink(from: &Path, to: &Path) -> Result<(), MusterError> {
-    std::fs::copy(from, to).map(|_| ()).map_err(|e| io(to, e))
+    crate::platform::fs::copy(from, to)
+        .map(|_| ())
+        .map_err(|e| io(to, e))
 }
 
 /// Replace `id` in `[agents] enabled` with `add` (or drop it), keeping the
 /// rest of muster.toml (comments and order) as it is.
 fn edit_enabled(config_dir: &Path, id: &str, add: Option<&str>) -> Result<(), MusterError> {
     let path = config_dir.join(manifest::FILE_NAME);
-    let text = std::fs::read_to_string(&path).map_err(|e| io(&path, e))?;
+    let text = crate::platform::fs::read_to_string(&path).map_err(|e| io(&path, e))?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| MusterError::InvalidConfig {
         message: format!("{e}"),
         path: Some(path.display().to_string()),
@@ -1058,7 +1059,9 @@ fn restore_signed(ctx: &mut Context) -> Result<(Vec<Value>, bool), MusterError> 
     }
     // Taken after every git command that may refresh the index.
     let index = git::index_file(&config);
-    let saved_index = index.as_ref().and_then(|i| std::fs::read(i).ok());
+    let saved_index = index
+        .as_ref()
+        .and_then(|i| crate::platform::fs::read(i).ok());
     let mut restored = false;
     // Files the signature does not know (a half-written vault group) are
     // set aside in every attempt.
@@ -1071,17 +1074,22 @@ fn restore_signed(ctx: &mut Context) -> Result<(Vec<Value>, bool), MusterError> 
         let rel: Vec<String> = tracked.iter().chain(&strays).cloned().collect();
         let saved: Vec<(PathBuf, Option<Vec<u8>>)> = rel
             .iter()
-            .map(|r| (config.join(r), std::fs::read(config.join(r)).ok()))
+            .map(|r| {
+                (
+                    config.join(r),
+                    crate::platform::fs::read(config.join(r)).ok(),
+                )
+            })
             .collect();
         let tracked_refs: Vec<&str> = tracked.iter().map(String::as_str).collect();
         let undo = || {
             if let (Some(index), Some(bytes)) = (&index, &saved_index) {
-                let _ = std::fs::write(index, bytes);
+                let _ = crate::platform::fs::write(index, bytes);
             }
             undo(&saved);
         };
         for stray in &strays {
-            let _ = std::fs::remove_file(config.join(stray));
+            let _ = crate::platform::fs::remove_file(config.join(stray));
         }
         if git::restore_paths(&config, &commit, &tracked_refs).is_err() {
             undo();
@@ -1116,7 +1124,7 @@ fn restore_signed(ctx: &mut Context) -> Result<(Vec<Value>, bool), MusterError> 
 
 /// A lock older than 30 seconds with no git process running in the repo.
 fn lock_is_stale(lock: &Path, config: &Path) -> bool {
-    std::fs::metadata(lock)
+    crate::platform::fs::metadata(lock)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
@@ -1128,16 +1136,18 @@ fn lock_is_stale(lock: &Path, config: &Path) -> bool {
 /// (`git -C` changes into it). Read from /proc; where there is none the age
 /// of the lock and the confirmation decide.
 fn git_running_in(dir: &Path) -> bool {
-    let Ok(dir) = dir.canonicalize() else {
+    let Ok(dir) = crate::platform::canonicalize(&dir) else {
         return false;
     };
-    let Ok(procs) = std::fs::read_dir("/proc") else {
+    let Ok(procs) = crate::platform::fs::read_dir("/proc") else {
         return false;
     };
     procs.flatten().any(|entry| {
         let proc = entry.path();
-        std::fs::read_to_string(proc.join("comm")).is_ok_and(|comm| comm.starts_with("git"))
-            && std::fs::read_link(proc.join("cwd")).is_ok_and(|cwd| cwd.starts_with(&dir))
+        crate::platform::fs::read_to_string(proc.join("comm"))
+            .is_ok_and(|comm| comm.starts_with("git"))
+            && crate::platform::fs::read_link(proc.join("cwd"))
+                .is_ok_and(|cwd| cwd.starts_with(&dir))
     })
 }
 
@@ -1147,12 +1157,12 @@ fn undo(saved: &[(PathBuf, Option<Vec<u8>>)]) {
         match bytes {
             Some(bytes) => {
                 if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    let _ = crate::platform::fs::create_dir_all(parent);
                 }
-                let _ = std::fs::write(path, bytes);
+                let _ = crate::platform::fs::write(path, bytes);
             }
             None => {
-                let _ = std::fs::remove_file(path);
+                let _ = crate::platform::fs::remove_file(path);
             }
         }
     }
@@ -1170,7 +1180,7 @@ fn backup_git_changes(ctx: &Context, paths: &[&str]) -> Result<(), MusterError> 
         if let Some(bytes) = git::staged_only(config, rel) {
             let target = backup_dir(ctx)?.join("staged").join(rel);
             if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+                crate::platform::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
             }
             write_new(&target, &bytes)?;
         }
@@ -1182,7 +1192,7 @@ fn backup_git_changes(ctx: &Context, paths: &[&str]) -> Result<(), MusterError> 
 /// a link already in its place is never followed.
 fn write_new(target: &Path, bytes: &[u8]) -> Result<(), MusterError> {
     use std::io::Write;
-    match std::fs::OpenOptions::new()
+    match crate::platform::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)
@@ -1196,7 +1206,7 @@ fn write_new(target: &Path, bytes: &[u8]) -> Result<(), MusterError> {
 /// The newest commit (among the last 50 touching `rel`) whose copy of `rel`
 /// passes `valid` and differs from what is on disk now.
 fn last_good(config_dir: &Path, rel: &str, valid: impl Fn(&str) -> bool) -> Option<String> {
-    let current = std::fs::read_to_string(config_dir.join(rel)).ok();
+    let current = crate::platform::fs::read_to_string(config_dir.join(rel)).ok();
     git::commits_touching(config_dir, rel, 50)
         .into_iter()
         .find(|commit| {
@@ -1238,7 +1248,7 @@ fn npm_package(id: &str) -> Option<&'static str> {
 
 /// Where agent CLIs are often installed without being on PATH.
 fn off_path_candidates(binary: &str) -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = crate::platform::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
     [
@@ -1296,7 +1306,7 @@ pub(crate) fn git_install_command() -> Option<&'static str> {
         machine::find_executable(manager).is_some()
             || ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/sbin"]
                 .iter()
-                .any(|dir| Path::new(dir).join(manager).is_file())
+                .any(|dir| crate::platform::is_file(&Path::new(dir).join(manager)))
     })
     .map(|(_, command)| command)
     .or(cfg!(target_os = "macos").then_some("xcode-select --install"))
@@ -1390,10 +1400,10 @@ fn check_config(
 fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
     let mut diags = Vec::new();
     let identity = ctx.state_dir.join("identity.txt");
-    if ctx.state_dir.is_dir() {
+    if crate::platform::is_dir(&ctx.state_dir) {
         expect_mode(&ctx.state_dir, 0o700, &mut diags, repairs);
     }
-    if identity.is_file() {
+    if crate::platform::is_file(&identity) {
         expect_mode(&identity, 0o600, &mut diags, repairs);
     } else {
         diags.push(
@@ -1405,11 +1415,11 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
         );
     }
     let leases = ctx.state_dir.join(crate::secret_leases::FILE);
-    if leases.is_file() {
+    if crate::platform::is_file(&leases) {
         expect_mode(&leases, 0o600, &mut diags, repairs);
     }
     let recovery_key = ctx.state_dir.join(crate::commands::init::RECOVERY_KEY_FILE);
-    if let Ok(meta) = recovery_key.symlink_metadata() {
+    if let Ok(meta) = crate::platform::symlink_metadata(&recovery_key) {
         if meta.file_type().is_file() {
             expect_mode(&recovery_key, 0o600, &mut diags, repairs);
         }
@@ -1433,9 +1443,7 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
     }
     // Opening the store creates `state_dir`; a machine without one has no
     // requests to report.
-    let store = ctx
-        .state_dir
-        .is_dir()
+    let store = crate::platform::is_dir(&ctx.state_dir)
         .then(|| crate::secret_leases::Store::open(&ctx.state_dir));
     match store {
         Some(Ok(store)) if !store.data.requests.is_empty() => diags.push(
@@ -1451,7 +1459,7 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
         ),
         Some(Err(err)) => {
             let file = ctx.state_dir.join(crate::secret_leases::FILE);
-            if file.is_file() {
+            if crate::platform::is_file(&file) {
                 diags.push(
                     Diagnostic::error(
                         "secret_leases_corrupt",
@@ -1471,7 +1479,7 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
     }
     // Agent files holding resolved secrets (from the last generation).
     for path in engine::private_files(&ctx.state_dir).unwrap_or_default() {
-        if path.is_file() {
+        if crate::platform::is_file(&path) {
             expect_mode(&path, 0o600, &mut diags, repairs);
         }
     }
@@ -1482,7 +1490,7 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
 #[cfg(unix)]
 fn expect_mode(path: &Path, mode: u32, diags: &mut Vec<Diagnostic>, repairs: &mut Vec<Repair>) {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = crate::platform::fs::metadata(path) else {
         return;
     };
     let actual = meta.permissions().mode() & 0o777;
@@ -1567,7 +1575,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
     // Without a muster.lock nothing is pinned yet, which is normal for a new
     // fleet: say so as info. Once the file exists, an enabled agent missing
     // from it is a gap worth a warning.
-    let unpinned_severity = if lock_path.exists() {
+    let unpinned_severity = if crate::platform::exists(&lock_path) {
         Severity::Warning
     } else {
         Severity::Info
@@ -1665,7 +1673,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
         let local = bin_dir.as_ref().map(|dir| dir.join(binary));
         let executable = local
             .clone()
-            .filter(|path| path.is_file())
+            .filter(|path| crate::platform::is_file(&path))
             .or_else(|| machine::find_executable(binary));
         // The official installer, or editing muster.toml when there is none.
         let manual = install_command(id).map(str::to_string).unwrap_or_else(|| {
@@ -1687,7 +1695,7 @@ fn check_agents(ctx: &Context, manifest: &Manifest, repairs: &mut Vec<Repair>) -
             ));
             let elsewhere = off_path_candidates(binary)
                 .into_iter()
-                .find(|p| p.is_file() && Some(p) != local.as_ref());
+                .find(|p| crate::platform::is_file(&p) && Some(p) != local.as_ref());
             if pin.is_some() {
                 repairs.push(reinstall("missing_binary"));
             } else if let (Some(from), Some(to)) = (elsewhere, local) {
@@ -2009,7 +2017,7 @@ fn check_vault(ctx: &Context, manifest: Option<&Manifest>, repairs: &mut Vec<Rep
     let config = &ctx.config_dir;
     let dir = config.join("vault");
     // A fresh clone has no vault/ until the first secret: nothing to verify.
-    if !dir.is_dir() {
+    if !crate::platform::is_dir(&dir) {
         return Check::new("vault", Vec::new());
     }
     let identity = if ctx.fleet_state_invalid {
@@ -2146,8 +2154,8 @@ fn vault_repair(config: &Path, group: &str, identity: Option<&Identity>) -> Opti
     let meta_rel = format!("vault/{group}.meta.json");
     let pattern = format!("vault/{group}.*");
     let current = (
-        std::fs::read(config.join(&age_rel)).ok(),
-        std::fs::read(config.join(&meta_rel)).ok(),
+        crate::platform::fs::read(config.join(&age_rel)).ok(),
+        crate::platform::fs::read(config.join(&meta_rel)).ok(),
     );
     let good = git::commits_touching(config, &pattern, 50)
         .into_iter()
@@ -2181,7 +2189,7 @@ fn vault_repair(config: &Path, group: &str, identity: Option<&Identity>) -> Opti
     let paths: Vec<PathBuf> = [age_rel, meta_rel]
         .iter()
         .map(|rel| config.join(rel))
-        .filter(|p| p.exists())
+        .filter(|p| crate::platform::exists(&p))
         .collect();
     Some(Repair::SetAside {
         code: "vault_corrupt",
@@ -2314,7 +2322,7 @@ fn broken_agent_files(d: &Diagnostic) -> Option<Vec<PathBuf>> {
         })
         .map(|f| (roots.resolve(f), &f.format))
         .filter(|(p, format)| {
-            let Ok(text) = std::fs::read_to_string(p) else {
+            let Ok(text) = crate::platform::fs::read_to_string(p) else {
                 return false;
             };
             match format {

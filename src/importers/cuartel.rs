@@ -32,7 +32,7 @@ pub struct Proposal {
 }
 
 pub fn scan(dir: &Path) -> Result<Proposal, MusterError> {
-    if !dir.is_dir() {
+    if !crate::platform::is_dir(&dir) {
         return Err(MusterError::Usage(format!(
             "Cuartel directory {} does not exist",
             dir.display()
@@ -242,7 +242,7 @@ pub(crate) fn looks_secret(key: &str) -> bool {
 }
 
 fn read(path: &Path) -> Result<Option<String>, MusterError> {
-    match std::fs::read_to_string(path) {
+    match crate::platform::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(MusterError::Operational(format!("{}: {e}", path.display()))),

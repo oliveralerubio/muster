@@ -201,7 +201,7 @@ pub(crate) fn replay(ctx: &mut Context, fork: &Fork, scope: Scope) -> Result<Rep
 /// crash in the middle of a reconcile.
 pub(crate) fn injected_crash(point: &str) {
     #[cfg(debug_assertions)]
-    if std::env::var("MUSTER_TEST_PULL_CRASH").is_ok_and(|v| v == point) {
+    if crate::platform::env::var("MUSTER_TEST_PULL_CRASH").is_ok_and(|v| v == point) {
         std::process::exit(86);
     }
     let _ = point;
@@ -341,7 +341,7 @@ fn replay_file(dir: &Path, fork: &Fork, path: &str, out: &mut Replay) -> Result<
 /// Whether `rel` names nothing yet and every existing parent below `dir` is
 /// a real directory (no symlink, no file).
 fn vacant(dir: &Path, rel: &str) -> bool {
-    real_parents(dir, rel) && dir.join(rel).symlink_metadata().is_err()
+    real_parents(dir, rel) && crate::platform::symlink_metadata(&dir.join(rel)).is_err()
 }
 
 fn real_parents(dir: &Path, rel: &str) -> bool {
@@ -358,7 +358,7 @@ fn real_parents(dir: &Path, rel: &str) -> bool {
     parents.pop();
     for component in parents {
         at.push(component);
-        match at.symlink_metadata() {
+        match crate::platform::symlink_metadata(&at) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return false,
             Err(_) => return true,
@@ -374,8 +374,8 @@ pub(crate) fn remove_leaf(dir: &Path, rel: &str) {
         return;
     }
     let path = dir.join(rel);
-    if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-        let _ = std::fs::remove_file(path);
+    if crate::platform::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
+        let _ = crate::platform::fs::remove_file(path);
     }
 }
 
@@ -583,12 +583,12 @@ fn merge_text(ctx: &Context, fork: &Fork) -> Result<Option<String>, MusterError>
         std::process::id(),
         time::OffsetDateTime::now_utc().unix_timestamp_nanos()
     ));
-    std::fs::create_dir_all(&scratch).map_err(|_| op_err("cannot prepare a merge"))?;
+    crate::platform::fs::create_dir_all(&scratch).map_err(|_| op_err("cannot prepare a merge"))?;
     let result = (|| {
         let ours = scratch.join("accepted");
         let base = scratch.join("base");
         let theirs = scratch.join("local");
-        let current = std::fs::read(dir.join(manifest::FILE_NAME))
+        let current = crate::platform::fs::read(dir.join(manifest::FILE_NAME))
             .map_err(|_| op_err("cannot read muster.toml"))?;
         crate::vault::write_atomic(&ours, &current)?;
         crate::vault::write_atomic(
@@ -607,7 +607,7 @@ fn merge_text(ctx: &Context, fork: &Fork) -> Result<Option<String>, MusterError>
             _ => None,
         })
     })();
-    let _ = std::fs::remove_dir_all(&scratch);
+    let _ = crate::platform::fs::remove_dir_all(&scratch);
     result
 }
 
@@ -678,7 +678,7 @@ fn replay_vault(ctx: &mut Context, fork: &Fork, out: &mut Replay) -> Result<(), 
         if intent.is_empty() {
             continue;
         }
-        let current_bytes = std::fs::read(dir.join(&age)).ok();
+        let current_bytes = crate::platform::fs::read(dir.join(&age)).ok();
         let Ok(mut current) = values_of(&group, current_bytes, &identity) else {
             for (name, _) in &intent {
                 out.collide(
@@ -900,7 +900,7 @@ pub(crate) fn without_path(
             None => return Ok(None),
         },
     };
-    std::fs::create_dir_all(scratch).map_err(|_| op_err("cannot prepare a rewrite"))?;
+    crate::platform::fs::create_dir_all(scratch).map_err(|_| op_err("cannot prepare a rewrite"))?;
     let index = scratch.join(format!(
         "index-{}-{}",
         std::process::id(),
@@ -983,7 +983,7 @@ pub(crate) fn without_path(
         }
         Ok(Some(parent))
     })();
-    let _ = std::fs::remove_file(&index);
+    let _ = crate::platform::fs::remove_file(&index);
     result
 }
 

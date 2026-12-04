@@ -9,10 +9,11 @@
 //! with nobody holding it is simply free. The file is never unlinked, so a
 //! guard can never remove somebody else's lock.
 
+use crate::platform::fs::{File, OpenOptions, TryLockError};
+use crate::platform::time::Instant;
 use std::cell::Cell;
-use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::errors::MusterError;
 
@@ -47,7 +48,7 @@ pub fn held_by_this_thread() -> bool {
 }
 
 pub fn wait_budget() -> Duration {
-    std::env::var("MUSTER_LOCK_WAIT_MS")
+    crate::platform::env::var("MUSTER_LOCK_WAIT_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(DEFAULT_WAIT, Duration::from_millis)
@@ -107,18 +108,22 @@ pub fn try_acquire(state_dir: &Path) -> Result<Option<MutationLock>, MusterError
 /// by other users. Parents keep the default mode; an existing `dir` is left
 /// as it is (`muster doctor` reports and fixes a wrong mode).
 pub fn create_private_dir(dir: &Path) -> Result<(), MusterError> {
-    if dir.is_dir() {
+    if crate::platform::is_dir(&dir) {
         return Ok(());
     }
     if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+        crate::platform::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
     }
-    let mut builder = std::fs::DirBuilder::new();
+    let mut builder = crate::platform::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     match builder.create(dir) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists && crate::platform::is_dir(&dir) =>
+        {
+            Ok(())
+        }
         Err(e) => Err(io_err(dir, e)),
     }
 }

@@ -367,7 +367,7 @@ fn reveal(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .ok_or_else(|| MusterError::Usage("secret reference is required".into()))?;
     let reference = SecretRef::parse(raw)?;
     let path = ctx.config_dir.join(FILE_NAME);
-    let previous = std::fs::read_to_string(&path)
+    let previous = crate::platform::fs::read_to_string(&path)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
     let mut manifest = Manifest::parse(&previous, &path.display().to_string())?;
     let actor = actor(ctx, &manifest)?;

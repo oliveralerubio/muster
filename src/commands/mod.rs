@@ -1,13 +1,17 @@
 pub mod agents;
 pub mod approve;
+#[cfg(feature = "native")]
 pub mod cloud;
+#[cfg(feature = "native")]
 pub mod completion;
+#[cfg(feature = "native")]
 pub mod connection;
 pub mod doctor;
 pub mod effective;
 pub mod enroll;
 pub mod group;
 pub mod history;
+#[cfg(feature = "native")]
 pub mod hub;
 pub mod import;
 pub mod init;
@@ -26,6 +30,7 @@ pub mod revoke;
 pub mod schedule;
 pub mod schema;
 pub mod secret;
+#[cfg(feature = "native")]
 pub mod secret_fetch;
 pub mod self_update;
 pub mod skill;
@@ -34,6 +39,7 @@ pub mod sync;
 pub(crate) mod text;
 pub mod toggle;
 pub mod trust;
+#[cfg(feature = "native")]
 pub mod ui;
 pub mod uninstall;
 pub mod usage;

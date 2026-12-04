@@ -49,7 +49,7 @@ fn collect_files(
     prefix: &str,
     files: &mut BTreeMap<String, String>,
 ) -> Result<(), MusterError> {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::platform::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -76,7 +76,7 @@ fn collect_files(
         if file_type.is_dir() {
             collect_files(&path, &format!("{rel}/"), files)?;
         } else if file_type.is_file() {
-            let text = std::fs::read_to_string(&path)
+            let text = crate::platform::fs::read_to_string(&path)
                 .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))?;
             files.insert(rel, text);
         }
@@ -98,7 +98,7 @@ pub fn is_customized(
     customize.get(name).is_some_and(|c| c.append.is_some())
         || roots
             .iter()
-            .any(|r| r.join(OVERLAY_DIR).join(name).is_dir())
+            .any(|r| crate::platform::is_dir(&r.join(OVERLAY_DIR).join(name)))
 }
 
 /// Stitch overlays on top of a verified skill's files, in memory only: file
@@ -263,14 +263,14 @@ pub fn write_skill(
         .iter()
         .map(|(rel, contents)| Ok((contained(skills_dir, name, Some(rel))?, contents)))
         .collect::<Result<Vec<_>, MusterError>>()?;
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
+    if crate::platform::exists(&dir) {
+        crate::platform::fs::remove_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
     }
     for (path, contents) in targets {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+            crate::platform::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
         }
-        std::fs::write(&path, contents).map_err(|e| io_error(&path, e))?;
+        crate::platform::fs::write(&path, contents).map_err(|e| io_error(&path, e))?;
     }
     Ok(())
 }

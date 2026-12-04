@@ -129,7 +129,7 @@ fn effective_merge(
 /// config repo by `Merged::skills_path`; entry names are filtered so only
 /// safe identifiers are ever reported.
 fn collect_skills(dir: &Path, managed: &mut BTreeSet<(String, String)>) {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::platform::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return,
     };
@@ -146,7 +146,7 @@ fn collect_skills(dir: &Path, managed: &mut BTreeSet<(String, String)>) {
             continue;
         }
         let skill_md = entry.path().join("SKILL.md");
-        if std::fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file()) {
+        if crate::platform::fs::symlink_metadata(&skill_md).is_ok_and(|m| m.is_file()) {
             managed.insert(("skill".to_owned(), name));
         }
     }
@@ -154,7 +154,7 @@ fn collect_skills(dir: &Path, managed: &mut BTreeSet<(String, String)>) {
 
 /// Managed subagents: stems of regular (non-symlink) `.md` files.
 fn collect_subagents(dir: &Path, managed: &mut BTreeSet<(String, String)>) {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::platform::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(_) => return,
     };
@@ -211,7 +211,7 @@ pub fn report(
     let mut stats: BTreeMap<&'static str, (u64, Value)> = BTreeMap::new();
     let mut session_counts: BTreeMap<&'static str, usize> =
         considered.iter().map(|a| (a.id, 0usize)).collect();
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = crate::platform::env::var_os("HOME") {
         let home = Path::new(&home);
         for adapter in &considered {
             let mut malformed = 0;

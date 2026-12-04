@@ -157,8 +157,8 @@ impl Checkout {
                 rel_path.unwrap_or(".")
             ))
         };
-        let canonical = std::fs::canonicalize(&root).map_err(missing)?;
-        let base = std::fs::canonicalize(&self.dir).map_err(missing)?;
+        let canonical = crate::platform::fs::canonicalize(&root).map_err(missing)?;
+        let base = crate::platform::fs::canonicalize(&self.dir).map_err(missing)?;
         if !canonical.starts_with(&base) {
             return Err(MusterError::Operational(format!(
                 "source '{source_name}': path {} resolves outside the checkout",
@@ -246,7 +246,7 @@ impl Checkout {
         // 2-4. Standard subdirectories (`skills`, `.agents/skills`, `.claude/skills`)
         for &candidate in STANDARD_SKILL_PATHS {
             let raw_path = self.dir.join(candidate);
-            let canonical = match std::fs::canonicalize(&raw_path) {
+            let canonical = match crate::platform::fs::canonicalize(&raw_path) {
                 Ok(p) => p,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => continue,
@@ -257,7 +257,7 @@ impl Checkout {
                     remote.name
                 )));
             }
-            if !canonical.is_dir() {
+            if !crate::platform::is_dir(&canonical) {
                 continue;
             }
             let names = scan_skill_subdirs(&canonical, &remote.name, Some(candidate))?;
@@ -327,7 +327,7 @@ fn scan_skill_subdirs(
     source_name: &str,
     rel_path: Option<&str>,
 ) -> Result<Vec<String>, MusterError> {
-    let entries = std::fs::read_dir(root).map_err(|e| {
+    let entries = crate::platform::fs::read_dir(root).map_err(|e| {
         MusterError::Operational(format!(
             "source '{source_name}' has no skills directory {}: {e}",
             rel_path.unwrap_or(".")
@@ -339,7 +339,7 @@ fn scan_skill_subdirs(
             continue;
         };
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-        let has_skill_md = std::fs::symlink_metadata(entry.path().join("SKILL.md"))
+        let has_skill_md = crate::platform::fs::symlink_metadata(entry.path().join("SKILL.md"))
             .is_ok_and(|m| m.file_type().is_file());
         if is_dir && !super::is_ignored_skill_name(&name, true) && has_skill_md {
             names.push(name);
@@ -357,7 +357,7 @@ fn read_single_skill_name(
     rel_label: &str,
 ) -> Result<Option<Result<String, MusterError>>, MusterError> {
     let skill_md_path = root.join("SKILL.md");
-    let meta = match std::fs::symlink_metadata(&skill_md_path) {
+    let meta = match crate::platform::fs::symlink_metadata(&skill_md_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -375,7 +375,7 @@ fn read_single_skill_name(
     if !meta.file_type().is_file() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&skill_md_path)
+    let text = crate::platform::fs::read_to_string(&skill_md_path)
         .map_err(|e| MusterError::Operational(format!("{}: {e}", skill_md_path.display())))?;
     let Some(name) = super::parse_frontmatter(&text).and_then(|fm| fm.name) else {
         return Ok(Some(Err(MusterError::Usage(format!(
@@ -421,7 +421,7 @@ impl UpstreamFetcher for GitFetcher {
 /// `$XDG_CACHE_HOME/muster`, else `$HOME/.cache/muster`.
 fn cache_root() -> Result<PathBuf, MusterError> {
     let env = |v: &str| {
-        std::env::var_os(v)
+        crate::platform::env::var_os(v)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
     };
@@ -473,7 +473,7 @@ pub const STATUS_FILE: &str = "skills-status.json";
 impl StatusCache {
     /// A missing or unreadable cache is an empty one (it is only a hint).
     pub fn load(state_dir: &Path) -> Self {
-        std::fs::read_to_string(state_dir.join(STATUS_FILE))
+        crate::platform::fs::read_to_string(state_dir.join(STATUS_FILE))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default()
@@ -484,7 +484,7 @@ impl StatusCache {
             |e: std::io::Error| MusterError::Operational(format!("{}: {e}", state_dir.display()));
         crate::lock::create_private_dir(state_dir)?;
         let text = serde_json::to_string_pretty(self).expect("status cache serializes");
-        std::fs::write(state_dir.join(STATUS_FILE), text).map_err(io)
+        crate::platform::fs::write(state_dir.join(STATUS_FILE), text).map_err(io)
     }
 }
 

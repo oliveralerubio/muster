@@ -62,7 +62,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         None
     } else {
         crate::lock::create_private_dir(&ctx.state_dir)?;
-        let mut options = std::fs::OpenOptions::new();
+        let mut options = crate::platform::fs::OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -71,7 +71,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             .map_err(sync_io)?;
         match file.try_lock() {
             Ok(()) => Some(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
+            Err(crate::platform::fs::TryLockError::WouldBlock) => {
                 ctx.diag(Diagnostic::new(
                     Severity::Info,
                     "sync_skipped_locked",
@@ -79,10 +79,11 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 ));
                 return Ok(json!({"skipped": "locked", "applied": false}));
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(sync_io(e)),
+            Err(crate::platform::fs::TryLockError::Error(e)) => return Err(sync_io(e)),
         }
     };
     // A machine that serves its fleet to invited machines keeps serving it.
+    #[cfg(feature = "native")]
     if !ctx.dry_run && crate::hub::is_hub(&ctx.state_dir) {
         if let Err(e) = crate::hub::ensure_running(&ctx.config_dir, &ctx.state_dir) {
             ctx.diag(Diagnostic::new(
@@ -123,8 +124,9 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "applied": result.as_ref().ok().and_then(|r| r["applied"].as_bool()).unwrap_or(false),
         });
         let pending = ctx.state_dir.join("sync-status.json.partial");
-        std::fs::write(&pending, status.to_string()).map_err(sync_io)?;
-        std::fs::rename(pending, ctx.state_dir.join("sync-status.json")).map_err(sync_io)?;
+        crate::platform::fs::write(&pending, status.to_string()).map_err(sync_io)?;
+        crate::platform::fs::rename(pending, ctx.state_dir.join("sync-status.json"))
+            .map_err(sync_io)?;
     }
     // Text mode summarizes; sync-status.json above still records the full JSON
     // result (including `applied`), so the panel and `status` stay accurate.
@@ -165,7 +167,7 @@ fn enrolled(ctx: &Context) -> bool {
 pub(crate) fn join_pull(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     git::init_repo(&ctx.config_dir)?;
     let (joined, _) = transport(ctx, params, false)?;
-    if !ctx.config_dir.join(crate::manifest::FILE_NAME).exists() {
+    if !crate::platform::exists(&ctx.config_dir.join(crate::manifest::FILE_NAME)) {
         return Err(MusterError::Operational(
             "the remote has no Muster config yet; run `muster init` on the first machine and `muster sync --push`".into(),
         ));
@@ -195,7 +197,7 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let joining = !ctx.dry_run
         && params.get_string("remote").is_some()
         && params.get_bool("pull")
-        && !ctx.config_dir.join(crate::manifest::FILE_NAME).exists();
+        && !crate::platform::exists(&ctx.config_dir.join(crate::manifest::FILE_NAME));
     if joining {
         let joined = join_pull(ctx, params)?;
         return Ok(json!({"joined": true, "applied": false, "transport": joined}));

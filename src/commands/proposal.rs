@@ -4,7 +4,7 @@
 //! (confirmation required) copies it into the config repo, after which the
 //! usual `muster plan` / `muster sync` approvals still apply.
 
-use std::fs;
+use crate::platform::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -152,7 +152,7 @@ impl Scratch {
         let now = time::OffsetDateTime::now_utc();
         let dir = state_dir.join("tmp").join(format!(
             "proposal-{}-{}-{}",
-            std::process::id(),
+            crate::platform::process::id(),
             now.unix_timestamp(),
             now.nanosecond()
         ));
@@ -173,7 +173,7 @@ impl Drop for Scratch {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), MusterError> {
-    if !src.exists() {
+    if !crate::platform::exists(&src) {
         return Ok(());
     }
     fs::create_dir_all(dst)
@@ -294,7 +294,7 @@ fn accept(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         return Err(MusterError::Usage(format!("invalid proposal id '{id}'")));
     }
     let proposal_dir = ctx.config_dir.join("proposals").join(id);
-    if !proposal_dir.is_dir() {
+    if !crate::platform::is_dir(&proposal_dir) {
         return Err(
             MusterError::Operational(format!("proposal '{id}' does not exist"))
                 .with_diagnostic("proposal_not_found", Some("muster proposal list".into())),
@@ -310,7 +310,7 @@ fn accept(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
     let files_dir = proposal_dir.join("files");
     let mut copied = Vec::new();
-    if files_dir.exists() {
+    if crate::platform::exists(&files_dir) {
         for entry in walk_files(&files_dir)? {
             let rel = entry
                 .strip_prefix(&files_dir)
@@ -350,7 +350,7 @@ fn accept(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
 fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let proposals_dir = ctx.config_dir.join("proposals");
-    if !proposals_dir.exists() {
+    if !crate::platform::exists(&proposals_dir) {
         return Ok(Value::Array(Vec::new()));
     }
     let mut proposals = Vec::new();
@@ -372,13 +372,13 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
 
 fn walk_files(dir: &Path) -> Result<Vec<PathBuf>, MusterError> {
     let mut files = Vec::new();
-    if !dir.exists() {
+    if !crate::platform::exists(&dir) {
         return Ok(files);
     }
     for entry in fs::read_dir(dir).map_err(|e| MusterError::Operational(e.to_string()))? {
         let entry = entry.map_err(|e| MusterError::Operational(e.to_string()))?;
         let path = entry.path();
-        if path.is_dir() {
+        if crate::platform::is_dir(&path) {
             files.extend(walk_files(&path)?);
         } else {
             files.push(path);

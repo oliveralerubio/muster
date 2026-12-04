@@ -213,7 +213,7 @@ fn digest<T: Serialize>(value: &T) -> String {
 /// `~/rest` for a path inside the home directory, so machines with
 /// different home directories compare the same dotfile.
 fn portable_path(path: &str) -> String {
-    match std::env::var("HOME") {
+    match crate::platform::env::var("HOME") {
         Ok(home) if !home.is_empty() => path
             .strip_prefix(home.trim_end_matches('/'))
             .filter(|rest| rest.starts_with('/'))
@@ -326,7 +326,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let keep_instructions = instructions.is_none() && merged.instructions_path()?.1;
     let source = merged.instructions_path()?.0;
     if let Some(dir) = source.parent() {
-        if let Ok(entries) = std::fs::read_dir(dir) {
+        if let Ok(entries) = crate::platform::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
@@ -444,7 +444,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         Target::Project(dir) => dir.file_name().map(|n| n.to_string_lossy().into_owned()),
     };
     let access = crate::secrets::SecretAccess::new(manifest.secrets.clone(), project);
-    let config_dir = std::path::absolute(&ctx.config_dir)
+    let config_dir = crate::platform::absolute(&ctx.config_dir)
         .map_err(|e| MusterError::Operational(format!("resolve config path: {e}")))?;
     let desired = Desired {
         config_dir: &config_dir,
@@ -1645,6 +1645,16 @@ impl Plan {
             .collect()
     }
 
+    /// Every managed file: the adapters that render it, its path and the
+    /// contents it has once applied (`None`: removed). Unlike
+    /// [`Plan::to_json`] the contents are NOT redacted: they may hold
+    /// resolved secrets.
+    pub fn rendered(&self) -> impl Iterator<Item = (&[&'static str], &Path, Option<&str>)> {
+        self.entries
+            .iter()
+            .map(|e| (e.agents.as_slice(), e.path.as_path(), e.after.as_deref()))
+    }
+
     pub fn has_changes(&self) -> bool {
         !self.installs.is_empty() || self.entries.iter().any(|e| e.action() != Action::Unchanged)
     }
@@ -1904,7 +1914,8 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                 ),
                 None => {
                     change.ready()?;
-                    std::fs::remove_file(&entry.path).map_err(|e| io_error(&entry.path, e))?;
+                    crate::platform::fs::remove_file(&entry.path)
+                        .map_err(|e| io_error(&entry.path, e))?;
                     // Whole files (skills) leave no empty skill directories.
                     if entry.format == FileFormat::Text {
                         remove_empty_parents(&entry.path, &keep);
@@ -1968,7 +1979,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
 /// Record `path`'s current contents when Muster manages it.
 fn refresh_record(next: &mut State, path: &Path) {
     if let Some(record) = next.files.get_mut(&path.display().to_string()) {
-        if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(text) = crate::platform::fs::read_to_string(path) {
             record.contents = text;
         }
     }
@@ -2029,7 +2040,9 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
 
 fn interrupt_sync(point: &str) {
     #[cfg(debug_assertions)]
-    if std::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref() == Some(std::ffi::OsStr::new(point)) {
+    if crate::platform::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref()
+        == Some(std::ffi::OsStr::new(point))
+    {
         std::process::exit(86);
     }
     let _ = point;
@@ -2125,7 +2138,7 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
                     confine,
                 )?;
             }
-            None => std::fs::remove_file(path).map_err(|e| io_error(path, e))?,
+            None => crate::platform::fs::remove_file(path).map_err(|e| io_error(path, e))?,
         }
     }
     let generation = pending.commit("rollback", Some(n), &wanted)?;
@@ -2202,7 +2215,7 @@ pub struct Roots {
 impl Roots {
     pub fn from_env() -> Result<Self, MusterError> {
         let var = |name: &str| {
-            std::env::var_os(name)
+            crate::platform::env::var_os(name)
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         };
@@ -2506,7 +2519,7 @@ fn read_instructions(
 const BUILTIN_MCP_NAME: &str = "muster";
 
 fn builtin_mcp_command() -> Result<String, MusterError> {
-    let exe = std::env::current_exe()
+    let exe = crate::platform::env::current_exe()
         .map_err(|e| MusterError::Operational(format!("locate running Muster executable: {e}")))?;
     if crate::providers::cli::find_on_path(BUILTIN_MCP_NAME)
         .is_some_and(|path| same_file::is_same_file(&path, &exe).unwrap_or(false))
@@ -2536,7 +2549,11 @@ fn user_scope_names(merged: &layer::Merged) -> BTreeSet<(&'static str, String)> 
         names.insert(("skill", name.clone()));
     }
     if let Ok(Some(dir)) = merged.skills_path() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        for entry in crate::platform::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 if let Some(name) = entry.file_name().to_str() {
                     if !crate::skills::is_ignored_skill_name(name, true) {
@@ -2547,7 +2564,11 @@ fn user_scope_names(merged: &layer::Merged) -> BTreeSet<(&'static str, String)> 
         }
     }
     if let Ok(Some(dir)) = merged.subagents_path() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        for entry in crate::platform::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("md") {
                 if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
@@ -2613,7 +2634,7 @@ fn read_user_skills(
     let Some(dir) = merged.skills_path()? else {
         return Ok((skills, skipped));
     };
-    let entries = match std::fs::read_dir(&dir) {
+    let entries = match crate::platform::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             ctx.diag(
@@ -2710,7 +2731,7 @@ fn read_user_skills(
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>, MusterError> {
-    match std::fs::read_to_string(path) {
+    match crate::platform::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(path, e)),
@@ -2729,7 +2750,7 @@ fn read_subagents(
     let Some(dir) = merged.subagents_path()? else {
         return Ok((subagents, skipped, false));
     };
-    let entries = match std::fs::read_dir(&dir) {
+    let entries = match crate::platform::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             ctx.diag(
@@ -2759,7 +2780,7 @@ fn read_subagents(
         if path.extension().and_then(|e| e.to_str()) != Some("md") || name.starts_with('.') {
             continue;
         }
-        let source = match std::fs::read_to_string(&path) {
+        let source = match crate::platform::fs::read_to_string(&path) {
             Ok(source) => source,
             Err(error) => {
                 ctx.diag(
@@ -3032,7 +3053,9 @@ fn check_symlinks(path: &Path, confine: Option<&Path>) -> Result<(), MusterError
     let Some(root) = confine else {
         return Ok(());
     };
-    let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let is_link = |p: &Path| {
+        crate::platform::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    };
     if is_link(path) {
         return Err(MusterError::Security(format!(
             "{} is a symlink; refusing to write through it (replace it with a regular file)",
@@ -3098,28 +3121,28 @@ fn write_file_with_permissions(
     private: bool,
     executable: bool,
     confine: Option<&Path>,
-    permissions: Option<std::fs::Permissions>,
+    permissions: Option<crate::platform::fs::Permissions>,
     staged: Option<&Staged>,
 ) -> Result<Written, MusterError> {
     check_symlinks(path, confine)?;
-    let symlink_target = std::fs::symlink_metadata(path)
+    let symlink_target = crate::platform::fs::symlink_metadata(path)
         .ok()
         .filter(|m| m.file_type().is_symlink())
-        .map(|_| std::fs::read_link(path).map_err(|e| io_error(path, e)))
+        .map(|_| crate::platform::fs::read_link(path).map_err(|e| io_error(path, e)))
         .transpose()?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+        crate::platform::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
     let tmp = if let Some(temporary) = staged.and_then(Staged::temporary) {
         temporary.to_path_buf()
     } else {
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".muster-tmp.{}", std::process::id()));
+        tmp.push(format!(".muster-tmp.{}", crate::platform::process::id()));
         let tmp = PathBuf::from(tmp);
-        let _ = std::fs::remove_file(&tmp);
+        let _ = crate::platform::fs::remove_file(&tmp);
         tmp
     };
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = crate::platform::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
@@ -3142,7 +3165,9 @@ fn write_file_with_permissions(
     if !private {
         let permissions = permissions.or_else(|| {
             if symlink_target.is_none() {
-                std::fs::metadata(path).ok().map(|meta| meta.permissions())
+                crate::platform::fs::metadata(path)
+                    .ok()
+                    .map(|meta| meta.permissions())
             } else {
                 None
             }
@@ -3152,29 +3177,33 @@ fn write_file_with_permissions(
             let permissions = if symlink_target.is_some() {
                 use std::os::unix::fs::PermissionsExt;
                 // A new file cannot inherit special bits from the link target.
-                std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+                crate::platform::fs::Permissions::from_mode(permissions.mode() & 0o777)
             } else {
                 permissions
             };
-            std::fs::set_permissions(&tmp, permissions).map_err(|e| io_error(&tmp, e))?;
+            crate::platform::fs::set_permissions(&tmp, permissions)
+                .map_err(|e| io_error(&tmp, e))?;
         }
     }
     #[cfg(unix)]
     if executable {
         use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(&tmp).map_err(|e| io_error(&tmp, e))?;
+        let meta = crate::platform::fs::metadata(&tmp).map_err(|e| io_error(&tmp, e))?;
         let mode = meta.permissions().mode();
         let exec = if private { 0o100 } else { 0o111 };
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode | exec))
-            .map_err(|e| io_error(&tmp, e))?;
+        crate::platform::fs::set_permissions(
+            &tmp,
+            crate::platform::fs::Permissions::from_mode(mode | exec),
+        )
+        .map_err(|e| io_error(&tmp, e))?;
     }
     if let Some(change) = staged {
         change.ready()?;
         interrupt_sync("before-file-rename");
     }
-    std::fs::rename(&tmp, path).map_err(|e| {
+    crate::platform::fs::rename(&tmp, path).map_err(|e| {
         if staged.is_none() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = crate::platform::fs::remove_file(&tmp);
         }
         io_error(path, e)
     })?;
@@ -3203,7 +3232,7 @@ fn remove_empty_parents(path: &Path, keep: &[PathBuf]) {
             break;
         }
         // Fails (and stops) as soon as a directory still holds anything.
-        if std::fs::remove_dir(current).is_err() {
+        if crate::platform::fs::remove_dir(current).is_err() {
             break;
         }
         dir = Some(parent);

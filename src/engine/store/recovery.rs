@@ -1,8 +1,8 @@
 //! A sync records each change before it can touch its destination. The journal
 //! stays beside the candidate generation until the generation is published.
 
+use crate::platform::fs;
 use std::ffi::OsString;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -52,24 +52,47 @@ struct ApprovalUpdate {
 pub(in crate::engine) enum Effect {
     RecordOnly,
     Remove {
+        #[cfg_attr(not(any(unix, windows)), serde(with = "utf8_os_string"))]
         destination: OsString,
     },
     Replace {
+        #[cfg_attr(not(any(unix, windows)), serde(with = "utf8_os_string"))]
         destination: OsString,
+        #[cfg_attr(not(any(unix, windows)), serde(with = "utf8_os_string"))]
         temporary: OsString,
     },
 }
 
+/// Serde has no `OsString` support without Unix or Windows (the WebAssembly
+/// build, whose in-memory paths are always UTF-8).
+#[cfg(not(any(unix, windows)))]
+mod utf8_os_string {
+    use std::ffi::OsString;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &OsString, serializer: S) -> Result<S::Ok, S::Error> {
+        match value.to_str() {
+            Some(text) => serializer.serialize_str(text),
+            None => Err(serde::ser::Error::custom("path is not UTF-8")),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<OsString, D::Error> {
+        String::deserialize(deserializer).map(OsString::from)
+    }
+}
+
 impl Effect {
     pub(in crate::engine) fn remove(path: &Path) -> Result<Self, MusterError> {
-        let destination = std::path::absolute(path).map_err(|e| io_error(path, e))?;
+        let destination = crate::platform::absolute(path).map_err(|e| io_error(path, e))?;
         Ok(Self::Remove {
             destination: destination.into_os_string(),
         })
     }
 
     pub(in crate::engine) fn replace(path: &Path) -> Result<Self, MusterError> {
-        let destination = std::path::absolute(path).map_err(|e| io_error(path, e))?;
+        let destination = crate::platform::absolute(path).map_err(|e| io_error(path, e))?;
         let mut bytes = [0; 8];
         getrandom::getrandom(&mut bytes)
             .map_err(|_| MusterError::Operational("cannot name a staged sync file".into()))?;

@@ -13,12 +13,13 @@
 //! skips the app server when neither the hooks, the Codex version nor the
 //! recorded trust changed.
 
+use crate::platform::time::Instant;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,7 +98,7 @@ fn check(
     };
     let fingerprint = serde_json::to_string(&trust.hooks).expect("hooks serialize");
     let record_path = state_dir.join(RECORD);
-    let mut records: BTreeMap<String, Record> = std::fs::read_to_string(&record_path)
+    let mut records: BTreeMap<String, Record> = crate::platform::fs::read_to_string(&record_path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
@@ -157,7 +158,7 @@ fn check(
             },
         );
         let text = serde_json::to_string_pretty(&records).expect("record serializes");
-        if let Err(error) = std::fs::write(&record_path, text) {
+        if let Err(error) = crate::platform::fs::write(&record_path, text) {
             diagnostics.push(Diagnostic::new(
                 Severity::Warning,
                 "codex_hook_trust_record",
@@ -183,7 +184,7 @@ fn trusted_hashes<'k>(
     codex_home: &Path,
     keys: impl Iterator<Item = &'k String>,
 ) -> Option<BTreeMap<String, String>> {
-    let text = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
+    let text = crate::platform::fs::read_to_string(codex_home.join("config.toml")).ok()?;
     let config: toml::Table = toml::from_str(&text).ok()?;
     let state = config.get("hooks")?.get("state")?;
     keys.map(|key| {
@@ -257,7 +258,7 @@ fn trust_with_app_server(
 }
 
 fn same_file(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    crate::platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// `preToolUse` -> `PreToolUse`.

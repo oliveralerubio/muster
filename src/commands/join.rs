@@ -67,14 +67,14 @@ pub const SPEC: CommandSpec = CommandSpec {
 /// refused join can never touch the user's own files. A repo left empty by
 /// a refused join (only `.git`) is fine.
 pub(crate) fn preflight(ctx: &Context) -> Result<(), MusterError> {
-    let has_files = std::fs::read_dir(&ctx.config_dir).is_ok_and(|entries| {
+    let has_files = crate::platform::fs::read_dir(&ctx.config_dir).is_ok_and(|entries| {
         entries
             .flatten()
             .any(|entry| entry.file_name() != std::ffi::OsStr::new(".git"))
     });
     let has_config = has_files
-        || ctx.config_dir.join(crate::manifest::FILE_NAME).exists()
-        || ctx.config_dir.join(crate::fleet_state::STATE_FILE).exists()
+        || crate::platform::exists(&ctx.config_dir.join(crate::manifest::FILE_NAME))
+        || crate::platform::exists(&ctx.config_dir.join(crate::fleet_state::STATE_FILE))
         // Only this directory's own repo: a parent checkout's history is not
         // a Muster config.
         || (crate::git::is_repo(&ctx.config_dir)
@@ -98,7 +98,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .get_string("remote")
         .map(str::to_owned)
         .or_else(|| {
-            std::env::var(INVITE_ENV)
+            crate::platform::env::var(INVITE_ENV)
                 .ok()
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
@@ -134,6 +134,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             return invited(ctx, params, token, &remote, &name, Value::Null);
         }
     }
+    #[cfg(feature = "native")]
     if crate::hub::is_ticket(&remote) {
         // A join through this hub that stopped after the hub admitted this
         // machine (config or pin already written) picks up where it stopped.
@@ -324,11 +325,11 @@ fn invited(
              automatically)…"
         ));
         let wait = params.get_int("wait").unwrap_or(600).max(0) as u64;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        let deadline = crate::platform::time::Instant::now() + std::time::Duration::from_secs(wait);
         loop {
             pull_quietly(ctx)?;
             machine = mine(ctx, &Manifest::load(&ctx.config_dir)?);
-            if machine.is_some() || std::time::Instant::now() >= deadline {
+            if machine.is_some() || crate::platform::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_secs(2));
@@ -455,6 +456,7 @@ fn readable_secrets(ctx: &Context) -> Vec<String> {
 /// machine creates its keys, sends its enrollment request over the hub's
 /// pinned channel, and the hub approves it; then the fleet is pulled with
 /// the signer the hub vouched for pinned, and applied.
+#[cfg(feature = "native")]
 fn join_with_ticket(
     ctx: &mut Context,
     text_ticket: &str,

@@ -144,7 +144,7 @@ pub fn present(roots: &Roots) -> Vec<&'static str> {
                 .chain(layout.settings)
                 .chain(std::iter::once(&subagents))
                 .chain(layout.skills.iter())
-                .any(|(base, path)| roots.base(*base).join(path).exists())
+                .any(|(base, path)| crate::platform::exists(&roots.base(*base).join(path)))
         })
         .map(|layout| layout.id)
         .collect()
@@ -280,7 +280,7 @@ pub fn scan(roots: &Roots, agents: &[&str]) -> Scan {
 // ---------------------------------------------------------------------------
 
 fn read_text(path: &Path, scan: &mut Scan) -> Option<String> {
-    match std::fs::read_to_string(path) {
+    match crate::platform::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => None,
@@ -1002,7 +1002,7 @@ fn snake_case(pascal: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn read_subagents(agent: &'static str, dir: &Path, format: SubagentFormat, scan: &mut Scan) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = crate::platform::fs::read_dir(dir) else {
         return;
     };
     let extension = match format {
@@ -1012,7 +1012,7 @@ fn read_subagents(agent: &'static str, dir: &Path, format: SubagentFormat, scan:
     let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == extension))
+        .filter(|p| crate::platform::is_file(&p) && p.extension().is_some_and(|e| e == extension))
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())

@@ -72,7 +72,7 @@ fn state_path(state_dir: &Path) -> PathBuf {
 }
 
 fn load_state(state_dir: &Path) -> Result<ReceiptState, MusterError> {
-    match std::fs::read(state_path(state_dir)) {
+    match crate::platform::fs::read(state_path(state_dir)) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| MusterError::Operational("cannot parse the receipt queue state".into())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ReceiptState::default()),
@@ -84,7 +84,7 @@ fn load_state(state_dir: &Path) -> Result<ReceiptState, MusterError> {
 
 fn save_state(state_dir: &Path, state: &ReceiptState) -> Result<(), MusterError> {
     let dir = state_dir.join("cloud");
-    std::fs::create_dir_all(&dir).map_err(|e| {
+    crate::platform::fs::create_dir_all(&dir).map_err(|e| {
         MusterError::Operational(format!("cannot create the Cloud state directory: {e}"))
     })?;
     let bytes = serde_json::to_vec_pretty(state)
@@ -198,7 +198,7 @@ fn manifest_equivalent(config_dir: &Path, revision: &str, local_machine: Option<
     else {
         return false;
     };
-    let worktree = std::fs::read_to_string(config_dir.join(manifest))
+    let worktree = crate::platform::fs::read_to_string(config_dir.join(manifest))
         .ok()
         .and_then(|text| manifest_without_bookkeeping(&text, local_machine));
     let index = git_stdout(config_dir, &["show", &format!(":{manifest}")])
@@ -302,24 +302,24 @@ pub fn with_sync_lock<T>(
 ) -> Result<T, MusterError> {
     let io = |e: std::io::Error| MusterError::Operational(format!("sync lock: {e}"));
     crate::lock::create_private_dir(state_dir)?;
-    let mut options = std::fs::OpenOptions::new();
+    let mut options = crate::platform::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(state_dir.join("sync.lock")).map_err(io)?;
-    let deadline = std::time::Instant::now() + crate::lock::wait_budget();
+    let deadline = crate::platform::time::Instant::now() + crate::lock::wait_budget();
     loop {
         match file.try_lock() {
             Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) => {
-                if std::time::Instant::now() >= deadline {
+            Err(crate::platform::fs::TryLockError::WouldBlock) => {
+                if crate::platform::time::Instant::now() >= deadline {
                     return Err(MusterError::Operational(
                         "a sync is running; wait for it to finish and retry".into(),
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
+            Err(crate::platform::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
     }
     let result = f();
@@ -395,7 +395,7 @@ pub fn init_for_link(
 /// `None` (with a diagnostic) means the receipt is honestly skipped.
 pub fn accepted_provenance(ctx: &mut Context) -> Result<Option<AcceptedProvenance>, MusterError> {
     let base_path = ctx.state_dir.join("cloud/accepted.json");
-    let Ok(bytes) = std::fs::read(&base_path) else {
+    let Ok(bytes) = crate::platform::fs::read(&base_path) else {
         ctx.diag(crate::output::Diagnostic::new(
             crate::output::Severity::Warning,
             "receipt_skipped",

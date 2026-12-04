@@ -181,8 +181,8 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let mut approved = Vec::new();
     if wait > 0 {
         ctx.progress(&share);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
-        while approved.is_empty() && std::time::Instant::now() < deadline {
+        let deadline = crate::platform::time::Instant::now() + std::time::Duration::from_secs(wait);
+        while approved.is_empty() && crate::platform::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let quiet = std::mem::replace(&mut ctx.quiet, true);
             let fetched = super::approve::pull_verified(ctx);

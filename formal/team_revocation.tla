@@ -21,7 +21,7 @@ vars == <<enrolled, revoked, requests, approvals, activeAdmins, vaultReaders>>
 RevokedMachines == revoked
 CurrentVaultReaders == vaultReaders
 \* Approvers that count: active admins only.
-ActiveApprovers == UNION {approvals[m] : m \in Machines} \cap activeAdmins
+ActiveApprovers == (UNION {approvals[m] : m \in Machines}) \cap activeAdmins
 \* Machines still acting as approvers (an enrolled machine owned by an admin).
 ActiveApproverMachines == enrolled \ revoked
 

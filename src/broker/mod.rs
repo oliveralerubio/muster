@@ -528,10 +528,11 @@ impl Broker<'_> {
         reference: &str,
     ) -> Result<FetchResponse, BrokerError> {
         let mut hops = 0;
-        let deadline = std::time::Instant::now() + self.limits.timeout;
+        let deadline = crate::platform::time::Instant::now() + self.limits.timeout;
         loop {
             // One budget for the whole call, not a fresh one per redirect.
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining =
+                deadline.saturating_duration_since(crate::platform::time::Instant::now());
             if remaining.is_zero() {
                 return Err(BrokerError::failed(
                     "fetch_timeout",
@@ -560,7 +561,7 @@ impl Broker<'_> {
             })?;
             // A transport that answers after the budget is spent does not
             // count: the call has already timed out.
-            if std::time::Instant::now() > deadline {
+            if crate::platform::time::Instant::now() > deadline {
                 return Err(BrokerError::failed(
                     "fetch_timeout",
                     format!(

@@ -486,7 +486,11 @@ fn history_surfaces_unverified_git_commits_with_actor_trailer() {
     ok(&env, &["init", "--yes", "--machine", "laptop"]);
 
     // Create a commit in the config repo carrying a `Muster-Actor` trailer.
+    // Ignore the host's git config: a global post-commit hook that rewrites
+    // the author would change what this test asserts.
     std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
             "-C",
             env.config_dir().to_str().unwrap(),

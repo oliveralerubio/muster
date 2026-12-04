@@ -8,7 +8,7 @@ pub(super) fn scan(
     skipped: &mut Skipped,
     sessions: &mut BTreeSet<String>,
 ) {
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match crate::platform::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(_) => {
@@ -37,7 +37,7 @@ pub(super) fn scan(
         if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
             continue;
         }
-        let Ok(file) = std::fs::File::open(&path) else {
+        let Ok(file) = crate::platform::fs::File::open(&path) else {
             skipped.count(SkipReason::Unreadable);
             continue;
         };

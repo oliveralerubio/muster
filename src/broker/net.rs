@@ -105,9 +105,11 @@ fn is_metadata_name(host: &str) -> bool {
 pub struct HttpTransport;
 
 /// Resolver that hands ureq exactly the addresses already checked.
+#[cfg(feature = "native")]
 #[derive(Debug)]
 struct Pinned(Vec<SocketAddr>);
 
+#[cfg(feature = "native")]
 impl ureq::unversioned::resolver::Resolver for Pinned {
     fn resolve(
         &self,
@@ -203,9 +205,10 @@ pub fn checked_addresses(request: &Outbound) -> Result<Vec<SocketAddr>, Transpor
     Ok(resolved)
 }
 
+#[cfg(feature = "native")]
 impl Transport for HttpTransport {
     fn send(&self, request: &Outbound, limits: &Limits) -> Result<Inbound, TransportError> {
-        let started = std::time::Instant::now();
+        let started = crate::platform::time::Instant::now();
         // The system resolver has no timeout of its own: resolve on a
         // thread and give up when the call's time is spent. The copy holds
         // only the destination, never the credential.
@@ -298,6 +301,7 @@ impl Transport for HttpTransport {
     }
 }
 
+#[cfg(feature = "native")]
 fn timeout() -> TransportError {
     error(
         "fetch_timeout",
@@ -305,6 +309,7 @@ fn timeout() -> TransportError {
     )
 }
 
+#[cfg(feature = "native")]
 fn map_error(e: ureq::Error) -> TransportError {
     match e {
         ureq::Error::Timeout(_) => timeout(),

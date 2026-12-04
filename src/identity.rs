@@ -1,6 +1,6 @@
 //! Machine identity: an age x25519 key kept only in the local state dir.
 
-use std::fs;
+use crate::platform::fs;
 use std::io::Write;
 use std::path::Path;
 

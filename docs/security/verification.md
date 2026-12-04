@@ -10,6 +10,7 @@ different class of bug.
 | Bounded model checking | Kani | `src/verification.rs` | no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
 | Signed fleet state | integration tests | `tests/test_fleet_state.rs`, `src/fleet_state.rs` tests | canonical JSON stability, signature and epoch chain, anti-rollback, deleted state, forged ciphertext, TOFU pin and `--expect-signer`, legacy migration, hand-edit refusal, signed approvals ([ADR 0005](../adr/0005-signed-fleet-state.md)) |
 | Protocol model | TLA+ / TLC | `formal/` | revoked machines never read the vault nor approve; quorum counts active admins only |
+| WebAssembly fidelity | Node + TLC | `tests/wasm/` | the wasm build (`crates/muster-wasm`) writes the same adapter files byte for byte as the native CLI; vaults encrypted by one decrypt in the other; the demo's revocation states are a trace of `formal/team_revocation.tla` (`formal/team_revocation_trace.tla`) |
 
 ## Run
 
@@ -27,6 +28,10 @@ cargo kani
 
 # TLA+ (tla2tools.jar)
 cd formal && tlc team_revocation.tla -config team_revocation.cfg
+
+# WebAssembly vs native (wasm-pack, node, Java; downloads tla2tools.jar once)
+tests/wasm/run.sh
+tests/wasm/size.sh             # .wasm size per build profile (needs wasm-opt, brotli)
 ```
 
 ## Notes
@@ -39,6 +44,12 @@ cd formal && tlc team_revocation.tla -config team_revocation.cfg
   approval; agent, version, URL and digest each do.
 - The TLA+ model abstracts crypto: re-encryption is the atomic update of
   `vaultReaders`. It checks the protocol, not the age implementation.
+- The WebAssembly build is the same crate without its `native` feature:
+  `src/platform/` swaps the filesystem, environment, clock and git for
+  in-memory versions, and network, hub and cloud code is left out. The trace
+  check maps the demo's real fleet repo (manifest machines, revoked
+  recipients, pending requests, who can decrypt the vault) onto the model's
+  variables after every step.
 
 ## Signed fleet state (ADR 0005)
 

@@ -1,0 +1,3 @@
+# Shared rules
+
+Be concise.

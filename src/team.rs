@@ -302,7 +302,7 @@ pub fn recovery_key(
     if params.get_bool(RECOVERY_KEY_STDIN_PARAM.name) {
         return ctx.read_secret_stdin().map(Some);
     }
-    Ok(std::env::var(RECOVERY_KEY_ENV)
+    Ok(crate::platform::env::var(RECOVERY_KEY_ENV)
         .ok()
         .filter(|v| !v.trim().is_empty())
         .map(|v| SecretValue::new(v.trim().to_string())))

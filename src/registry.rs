@@ -143,15 +143,25 @@ impl Params {
 
 /// Every command Muster knows. Register new commands here.
 pub static COMMANDS: &[CommandSpec] = &[
+    #[cfg(feature = "native")]
     crate::commands::cloud::LINK,
+    #[cfg(feature = "native")]
     crate::commands::cloud::WORKSPACES,
+    #[cfg(feature = "native")]
     crate::commands::cloud::LOGIN,
+    #[cfg(feature = "native")]
     crate::commands::cloud::LOGOUT,
+    #[cfg(feature = "native")]
     crate::commands::cloud::EXPORT,
+    #[cfg(feature = "native")]
     crate::commands::cloud::STATUS,
+    #[cfg(feature = "native")]
     crate::commands::cloud::UNLINK,
+    #[cfg(feature = "native")]
     crate::commands::cloud::PROPOSALS,
+    #[cfg(feature = "native")]
     crate::commands::cloud::PROPOSALS_LIST,
+    #[cfg(feature = "native")]
     crate::commands::cloud::PROPOSALS_RESOLVE,
     crate::commands::provider::LIST,
     crate::commands::provider::ADD,
@@ -175,8 +185,11 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::enroll::SPEC,
     crate::commands::join::SPEC,
     crate::commands::invite::SPEC,
+    #[cfg(feature = "native")]
     crate::commands::hub::INVITE,
+    #[cfg(feature = "native")]
     crate::commands::hub::START,
+    #[cfg(feature = "native")]
     crate::commands::hub::SERVE,
     crate::commands::approve::SPEC,
     crate::commands::reject::SPEC,
@@ -203,12 +216,19 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::secret::DENY,
     crate::commands::secret::LEASES,
     crate::commands::secret::REVOKE,
+    #[cfg(feature = "native")]
     crate::commands::connection::PROVIDERS,
+    #[cfg(feature = "native")]
     crate::commands::connection::APP,
+    #[cfg(feature = "native")]
     crate::commands::connection::ADD,
+    #[cfg(feature = "native")]
     crate::commands::connection::LIST,
+    #[cfg(feature = "native")]
     crate::commands::connection::RM,
+    #[cfg(feature = "native")]
     crate::commands::secret_fetch::FETCH,
+    #[cfg(feature = "native")]
     crate::commands::secret_fetch::SERVICES,
     crate::commands::remote_agent::ADD,
     crate::commands::remote_agent::LIST,
@@ -256,6 +276,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::import::BWS,
     crate::commands::import::CHEZMOI,
     crate::commands::import::CUARTEL,
+    #[cfg(feature = "native")]
     crate::commands::ui::SPEC,
     crate::commands::uninstall::SPEC,
     crate::commands::proposal::CREATE,
@@ -263,6 +284,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::proposal::LIST,
     crate::commands::toggle::ENABLE,
     crate::commands::toggle::DISABLE,
+    #[cfg(feature = "native")]
     crate::mcp::SPEC,
     crate::commands::usage::SPEC,
     crate::commands::trust::SHOW,
@@ -270,6 +292,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::trust::COSIGN,
     crate::commands::trust::CHECKPOINT,
     crate::commands::history::SPEC,
+    #[cfg(feature = "native")]
     crate::commands::completion::SPEC,
     crate::commands::version::SPEC,
 ];

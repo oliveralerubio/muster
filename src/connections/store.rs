@@ -8,8 +8,8 @@
 //! ([`FileTokenStore`]); in Cloud, PostgreSQL encrypted with its master key
 //! (another [`TokenStore`] implementation).
 
+use crate::platform::fs::OpenOptions;
 use std::collections::{BTreeMap, HashSet};
-use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
@@ -210,7 +210,7 @@ fn io(path: &Path, e: std::io::Error) -> MusterError {
 impl TokenStore for FileTokenStore {
     fn load(&self, id: &str) -> Result<Option<TokenRecord>, MusterError> {
         let path = self.path(id)?;
-        let armored = match std::fs::read(&path) {
+        let armored = match crate::platform::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io(&path, e)),
@@ -238,7 +238,7 @@ impl TokenStore for FileTokenStore {
 
     fn delete(&self, id: &str) -> Result<bool, MusterError> {
         let path = self.path(id)?;
-        match std::fs::remove_file(&path) {
+        match crate::platform::fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(io(&path, e)),
@@ -246,7 +246,7 @@ impl TokenStore for FileTokenStore {
     }
 
     fn list(&self) -> Result<Vec<String>, MusterError> {
-        let entries = match std::fs::read_dir(&self.dir) {
+        let entries = match crate::platform::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(io(&self.dir, e)),

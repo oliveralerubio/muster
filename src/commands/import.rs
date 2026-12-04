@@ -267,7 +267,7 @@ fn import_chezmoi(ctx: &mut Context, params: &Params) -> Result<Value, MusterErr
                 );
                 "conflict"
             }
-            None if stored.exists() && !same_contents => {
+            None if crate::platform::exists(&stored) && !same_contents => {
                 conflict(
                     ctx,
                     format!(
@@ -1118,7 +1118,8 @@ fn adopt_instructions(files: &[NativeText]) -> Result<Vec<String>, MusterError> 
     let mut adopted = Vec::new();
     for (path, text) in files {
         // A symlinked file belongs to another tool (a dotfiles repo): leave it.
-        let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        let linked =
+            crate::platform::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         let block = crate::adapters::markdown_block(None, text);
         if linked || read(path)?.as_deref() == Some(block.as_str()) {
             continue;
@@ -1225,7 +1226,7 @@ fn merge_agents(
 }
 
 fn read(path: &Path) -> Result<Option<String>, MusterError> {
-    match std::fs::read_to_string(path) {
+    match crate::platform::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(MusterError::Operational(format!("{}: {e}", path.display()))),
@@ -1236,9 +1237,9 @@ fn write(path: &Path, contents: &str) -> Result<(), MusterError> {
     let io =
         |p: &Path, e: std::io::Error| MusterError::Operational(format!("{}: {e}", p.display()));
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
+        crate::platform::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
     }
-    std::fs::write(path, contents).map_err(|e| io(path, e))
+    crate::platform::fs::write(path, contents).map_err(|e| io(path, e))
 }
 
 /// Merge proposals without overwriting existing endpoints. Only references survive detection.

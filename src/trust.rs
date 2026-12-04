@@ -177,7 +177,7 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
         Ok(m) => m,
         Err(e) => {
             let pinned = TrustAnchor::load(&ctx.state_dir)?.is_some()
-                || ctx.config_dir.join(fleet_state::STATE_FILE).exists();
+                || crate::platform::exists(&ctx.config_dir.join(fleet_state::STATE_FILE));
             if !pinned {
                 return Ok(());
             }
@@ -185,7 +185,7 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
             // Missing and unreadable are different situations: a missing file
             // is restored from a trusted copy, a present but broken one is
             // fixed in place (or restored) — never silently re-signed.
-            let exists = ctx.config_dir.join(crate::manifest::FILE_NAME).exists();
+            let exists = crate::platform::exists(&ctx.config_dir.join(crate::manifest::FILE_NAME));
             let situation = if exists {
                 format!(
                     "muster.toml cannot be read ({e}); fix the file, or restore it from a \
@@ -730,7 +730,7 @@ pub(crate) fn pin_covers_own_scaffold(ctx: &Context) -> bool {
 }
 
 fn git_root_commit(config_dir: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = crate::platform::process::Command::new("git")
         .current_dir(config_dir)
         .args(["rev-list", "--max-parents=0", "HEAD"])
         .output()
@@ -746,7 +746,7 @@ fn git_root_commit(config_dir: &Path) -> Option<String> {
 }
 
 fn git_show_fleet_state(config_dir: &Path, rev: &str) -> Option<FleetState> {
-    let out = std::process::Command::new("git")
+    let out = crate::platform::process::Command::new("git")
         .current_dir(config_dir)
         .args(["show", &format!("{rev}:{}", fleet_state::STATE_FILE)])
         .output()

@@ -1,6 +1,6 @@
 //! Local, reference-only human approvals. The lock covers policy checks,
 //! mutations and audited reveals so a completed revoke blocks subsequent use.
-use std::fs::{File, OpenOptions};
+use crate::platform::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -35,7 +35,7 @@ fn id() -> String {
     format!(
         "{:x}-{:x}",
         time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
-        std::process::id()
+        crate::platform::process::id()
     )
 }
 fn io(e: impl std::fmt::Display) -> MusterError {
@@ -83,7 +83,7 @@ impl Store {
         let lock = options.open(state.join("secret-leases.lock")).map_err(io)?;
         lock.lock().map_err(io)?;
         let path = state.join(FILE);
-        let data = match std::fs::read(&path) {
+        let data = match crate::platform::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
             Err(e) => return Err(io(e)),
@@ -111,10 +111,10 @@ impl Store {
             file.write_all(&serde_json::to_vec_pretty(&self.data).map_err(io)?)
                 .map_err(io)?;
             file.sync_all().map_err(io)?;
-            std::fs::rename(&tmp, &self.path).map_err(io)
+            crate::platform::fs::rename(&tmp, &self.path).map_err(io)
         })();
         if result.is_err() {
-            let _ = std::fs::remove_file(tmp);
+            let _ = crate::platform::fs::remove_file(tmp);
         }
         result
     }

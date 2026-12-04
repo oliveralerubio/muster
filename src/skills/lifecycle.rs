@@ -63,8 +63,8 @@ fn resolve_upstream_skill(
         // Single-skill source (`SKILL.md` or `<dir>/SKILL.md`): never fall back
         // to or switch to a `<name>/SKILL.md` child directory.
         let root_md = root.join("SKILL.md");
-        if std::fs::symlink_metadata(&root_md).is_ok_and(|m| m.file_type().is_file()) {
-            if let Ok(skill_md) = std::fs::read_to_string(&root_md) {
+        if crate::platform::fs::symlink_metadata(&root_md).is_ok_and(|m| m.file_type().is_file()) {
+            if let Ok(skill_md) = crate::platform::fs::read_to_string(&root_md) {
                 if let Some(meta) = parse_frontmatter(&skill_md) {
                     if meta.name.as_deref() == Some(name) && validate_skill_name(name).is_ok() {
                         return Ok(Some((root, meta)));
@@ -76,11 +76,11 @@ fn resolve_upstream_skill(
     }
 
     let child_dir = root.join(name);
-    if std::fs::symlink_metadata(&child_dir).is_ok_and(|m| m.file_type().is_dir())
-        && std::fs::symlink_metadata(child_dir.join("SKILL.md"))
+    if crate::platform::fs::symlink_metadata(&child_dir).is_ok_and(|m| m.file_type().is_dir())
+        && crate::platform::fs::symlink_metadata(child_dir.join("SKILL.md"))
             .is_ok_and(|m| m.file_type().is_file())
     {
-        if let Ok(skill_md) = std::fs::read_to_string(child_dir.join("SKILL.md")) {
+        if let Ok(skill_md) = crate::platform::fs::read_to_string(child_dir.join("SKILL.md")) {
             let meta = parse_frontmatter(&skill_md).unwrap_or_default();
             return Ok(Some((child_dir, meta)));
         }

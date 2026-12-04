@@ -20,7 +20,7 @@ pub(super) fn check(enabled: bool, offline: bool) -> Check {
     if !enabled || offline {
         return Check::skipped("api_keys");
     }
-    let Some(key) = std::env::var("OPENROUTER_API_KEY")
+    let Some(key) = crate::platform::env::var("OPENROUTER_API_KEY")
         .ok()
         .filter(|key| !key.is_empty())
         .map(SecretValue::new)
@@ -43,8 +43,8 @@ pub(super) fn check(enabled: bool, offline: bool) -> Check {
             .with_suggestion("replace OPENROUTER_API_KEY with a valid key")],
         );
     }
-    let endpoint =
-        std::env::var("MUSTER_OPENROUTER_KEY_CHECK_URL").unwrap_or_else(|_| ENDPOINT.to_owned());
+    let endpoint = crate::platform::env::var("MUSTER_OPENROUTER_KEY_CHECK_URL")
+        .unwrap_or_else(|_| ENDPOINT.to_owned());
     let local = endpoint
         .strip_prefix("http://")
         .and_then(|rest| rest.split_once('/'))

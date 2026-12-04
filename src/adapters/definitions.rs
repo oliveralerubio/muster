@@ -543,7 +543,10 @@ fn signed_message(definitions: &str) -> Vec<u8> {
 fn trusted_keys() -> Vec<String> {
     let mut keys: Vec<String> = TRUSTED_KEYS.iter().map(|k| (*k).to_owned()).collect();
     if cfg!(debug_assertions) {
-        if let Some(key) = std::env::var(TEST_KEY_ENV).ok().filter(|k| !k.is_empty()) {
+        if let Some(key) = crate::platform::env::var(TEST_KEY_ENV)
+            .ok()
+            .filter(|k| !k.is_empty())
+        {
             keys.push(key);
         }
     }
@@ -625,7 +628,9 @@ pub fn configure(state_dir: &Path, config_dir: &Path) {
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    crate::platform::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
 }
 
 fn cache_mtime() -> Option<SystemTime> {
@@ -671,7 +676,7 @@ fn load(cache_mtime: Option<SystemTime>) -> Active {
 
 /// The cached envelope, verified again (`None` = no cache).
 fn read_cache(state_dir: &Path) -> Option<Result<(Definitions, String), MusterError>> {
-    let text = std::fs::read_to_string(state_dir.join(CACHE_FILE)).ok()?;
+    let text = crate::platform::fs::read_to_string(state_dir.join(CACHE_FILE)).ok()?;
     Some(open(&text))
 }
 
@@ -695,7 +700,7 @@ pub fn executable(binary: &str) -> Option<PathBuf> {
     crate::installer::bin_dir()
         .ok()
         .map(|dir| dir.join(binary))
-        .filter(|path| path.is_file())
+        .filter(|path| crate::platform::is_file(&path))
         .or_else(|| crate::machine::find_executable(binary))
 }
 
@@ -719,14 +724,14 @@ pub fn installed_version(adapter: &Adapter) -> Option<Version> {
     let exe = executable(&binary_name(adapter))?;
     // A symlink switched to another release is another file, and the pin can
     // name the version of a silent executable.
-    let real = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    let real = crate::platform::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
     let lock = CONFIG_DIR
         .get()
         .and_then(|dir| mtime(&dir.join("muster.lock")));
     let stamp = (
         real.clone(),
         mtime(&real),
-        std::fs::metadata(&real)
+        crate::platform::fs::metadata(&real)
             .map(|m| m.len())
             .unwrap_or_default(),
         lock,
@@ -1630,7 +1635,7 @@ pub(crate) fn url() -> Result<(String, crate::installer::FetchPolicy), MusterErr
 }
 
 fn now() -> u64 {
-    SystemTime::now()
+    crate::platform::time::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or_default()
@@ -1645,7 +1650,8 @@ struct Status {
 }
 
 fn read_status(state_dir: &Path) -> Option<Status> {
-    serde_json::from_str(&std::fs::read_to_string(state_dir.join(STATUS_FILE)).ok()?).ok()
+    serde_json::from_str(&crate::platform::fs::read_to_string(state_dir.join(STATUS_FILE)).ok()?)
+        .ok()
 }
 
 fn write_status(state_dir: &Path, status: &Status) {
@@ -1659,12 +1665,12 @@ fn write_status(state_dir: &Path, status: &Status) {
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), MusterError> {
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp-{}", std::process::id()));
+    tmp.push(format!(".tmp-{}", crate::platform::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, path))
+    crate::platform::fs::write(&tmp, text)
+        .and_then(|()| crate::platform::fs::rename(&tmp, path))
         .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = crate::platform::fs::remove_file(&tmp);
             MusterError::Operational(format!("cannot write {}: {e}", path.display()))
         })
 }
@@ -1720,7 +1726,7 @@ fn fetch_and_adopt(state_dir: &Path, dry_run: bool) -> Result<Value, MusterError
 /// `muster sync`'s check: at most daily (hourly after a failure), never
 /// fatal, off with `MUSTER_ADAPTER_DEFINITIONS_UPDATE=off`.
 pub fn refresh_if_due(state_dir: &Path) -> (Option<Value>, Option<Diagnostic>) {
-    if std::env::var(UPDATE_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
+    if crate::platform::env::var(UPDATE_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
         return (None, None);
     }
     if let Some(status) = read_status(state_dir) {

@@ -16,7 +16,7 @@ pub const NATIVE_FILES: &[&str] = &[
 pub fn scan(dir: &Path) -> Result<BTreeMap<String, AiProvider>, MusterError> {
     let mut ai_providers = BTreeMap::new();
     for file in NATIVE_FILES {
-        let text = match std::fs::read_to_string(dir.join(file)) {
+        let text = match crate::platform::fs::read_to_string(dir.join(file)) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(invalid(file)),

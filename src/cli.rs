@@ -12,7 +12,6 @@ use serde_json::Value;
 
 use crate::cli_help;
 use crate::cli_suggest;
-use crate::commands::mcp_server;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
 use crate::output::{self, Envelope, Format};
@@ -265,144 +264,8 @@ fn secret_exec(globals: Globals, params: &Params) -> i32 {
     code
 }
 
-/// Run one registry command and build its envelope and exit code. Shared by
-/// the CLI and the MCP server so both report exactly the same result. With
-/// `interactive = false` confirmations never prompt (`--yes` or exit 2).
-pub fn execute(
-    spec: &'static CommandSpec,
-    globals: Globals,
-    params: &Params,
-    interactive: bool,
-) -> (Envelope, i32) {
-    let spec = if spec.name == mcp_server::BUILTIN.name
-        && !params.get_bool("on")
-        && !params.get_bool("off")
-    {
-        &mcp_server::BUILTIN_STATUS
-    } else {
-        spec
-    };
-    let expect_signer = params.get_string("expect-signer").map(str::to_owned);
-    let expect_state = params.get_string("expect-state").map(str::to_owned);
-    // A Cloud pull joins a possibly different history: the signer the user
-    // expects is the REMOTE fleet's, never the local scaffold's own key.
-    let sync_cloud_pull =
-        spec.name == "sync" && params.get_bool("pull") && params.get_string("remote").is_none();
-    // A plain `doctor` only reads: it must not create `state_dir` or
-    // `mutation.lock` on a machine that was never initialized.
-    let read_only = spec.name == "doctor" && !params.get_bool("fix");
-    let read_only_override = spec.name == "skill.add" && params.get_bool("list");
-    execute_with(
-        spec,
-        globals,
-        interactive,
-        (
-            expect_signer,
-            expect_state,
-            sync_cloud_pull,
-            read_only_override,
-        ),
-        read_only,
-        |ctx| (spec.handler)(ctx, params),
-    )
-}
-
-/// Shared envelope handling for web-only input that must never enter Params.
-pub(crate) fn execute_with(
-    spec: &'static CommandSpec,
-    globals: Globals,
-    interactive: bool,
-    (expect_signer, expect_state, sync_cloud_pull, read_only_override): (
-        Option<String>,
-        Option<String>,
-        bool,
-        bool,
-    ),
-    read_only: bool,
-    handler: impl FnOnce(&mut Context) -> Result<Value, MusterError>,
-) -> (Envelope, i32) {
-    let mutating = spec.mutating && !read_only_override;
-    let (result, mut diagnostics, failed) = match Context::new(globals) {
-        Ok(mut ctx) => {
-            ctx.is_tty &= interactive;
-            ctx.expect_signer = expect_signer;
-            ctx.expect_state = expect_state;
-            ctx.sync_cloud_pull = sync_cloud_pull;
-            ctx.read_only = read_only;
-            // One mutation at a time per machine, so a concurrent command can
-            // never clobber a live revocation stage or a half-written commit.
-            // `init` acquires the lock after its preflight checks so a refused
-            // init never creates `state_dir` or `mutation.lock`.
-            // `self update` changes no state under `state_dir`: it serializes
-            // on a lock next to the executable instead (`self_update.rs`).
-            // `connection.add` takes it only to store the result, never while
-            // the person is in the browser (see `connection::finish`).
-            let deferred = spec.name == crate::commands::connection::ADD.name;
-            let lock = if mutating
-                && !read_only
-                && !ctx.dry_run
-                && spec.name != "init"
-                && spec.name != crate::commands::self_update::UPDATE.name
-                && !deferred
-            {
-                let wait = if spec.name == "sync" {
-                    std::time::Duration::ZERO
-                } else {
-                    crate::lock::wait_budget()
-                };
-                crate::lock::acquire_for(&ctx.state_dir, wait).map(Some)
-            } else {
-                Ok(None)
-            };
-            let result = match lock {
-                // A scheduled sync yields to a running command instead of failing.
-                Err(err)
-                    if spec.name == "sync"
-                        && matches!(err.unreported(), MusterError::Operational(_)) =>
-                {
-                    ctx.diag(crate::output::Diagnostic::new(
-                        crate::output::Severity::Info,
-                        "sync_skipped_locked",
-                        "another muster command is running",
-                    ));
-                    Ok(serde_json::json!({"skipped": "locked", "applied": false}))
-                }
-                Err(e) => Err(e),
-                Ok(_held) => {
-                    let guard = if read_only_override {
-                        Ok(())
-                    } else {
-                        match spec.scope() {
-                            registry::CommandScope::Fleet => {
-                                crate::trust::guard(&mut ctx, spec.name, mutating && !deferred)
-                            }
-                            registry::CommandScope::LocalAccount => Ok(()),
-                        }
-                    };
-                    guard.and_then(|()| handler(&mut ctx))
-                }
-            };
-            (result, ctx.take_diagnostics(), ctx.failed())
-        }
-        Err(err) => (Err(err), Vec::new(), false),
-    };
-    let (ok, result, code) = match result {
-        Ok(value) if failed => (false, value, 1),
-        Ok(value) => (true, value, 0),
-        Err(err) => {
-            let mut diagnostic = err.to_diagnostic();
-            if err.code() == "confirmation_required" && diagnostic.suggestion.is_none() {
-                let command = spec.name.replace('.', " ");
-                diagnostic = diagnostic.with_suggestion(format!(
-                    "Repeat `muster {command}` with the same arguments and add --yes."
-                ));
-            }
-            diagnostics.push(diagnostic);
-            (false, Value::Null, err.exit_code())
-        }
-    };
-    (Envelope::new(spec.name, ok, result, diagnostics), code)
-}
+pub use crate::dispatch::execute;
+pub(crate) use crate::dispatch::execute_with;
 
 /// The full clap parser: global options plus one (nested) subcommand per spec.
 pub fn command() -> Command {

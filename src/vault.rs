@@ -6,8 +6,8 @@
 //! - `vault/<group>.age`       armored age ciphertext of [`GroupData`] JSON
 //! - `vault/<group>.meta.json` names, timestamps and recipients only
 
+use crate::platform::fs;
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -164,7 +164,9 @@ impl Vault {
     ) -> Result<(), MusterError> {
         validate_segment("group", group)?;
         validate_segment("secret name", name)?;
-        let mut data = if self.age_path(group).exists() || self.meta_path(group).exists() {
+        let mut data = if crate::platform::exists(&self.age_path(group))
+            || crate::platform::exists(&self.meta_path(group))
+        {
             self.ensure_pair(group)?;
             let data = self.read_verified_readers(group, id)?;
             self.verify_recipients(group, &data.recipients)?;
@@ -246,7 +248,10 @@ impl Vault {
         validate_segment("group", group)?;
         let age = self.age_path(group);
         let meta = self.meta_path(group);
-        match (age.exists(), meta.exists()) {
+        match (
+            crate::platform::exists(&age),
+            crate::platform::exists(&meta),
+        ) {
             (true, true) => Ok(()),
             (false, false) => Err(MusterError::Operational(format!(
                 "secret group '{group}' does not exist"
@@ -303,7 +308,7 @@ impl Vault {
         recipients: &[String],
     ) -> Result<(), MusterError> {
         let config_dir = self.dir.parent().unwrap_or(&self.dir);
-        if !config_dir.join(crate::manifest::FILE_NAME).exists() {
+        if !crate::platform::exists(&config_dir.join(crate::manifest::FILE_NAME)) {
             return Ok(());
         }
         let manifest = Manifest::load(config_dir)?;
@@ -323,7 +328,7 @@ impl Vault {
     /// re-encrypts to that set, never to a set the payload brought along.
     fn verify_group_exact(&self, group: &str, carried: &[String]) -> Result<(), MusterError> {
         let config_dir = self.dir.parent().unwrap_or(&self.dir);
-        if !config_dir.join(crate::manifest::FILE_NAME).exists() {
+        if !crate::platform::exists(&config_dir.join(crate::manifest::FILE_NAME)) {
             return Ok(());
         }
         let manifest = Manifest::load(config_dir)?;
@@ -467,14 +472,14 @@ impl Vault {
                     message,
                 })
             };
-            if !age_path.is_file() {
+            if !crate::platform::is_file(&age_path) {
                 problem(
                     &meta_path,
                     format!("{group}.age is missing (metadata without ciphertext)"),
                 );
                 continue;
             }
-            if !meta_path.is_file() {
+            if !crate::platform::is_file(&meta_path) {
                 problem(
                     &age_path,
                     format!("{group}.meta.json is missing (ciphertext without metadata)"),
@@ -532,7 +537,7 @@ impl Vault {
     fn read(&self, group: &str, id: &Identity) -> Result<GroupData, MusterError> {
         validate_segment("group", group)?;
         let path = self.age_path(group);
-        if !path.exists() {
+        if !crate::platform::exists(&path) {
             return Err(MusterError::Operational(format!(
                 "secret group '{group}' does not exist"
             )));
@@ -726,7 +731,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MusterError> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(
         ".tmp-{}-{}",
-        std::process::id(),
+        crate::platform::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let tmp = PathBuf::from(tmp);

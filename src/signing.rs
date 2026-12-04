@@ -5,7 +5,7 @@
 //! The offline recovery key derives a deterministic signing key, so the
 //! break-glass path can sign too without storing anything new offline.
 
-use std::fs;
+use crate::platform::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -58,7 +58,7 @@ impl Signer {
 
     fn save(&self, path: &Path) -> Result<(), MusterError> {
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(format!(".tmp-{}", std::process::id()));
+        tmp.push(format!(".tmp-{}", crate::platform::process::id()));
         let tmp = std::path::PathBuf::from(tmp);
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);

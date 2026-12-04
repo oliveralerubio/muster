@@ -531,7 +531,7 @@ fn allow(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let after = manifest.secrets.get(&reference).cloned();
     let changed = current != after;
     let original_text =
-        std::fs::read_to_string(ctx.config_dir.join(crate::manifest::FILE_NAME)).ok();
+        crate::platform::fs::read_to_string(ctx.config_dir.join(crate::manifest::FILE_NAME)).ok();
     let result_policy = if changed {
         crate::audit::record(&ctx.state_dir, "secret.allow", &reference)?;
         manifest.save(&ctx.config_dir)?;
@@ -542,7 +542,10 @@ fn allow(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             Ok(committed) => committed,
             Err(e) => {
                 if let Some(text) = original_text {
-                    let _ = std::fs::write(ctx.config_dir.join(crate::manifest::FILE_NAME), text);
+                    let _ = crate::platform::fs::write(
+                        ctx.config_dir.join(crate::manifest::FILE_NAME),
+                        text,
+                    );
                 }
                 return Err(e);
             }
@@ -836,7 +839,7 @@ fn apply_cloud_change(
     // re-encryption restores the manifest AND every file of the affected
     // groups (ciphertext and metadata), so nothing is left half applied.
     let read = |path: &std::path::Path| {
-        std::fs::read(path)
+        crate::platform::fs::read(path)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", path.display())))
     };
     let path = ctx.config_dir.join(crate::manifest::FILE_NAME);
@@ -852,7 +855,7 @@ fn apply_cloud_change(
         Ok(groups) => groups,
         Err(e) => {
             for (file, bytes) in &snapshot {
-                if std::fs::read(file).ok().as_ref() != Some(bytes) {
+                if crate::platform::fs::read(file).ok().as_ref() != Some(bytes) {
                     crate::vault::write_atomic(file, bytes)?;
                 }
             }
@@ -1254,7 +1257,8 @@ fn authorize_secret_use(
         Ok(m) => Some(m),
         Err(e) if e.code() == "not_initialized" => {
             let pin_exists = crate::fleet_state::TrustAnchor::load(&ctx.state_dir)?.is_some();
-            let state_exists = ctx.config_dir.join(crate::fleet_state::STATE_FILE).exists();
+            let state_exists =
+                crate::platform::exists(&ctx.config_dir.join(crate::fleet_state::STATE_FILE));
             if pin_exists || state_exists {
                 return Err(MusterError::Security(
                     "cannot reveal secret: muster.toml is missing but a trust pin or signed fleet state exists".into(),
@@ -1279,7 +1283,7 @@ fn authorize_secret_use(
                 .is_some_and(|p| !p.allow_list().is_empty() || p.approval == SecretApproval::Each);
         if restricted {
             let candidates: Vec<&str> =
-                crate::adapters::detect_calling_agents(|k| std::env::var(k).ok());
+                crate::adapters::detect_calling_agents(|k| crate::platform::env::var(k).ok());
             // The suggestion must satisfy every restricted reference in the call.
             let restricted_policies: Vec<&crate::manifest::SecretPolicy> = manifest
                 .as_ref()
@@ -1348,7 +1352,8 @@ pub(crate) fn declared_actor(
     if let Some(actor) = ctx.audit_actor.clone() {
         return Ok(Some(actor));
     }
-    let signals = crate::adapters::detect_calling_agent_signals(|k| std::env::var(k).ok());
+    let signals =
+        crate::adapters::detect_calling_agent_signals(|k| crate::platform::env::var(k).ok());
     let [(id, signal)] = signals.as_slice() else {
         return Ok(None);
     };
@@ -1969,7 +1974,7 @@ pub(crate) fn prompt_secret_gui(
         description.push_str(&format!("\nReason: {r}"));
     }
 
-    if let Some(program) = std::env::var_os(ASKPASS_ENV).filter(|v| !v.is_empty()) {
+    if let Some(program) = crate::platform::env::var_os(ASKPASS_ENV).filter(|v| !v.is_empty()) {
         return run_askpass_program(
             &program,
             &reference,
@@ -1987,7 +1992,7 @@ pub(crate) fn prompt_secret_gui(
         ));
     }
 
-    let forced_backend = std::env::var(BACKEND_ENV)
+    let forced_backend = crate::platform::env::var(BACKEND_ENV)
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -2037,9 +2042,9 @@ pub(crate) fn prompt_secret_gui(
 
 fn has_graphical_session() -> bool {
     cfg!(target_os = "macos")
-        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-        || std::env::var_os(BROWSER_ENV).is_some_and(|v| !v.is_empty())
+        || crate::platform::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || crate::platform::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || crate::platform::env::var_os(BROWSER_ENV).is_some_and(|v| !v.is_empty())
 }
 
 fn run_askpass_program(
@@ -2310,6 +2315,7 @@ fn parse_secret_bytes(bytes: Vec<u8>, empty_msg: &str) -> Result<SecretValue, Mu
 /// Ephemeral localhost web dialog fallback (`127.0.0.1:0`).
 /// Never writes the one-time token or URL to stdout/stderr; opens the browser
 /// directly and accepts a single write-only submission.
+#[cfg(feature = "native")]
 fn prompt_via_local_web(
     ctx: &Context,
     reference: &str,
@@ -2317,9 +2323,10 @@ fn prompt_via_local_web(
     reason: Option<&str>,
     allow: &[String],
 ) -> Result<SecretValue, MusterError> {
+    use crate::platform::time::Instant;
     use secrecy::zeroize::Zeroize;
     use std::io::Read;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tiny_http::{Method, Response, Server};
 
     let server = Server::http("127.0.0.1:0").map_err(|e| {
@@ -2354,7 +2361,7 @@ fn prompt_via_local_web(
     ));
     launch_prompt_browser(&url)?;
 
-    let timeout_ms = std::env::var(TIMEOUT_ENV)
+    let timeout_ms = crate::platform::env::var(TIMEOUT_ENV)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300_000);
@@ -2496,13 +2503,14 @@ fn prompt_via_local_web(
 
 pub(crate) fn launch_prompt_browser(url: &str) -> Result<(), MusterError> {
     use std::process::{Command, Stdio};
-    let program = if let Some(custom) = std::env::var_os(BROWSER_ENV).filter(|v| !v.is_empty()) {
-        custom
-    } else if cfg!(target_os = "macos") {
-        "open".into()
-    } else {
-        "xdg-open".into()
-    };
+    let program =
+        if let Some(custom) = crate::platform::env::var_os(BROWSER_ENV).filter(|v| !v.is_empty()) {
+            custom
+        } else if cfg!(target_os = "macos") {
+            "open".into()
+        } else {
+            "xdg-open".into()
+        };
     Command::new(program)
         .arg(url)
         .stdin(Stdio::null())
@@ -2515,10 +2523,12 @@ pub(crate) fn launch_prompt_browser(url: &str) -> Result<(), MusterError> {
         })
 }
 
+#[cfg(feature = "native")]
 fn prompt_header(name: &str, value: &str) -> tiny_http::Header {
     tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid static header")
 }
 
+#[cfg(feature = "native")]
 fn prompt_host_allowed(request: &tiny_http::Request, port: u16) -> bool {
     let allowed = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     let host_ok = request
@@ -2538,6 +2548,7 @@ fn prompt_host_allowed(request: &tiny_http::Request, port: u16) -> bool {
     host_ok && origin_ok
 }
 
+#[cfg(feature = "native")]
 fn prompt_has_cookie(request: &tiny_http::Request, expected: &str) -> bool {
     request
         .headers()
@@ -2546,6 +2557,20 @@ fn prompt_has_cookie(request: &tiny_http::Request, expected: &str) -> bool {
         .flat_map(|h| h.value.as_str().split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
         .any(|(k, v)| k == "muster_prompt" && constant_time_eq_str(expected, v))
+}
+
+/// Without the `native` feature there is no localhost web server to prompt on.
+#[cfg(not(feature = "native"))]
+fn prompt_via_local_web(
+    _ctx: &Context,
+    _reference: &str,
+    _rotate: bool,
+    _reason: Option<&str>,
+    _allow: &[String],
+) -> Result<SecretValue, MusterError> {
+    Err(MusterError::Unavailable(
+        "no secret prompt is available in this build; pass the value on stdin".into(),
+    ))
 }
 
 fn constant_time_eq_str(a: &str, b: &str) -> bool {

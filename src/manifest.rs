@@ -531,7 +531,7 @@ impl Manifest {
     /// operational error (the repo is not initialized).
     pub fn load(config_dir: &Path) -> Result<Self, MusterError> {
         let path = config_dir.join(FILE_NAME);
-        let text = match std::fs::read_to_string(&path) {
+        let text = match crate::platform::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(MusterError::Operational(format!(
@@ -550,7 +550,7 @@ impl Manifest {
     /// vault. `None` when there is no manifest; an unparsable one fails closed.
     pub fn vault_policy(config_dir: &Path) -> Result<Option<VaultPolicy>, MusterError> {
         let path = config_dir.join(FILE_NAME);
-        let text = match std::fs::read_to_string(&path) {
+        let text = match crate::platform::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(MusterError::Operational(format!("{}: {e}", path.display()))),
@@ -847,21 +847,21 @@ pub fn json_schema() -> Value {
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp.{}", std::process::id()));
+    tmp.push(format!(".tmp.{}", crate::platform::process::id()));
     let tmp = PathBuf::from(tmp);
     let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        if let Ok(meta) = std::fs::metadata(path) {
+        let mut file = crate::platform::fs::File::create(&tmp)?;
+        if let Ok(meta) = crate::platform::fs::metadata(path) {
             // Keep the existing file mode (e.g. a private manifest).
             file.set_permissions(meta.permissions())?;
         }
         file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        crate::platform::fs::rename(&tmp, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = crate::platform::fs::remove_file(&tmp);
     }
     result
 }

@@ -116,7 +116,8 @@ pub(super) fn approve_with_identity(
     // proposal: fetch it from the linked workspace when it has not reached
     // this repository yet. Over a Git remote it was pushed by `enroll` /
     // `join`: pull it (verified like `sync --pull`) when it is not here yet.
-    let request_missing = !EnrollmentRequest::file_path(&ctx.config_dir, name).exists();
+    let request_missing =
+        !crate::platform::exists(&EnrollmentRequest::file_path(&ctx.config_dir, name));
     let mut git_fetch = None;
     if let Some(link) = crate::cloud_client::CloudLink::load(&ctx.state_dir)? {
         if EnrollmentRequest::load(&ctx.config_dir, name).is_err() {

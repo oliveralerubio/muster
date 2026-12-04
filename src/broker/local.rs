@@ -3,7 +3,7 @@
 //! `history.jsonl` for audit and the vault (or any secret provider) for
 //! values. All of it lives on the machine that runs `muster mcp --http`.
 
-use std::fs::{File, OpenOptions};
+use crate::platform::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -136,7 +136,7 @@ impl LocalIdentities {
     }
 
     fn read(&self) -> Result<IdentityData, MusterError> {
-        match std::fs::read(self.state_dir.join(IDENTITIES_FILE)) {
+        match crate::platform::fs::read(self.state_dir.join(IDENTITIES_FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(io),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(IdentityData::default()),
             Err(e) => Err(io(e)),
@@ -145,7 +145,7 @@ impl LocalIdentities {
 
     fn write(&self, data: &IdentityData) -> Result<(), MusterError> {
         let path = self.state_dir.join(IDENTITIES_FILE);
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let tmp = path.with_extension(format!("tmp.{}", crate::platform::process::id()));
         let result = (|| {
             let mut options = OpenOptions::new();
             options.write(true).create(true).truncate(true);
@@ -155,10 +155,10 @@ impl LocalIdentities {
             file.write_all(&serde_json::to_vec_pretty(data).map_err(io)?)
                 .map_err(io)?;
             file.sync_all().map_err(io)?;
-            std::fs::rename(&tmp, &path).map_err(io)
+            crate::platform::fs::rename(&tmp, &path).map_err(io)
         })();
         if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = crate::platform::fs::remove_file(&tmp);
         }
         result
     }

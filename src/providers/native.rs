@@ -67,7 +67,7 @@ impl Provider for Native {
 
     fn check(&mut self) -> Result<(), MusterError> {
         self.identity()?;
-        if !self.config_dir.join("vault").is_dir() {
+        if !crate::platform::is_dir(&self.config_dir.join("vault")) {
             return Err(ProviderError::new(
                 ProviderErrorKind::Unavailable,
                 format!(
