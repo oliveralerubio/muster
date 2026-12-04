@@ -463,8 +463,12 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         "enabling automatic sync",
         &format!("{bin} --format json schedule enable --yes"),
     ) {
-        if sched["result"]["enabled"] == true {
+        if sched["result"]["enabled"] == true && sched["result"]["active"] != false {
             steps.push(format!("enabled automatic sync on {host}"));
+        } else if sched["result"]["enabled"] == true {
+            steps.push(format!(
+                "installed the sync timer on {host}, but its scheduler did not start it; run `muster schedule enable` there in a login session"
+            ));
         }
     }
 

@@ -284,7 +284,7 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     for (path, text) in &files {
         write_file(path, text)?;
     }
-    match backend {
+    let active = match backend {
         Backend::Systemd => activate(
             ctx,
             "systemctl",
@@ -306,11 +306,15 @@ fn enable(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                     .stderr(Stdio::null())
                     .status();
             }
-            activate(ctx, "launchctl", &[&["load", "-w", &plist]]);
+            activate(ctx, "launchctl", &[&["load", "-w", &plist]])
         }
         Backend::Manual => unreachable!("handled above"),
-    }
-    Ok(result(true))
+    };
+    let mut done = result(true);
+    // The unit files are in place either way; `active` says whether the
+    // scheduler accepted them (no user systemd session in a container, say).
+    done["active"] = json!(active);
+    Ok(done)
 }
 
 fn disable(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
@@ -411,7 +415,8 @@ pub fn remove_units(ctx: &mut Context) -> Result<Vec<PathBuf>, MusterError> {
 
 /// Run the backend's control tool if present. Failures are warnings: the
 /// unit files are in place and the user can load them by hand.
-fn activate(ctx: &mut Context, tool: &str, calls: &[&[&str]]) {
+/// Run the scheduler commands; false (with a diagnostic) when one fails.
+fn activate(ctx: &mut Context, tool: &str, calls: &[&[&str]]) -> bool {
     let Some(exe) = machine::find_executable(tool) else {
         let commands: Vec<String> = calls
             .iter()
@@ -422,7 +427,7 @@ fn activate(ctx: &mut Context, tool: &str, calls: &[&[&str]]) {
             "scheduler_not_loaded",
             format!("`{tool}` is not on PATH; run: {}", commands.join(" && ")),
         ));
-        return;
+        return false;
     };
     for args in calls {
         let output = Command::new(&exe).args(*args).stdin(Stdio::null()).output();
@@ -436,8 +441,9 @@ fn activate(ctx: &mut Context, tool: &str, calls: &[&[&str]]) {
             "scheduler_activation_failed",
             format!("`{tool} {}` failed: {failure}", args.join(" ")),
         ));
-        return;
+        return false;
     }
+    true
 }
 
 fn write_file(path: &Path, text: &str) -> Result<(), MusterError> {
