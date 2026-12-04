@@ -930,11 +930,13 @@ fn install_command_matches_install_script() {
             let looks_like_install = ((cmd.starts_with("curl ") || cmd.starts_with("wget "))
                 && cmd.contains("install.sh"))
                 || install_pipe_re.is_match(cmd);
-            // The second machine runs the same command with the invite.
-            let join_form = expected
-                .strip_suffix(" sh")
-                .is_some_and(|pipe| cmd == &format!("{pipe} MUSTER_INVITE=mj1... sh"));
-            if looks_like_install && !join_form {
+            // The same command with an invite (second machine) or without setup (agent recipe).
+            let env_form = expected.strip_suffix(" sh").is_some_and(|pipe| {
+                ["MUSTER_INVITE=mj1...", "MUSTER_NO_SETUP=1"]
+                    .iter()
+                    .any(|env| cmd == &format!("{pipe} {env} sh"))
+            });
+            if looks_like_install && !env_form {
                 assert_eq!(
                     cmd, &expected,
                     "{rel} contains mismatched install command `{cmd}`; expected `{expected}` from install.sh"
