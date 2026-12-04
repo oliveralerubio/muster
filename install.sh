@@ -196,7 +196,7 @@ ensure_git() {
     have git && return 0
     log "Muster needs git; installing it..."
     if have apt-get; then
-        as_root sh -c 'DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git >/dev/null'
+        as_root sh -c 'DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git >/dev/null 2>&1'
     elif have dnf; then
         as_root dnf install -y -q git
     elif have yum; then
@@ -293,6 +293,12 @@ main() {
         ensure_git
         ensure_path
         log ""
+        # `curl ... | sh` feeds this script on stdin: give `muster join` the
+        # terminal instead, so it can ask before installing the team's code
+        # (MCP servers, hooks) on this machine.
+        if [ -t 1 ] && { : </dev/tty; } 2>/dev/null; then
+            exec "$MUSTER_INSTALL_DIR/muster" join "$join_token" </dev/tty
+        fi
         exec "$MUSTER_INSTALL_DIR/muster" join "$join_token"
     fi
     warn_if_not_in_path
