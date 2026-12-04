@@ -444,15 +444,17 @@ pub(crate) fn verify_anchored(
     {
         // A signer named in advance (`--expect-signer` or an invitation link
         // from the admin) was already checked out of band: nothing to ask.
-        if ctx.expect_signer.is_some() {
-            return Ok(result);
-        }
+        let check = if ctx.expect_signer.is_some() {
+            "it matches the signer you were given"
+        } else {
+            "check this fingerprint out of band with the admin who approved you (or pass \
+             --expect-signer)"
+        };
         ctx.diag(Diagnostic::new(
             Severity::Info,
             "fleet_signer_pinned",
             format!(
-                "pinned fleet signer {} at epoch {epoch}; check this fingerprint out of band \
-                 with the admin who approved you (or pass --expect-signer)",
+                "pinned fleet signer {} at epoch {epoch}; {check}",
                 signing::fingerprint(signer)
             ),
         ));
