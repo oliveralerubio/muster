@@ -538,6 +538,7 @@ fn a_repo_change_before_the_first_host_sync_still_needs_approval() {
         assert!(Std::new("git")
             .arg("-C")
             .arg(fleet.alice.config_dir())
+            .args(["-c", "user.name=Mallory", "-c", "user.email=m@example.com"])
             .args(args)
             .status()
             .unwrap()
