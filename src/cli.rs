@@ -1,13 +1,17 @@
 //! Thin CLI adapter: the clap parser is built from `registry::COMMANDS`, so the
 //! CLI, MCP, web API and `muster schema` all describe the same commands.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clap::builder::PossibleValuesParser;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Arg, ArgAction, ArgMatches, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command, ValueHint};
 use serde_json::Value;
 
+use crate::cli_help;
+use crate::cli_suggest;
 use crate::commands::mcp_server;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
@@ -41,15 +45,26 @@ where
             .into_iter()
             .find(|flag| p.get_int(flag).is_some() || !p.get_list(flag).is_empty());
         if let Some(flag) = http_only {
-            eprintln!("muster mcp: error[usage]: --{flag} needs --http <addr>");
-            return 2;
+            let err = MusterError::Usage(format!("--{flag} needs --http <addr>"));
+            if globals.format == Some(Format::Json) {
+                let envelope =
+                    Envelope::new(spec.name, false, Value::Null, vec![err.to_diagnostic()]);
+                output::render(&envelope, Format::Json, globals.quiet);
+            } else {
+                eprintln!("muster mcp: error[usage]: {err}");
+            }
+            return err.exit_code();
         }
         let pinned = p.get_string("agent").map(str::to_owned);
         return crate::mcp::serve(globals, pinned);
     }
     let (format, quiet) = (globals.format.unwrap_or(Format::Text), globals.quiet);
     let mut p = params(spec, sub);
-    // `--expect-signer` / `MUSTER_EXPECT_SIGNER` apply to every command.
+    // Global flags that also appear in some command `ParamSpec`s are lifted
+    // from root/globals so subcommands never shadow `-y` or `--expect-*`.
+    if globals.yes && spec.params.iter().any(|param| param.name == "yes") {
+        p.set("yes", Value::Bool(true));
+    }
     if p.get_string("expect-state").is_none() {
         if let Some(state) = matches.get_one::<String>("expect-state") {
             p.set("expect-state", Value::from(state.as_str()));
@@ -64,6 +79,12 @@ where
         return secret_exec(globals, &p);
     }
     let (envelope, code) = execute(spec, globals, &p, true);
+    if spec.name == crate::commands::ui::SPEC.name && envelope.ok && envelope.result.is_null() {
+        if format == Format::Text {
+            output::render_stderr(&envelope.diagnostics, quiet);
+        }
+        return code;
+    }
     output::render(&envelope, format, quiet);
     code
 }
@@ -103,7 +124,48 @@ fn parse_args(args: &[OsString]) -> Result<ArgMatches, clap::Error> {
             .filter(|matches| leaf(matches).0 == crate::commands::mcp_server::ADD.name)
             .ok_or(error);
     }
+    if error.kind() == ErrorKind::UnknownArgument && is_completion_invocation(args) {
+        if let Some(expanded) = normalize_completion_shell_flag(args) {
+            return parser.try_get_matches_from(expanded);
+        }
+    }
     Err(error)
+}
+
+fn is_completion_invocation(args: &[OsString]) -> bool {
+    args.iter().skip(1).take_while(|a| *a != "--").any(|a| {
+        matches!(
+            a.to_str(),
+            Some("completion" | "completions" | "generate-shell-completion")
+        )
+    })
+}
+
+/// Accept `gh`-style `muster completion -s <shell>` / `--shell <shell>` by
+/// rewriting the flag to the positional `<shell>` argument.
+fn normalize_completion_shell_flag(args: &[OsString]) -> Option<Vec<OsString>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut changed = false;
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        let s = arg.to_string_lossy();
+        if s == "-s" || s == "--shell" {
+            let val = iter.next()?;
+            out.push(val.clone());
+            changed = true;
+        } else if let Some(val) = s.strip_prefix("--shell=") {
+            out.push(OsString::from(val));
+            changed = true;
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    changed.then_some(out)
 }
 
 fn secret_exec(globals: Globals, params: &Params) -> i32 {
@@ -267,34 +329,41 @@ pub(crate) fn execute_with(
 
 /// The full clap parser: global options plus one (nested) subcommand per spec.
 pub fn command() -> Command {
-    let flag = |name: &'static str, help: &'static str| {
+    let flag = |name: &'static str, short: char, help: &'static str| {
         Arg::new(name)
+            .short(short)
             .long(name)
             .help(help)
             .action(ArgAction::SetTrue)
             .global(true)
+            .help_heading("Global options")
     };
     let root = Command::new(ROOT)
         .about("Sync machines, AI agent configuration and secrets")
         .version(env!("CARGO_PKG_VERSION"))
+        .styles(cli_help::styles())
         .subcommand_required(true)
         .arg_required_else_help(true)
         .arg(
             Arg::new("config")
                 .long("config")
                 .value_name("PATH")
+                .value_hint(ValueHint::DirPath)
                 .env("MUSTER_CONFIG")
                 .help("Config repository [default: $XDG_CONFIG_HOME/muster]")
-                .global(true),
+                .global(true)
+                .help_heading("Global options"),
         )
         .arg(
             Arg::new("format")
                 .long("format")
+                .value_name("FORMAT")
                 .env("MUSTER_FORMAT")
                 .value_parser(["text", "json"])
                 .default_value("text")
                 .help("Output format")
-                .global(true),
+                .global(true)
+                .help_heading("Global options"),
         )
         .arg(
             Arg::new("expect-signer")
@@ -305,7 +374,8 @@ pub fn command() -> Command {
                     "Full public key (musterpk1...) or full SHA256 fingerprint the fleet \
                      signer must have when this machine pins a fleet for the first time",
                 )
-                .global(true),
+                .global(true)
+                .help_heading("Global options"),
         )
         .arg(
             Arg::new("expect-state")
@@ -317,27 +387,36 @@ pub fn command() -> Command {
                      one fleet state this machine may take as its origin when it pins a fleet \
                      for the first time",
                 )
-                .global(true),
+                .global(true)
+                .help_heading("Global options"),
         )
         .arg(flag(
             "yes",
+            'y',
             "Assume yes for confirmations (required without a TTY)",
         ))
         .arg(flag(
             "dry-run",
+            'n',
             "Show what would change without writing anything",
         ))
-        .arg(flag("quiet", "Silence progress output").conflicts_with("verbose"))
-        .arg(flag("verbose", "Show detailed progress output"));
+        .arg(flag("quiet", 'q', "Silence progress output").conflicts_with("verbose"))
+        .arg(flag("verbose", 'v', "Show detailed progress output"));
 
-    registry::COMMANDS.iter().fold(root, |root, spec| {
+    let built = registry::COMMANDS.iter().fold(root, |root, spec| {
         let path: Vec<&'static str> = spec.name.split('.').collect();
         insert(root, &path, spec)
-    })
+    });
+    let aliased = apply_aliases(built, &[]);
+    let help_template = cli_help::render_root_help_template(&aliased);
+    aliased
+        .help_template(help_template)
+        .after_help(cli_help::ROOT_EXAMPLES)
 }
 
 /// Help text of each command group that has no spec of its own, by dotted
-/// path. `tests/test_cli_base.rs` checks every group has one.
+/// path. `tests/test_cli_base.rs` and `tests/test_onboarding_join.rs` rely on
+/// every group having a non-empty description.
 const GROUPS: &[(&str, &str)] = &[
     (
         "connection",
@@ -360,7 +439,7 @@ const GROUPS: &[(&str, &str)] = &[
         "Store, share, inject and audit secrets in the vault",
     ),
     ("skill", "Add, import, update and customize agent skills"),
-    ("skill.file", "Read or write one file of a skill"),
+    ("skill.file", "Read, write or list files inside a skill"),
     ("member", "Manage team members, their roles and profiles"),
     ("group", "Manage secret groups and who can read them"),
     (
@@ -421,12 +500,15 @@ fn insert(parent: Command, path: &[&'static str], spec: &'static CommandSpec) ->
                     .take(spec.name.split('.').count() - rest.len())
                     .collect::<Vec<_>>()
                     .join(".");
-                parent.subcommand(
-                    Command::new(*group)
-                        .about(group_about(&dotted))
-                        .subcommand_required(true)
-                        .arg_required_else_help(true),
-                )
+                let mut cmd = Command::new(*group)
+                    .about(group_about(&dotted))
+                    .subcommand_required(true)
+                    .arg_required_else_help(true);
+                let examples = cli_help::group_examples(&dotted);
+                if !examples.is_empty() {
+                    cmd = cmd.after_help(examples);
+                }
+                parent.subcommand(cmd)
             };
             parent.mut_subcommand(group, |sub| insert(sub, rest, spec))
         }
@@ -439,12 +521,37 @@ fn leaf_command(name: &'static str, spec: &'static CommandSpec) -> Command {
 
 fn with_params(cmd: Command, spec: &'static CommandSpec) -> Command {
     // Secret params get no flag: values never travel in argv (see `--value-stdin`).
-    spec.params
+    // Global flags (`yes`, `expect-signer`, `expect-state`) are lifted from the
+    // root parser in `main()` so subcommands do not shadow `-y` or `Global options`.
+    let cmd = spec
+        .params
         .iter()
-        .filter(|p| p.kind != ParamKind::Secret)
+        .filter(|p| {
+            p.kind != ParamKind::Secret
+                && !matches!(p.name, "yes" | "expect-signer" | "expect-state")
+        })
         .fold(cmd, |cmd, p| {
-            let arg = Arg::new(p.name).help(p.about).required(p.required);
-            let arg = if p.positional { arg } else { arg.long(p.name) };
+            let mut arg = Arg::new(p.name).help(p.about).required(p.required);
+            if p.positional {
+                if spec.name == crate::commands::completion::SPEC.name && p.name == "shell" {
+                    arg = arg.value_parser(PossibleValuesParser::new(
+                        crate::commands::completion::SUPPORTED_SHELLS,
+                    ));
+                } else if spec.name.starts_with("import.") && p.name == "source" {
+                    arg = arg.value_hint(ValueHint::DirPath);
+                }
+            } else {
+                arg = arg.long(p.name);
+                if p.kind != ParamKind::Bool {
+                    arg = arg.value_name(value_name_for(p.name));
+                    if let Some(hint) = value_hint_for(p.name) {
+                        arg = arg.value_hint(hint);
+                    }
+                }
+                for alias in flag_aliases(spec.name, p.name) {
+                    arg = arg.alias(alias);
+                }
+            }
             cmd.arg(match p.kind {
                 ParamKind::String => arg,
                 ParamKind::Bool => arg.action(ArgAction::SetTrue),
@@ -461,7 +568,163 @@ fn with_params(cmd: Command, spec: &'static CommandSpec) -> Command {
                 ParamKind::List => arg.action(ArgAction::Append),
                 ParamKind::Secret => unreachable!("filtered above"),
             })
-        })
+        });
+    let examples = cli_help::command_examples(spec.name);
+    if examples.is_empty() {
+        cmd
+    } else {
+        cmd.after_help(examples)
+    }
+}
+
+fn value_name_for(param: &str) -> &'static str {
+    match param {
+        "project" | "source" => "DIR",
+        "from-file" | "recovery-key-file" | "output" => "FILE",
+        "url" | "endpoint" | "redirect-uri" | "remote" | "base-url" => "URL",
+        "command" => "COMMAND",
+        "env" => "KEY=VALUE",
+        "header" => "HEADER",
+        "ttl" | "since" | "expires" => "DURATION",
+        "interval" => "MINUTES",
+        "port" => "PORT",
+        "timeout" | "fetch-timeout" | "wait" => "SECONDS",
+        "max-response-bytes" | "max-file-bytes" => "BYTES",
+        "method" => "METHOD",
+        "args" => "ARG",
+        "agent" | "adapter" => "AGENT",
+        "role" => "ROLE",
+        "profile" => "PROFILE",
+        "member" => "MEMBER",
+        "host" => "HOST",
+        "name" | "machine" | "source-name" => "NAME",
+        "id" => "ID",
+        "path" => "PATH",
+        "group" => "GROUP",
+        "reader" => "READER",
+        "allow" => "AGENT[@PROJECT]",
+        "allow-origin" => "ORIGIN",
+        "entry" => "ENTRY",
+        "reason" => "REASON",
+        "description" => "TEXT",
+        "message" => "MESSAGE",
+        "content" | "contents" => "TEXT",
+        "toml" => "TOML",
+        "append" => "TEXT",
+        "stdin" => "REF",
+        "key" => "REF",
+        "kind" => "KIND",
+        "default-model" => "MODEL",
+        "ref" => "REF",
+        "include" => "SKILL",
+        "scope" => "SCOPE",
+        "approval" => "POLICY",
+        "label" => "LABEL",
+        "enabled" => "BOOL",
+        "backend" => "BACKEND",
+        "version" => "VERSION",
+        "workspace" => "WORKSPACE",
+        "http" => "ADDR",
+        "recovery-key" => "KEY",
+        "body" => "BODY",
+        _ => "VALUE",
+    }
+}
+
+fn value_hint_for(param: &str) -> Option<ValueHint> {
+    match param {
+        "project" | "source" => Some(ValueHint::DirPath),
+        "from-file" | "recovery-key-file" | "output" => Some(ValueHint::FilePath),
+        "url" | "endpoint" | "redirect-uri" | "remote" | "base-url" => Some(ValueHint::Url),
+        _ => None,
+    }
+}
+
+fn flag_aliases(command: &str, param: &str) -> &'static [&'static str] {
+    match (command, param) {
+        ("skill.import", "adapter") => &["agent"],
+        ("skill.file.set", "content") => &["contents"],
+        ("proposal.create", "contents") => &["content"],
+        ("ui", "no-open") => &["no-browser"],
+        ("cloud.login" | "connection.add", "no-browser") => &["no-open"],
+        _ => &[],
+    }
+}
+
+fn root_group_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "agents" => &["agent"],
+        "provider" => &["providers"],
+        "machine" => &["machines"],
+        "secret" => &["secrets"],
+        "connection" => &["connections"],
+        "remote-agent" => &["remote-agents"],
+        "skill" => &["skills"],
+        "member" => &["members"],
+        "group" => &["groups"],
+        "profile" => &["profiles"],
+        "mcp-server" => &["mcp-servers"],
+        "proposal" => &["proposals"],
+        "completion" => &["completions", "generate-shell-completion"],
+        _ => &[],
+    }
+}
+
+fn subcommand_verb_aliases(parent_path: &[String], name: &str) -> &'static [&'static str] {
+    if parent_path.len() == 1 && parent_path[0] == "cloud" && name == "proposals" {
+        return &["proposal"];
+    }
+    if parent_path.len() == 1 && parent_path[0] == "trust" && name == "show" {
+        return &["view", "get", "inspect", "status"];
+    }
+    match name {
+        "list" => &["ls"],
+        "rm" => &["remove", "delete", "del"],
+        "create" => &["add", "new"],
+        "add" => &["new", "create"],
+        "revoke" => &["rm", "remove", "delete"],
+        "show" => &["view", "get", "inspect"],
+        "get" => &["show", "view"],
+        "status" => &["show"],
+        "update" => &["upgrade"],
+        "accept" => &["approve"],
+        "deny" => &["reject"],
+        _ => &[],
+    }
+}
+
+/// Attach collision-free aliases to every group and subcommand recursively.
+fn apply_aliases(mut cmd: Command, path: &[String]) -> Command {
+    let is_root = path.is_empty();
+    let sub_names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|s| s.get_name().to_owned())
+        .collect();
+    let mut reserved: HashSet<String> = sub_names.iter().cloned().collect();
+    reserved.insert("help".to_owned());
+
+    for name in sub_names {
+        let candidates = if is_root {
+            root_group_aliases(&name)
+        } else {
+            subcommand_verb_aliases(path, &name)
+        };
+        let mut chosen: Vec<&'static str> = Vec::new();
+        for &alias in candidates {
+            if reserved.insert(alias.to_owned()) {
+                chosen.push(alias);
+            }
+        }
+        let mut child_path = path.to_vec();
+        child_path.push(name.clone());
+        cmd = cmd.mut_subcommand(&name, |mut sub| {
+            for alias in chosen {
+                sub = sub.alias(alias);
+            }
+            apply_aliases(sub, &child_path)
+        });
+    }
+    cmd
 }
 
 /// Walk to the innermost subcommand; returns its dotted name and matches.
@@ -494,6 +757,7 @@ fn params(spec: &CommandSpec, m: &ArgMatches) -> Params {
         let value = match p.kind {
             ParamKind::String => m.get_one::<String>(p.name).map(|s| Value::from(s.as_str())),
             ParamKind::Secret => None,
+            ParamKind::Bool if matches!(p.name, "yes") => None,
             ParamKind::Bool => Some(Value::Bool(m.get_flag(p.name))),
             ParamKind::Int => m.get_one::<i64>(p.name).map(|i| Value::from(*i)),
             ParamKind::List => m
@@ -530,40 +794,133 @@ fn clap_failure(err: &clap::Error, args: &[OsString]) -> i32 {
         .take_while(|pair| pair[0] != "--")
         .any(|pair| pair[0] == "secret" && pair[1] == "exec");
     if secret_exec || requested_format(args) == Format::Text {
-        let _ = err.print();
+        let (path, mut parser) = resolve_partial(args);
+        let resolved = resolve_subcommand(&mut parser, &path);
+        let rendered = err.render().to_string();
+        let extras = cli_suggest::extra_tips(err, args, resolved, &path, &rendered);
+        if extras.is_empty() {
+            let _ = err.print();
+        } else {
+            use std::io::IsTerminal;
+            let use_color =
+                std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+            let text = if use_color {
+                err.render().ansi().to_string()
+            } else {
+                rendered
+            };
+            let tips_block = extras
+                .iter()
+                .map(|t| format!("  {t}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(pos) = text.find("Usage:").and_then(|u| text[..u].rfind("\n\n")) {
+                let sep = if text[..pos].contains("tip:") {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                eprint!("{}{sep}{tips_block}{}", &text[..pos], &text[pos..]);
+            } else {
+                eprint!("{text}");
+                eprintln!("{tips_block}");
+            }
+        }
         return 2;
     }
     let rendered = err.render().to_string();
-    let line = rendered.lines().next().unwrap_or("invalid usage");
-    let message = line.strip_prefix("error: ").unwrap_or(line);
-    let (command, suggestion) = clap_recovery(err, args, &rendered);
-    let usage = MusterError::Usage(message.into());
+    let (command, message, suggestion) = clap_recovery(err, args, &rendered);
+    let usage = MusterError::Usage(message);
     let diagnostic = usage.to_diagnostic().with_suggestion(suggestion);
     let envelope = Envelope::new(&command, false, Value::Null, vec![diagnostic]);
     output::render(&envelope, Format::Json, false);
     usage.exit_code()
 }
 
-fn clap_recovery(err: &clap::Error, args: &[OsString], rendered: &str) -> (String, String) {
-    // Reparse only for the partial matches. No command runs on this path.
+fn resolve_partial(args: &[OsString]) -> (String, Command) {
     let mut parser = command().ignore_errors(true);
     let path = parser
         .try_get_matches_from_mut(args)
         .map(|matches| leaf(&matches).0)
         .unwrap_or_default();
-    let resolved =
-        path.split('.')
-            .filter(|name| !name.is_empty())
-            .fold(&mut parser, |cmd, name| {
-                cmd.find_subcommand_mut(name)
-                    .expect("clap resolved the subcommand")
-            });
+    (path, parser)
+}
+
+fn resolve_subcommand<'a>(parser: &'a mut Command, path: &str) -> &'a mut Command {
+    path.split('.')
+        .filter(|name| !name.is_empty())
+        .fold(parser, |cmd, name| {
+            cmd.find_subcommand_mut(name)
+                .expect("clap resolved the subcommand")
+        })
+}
+
+fn extract_error_message(rendered: &str) -> String {
+    let mut parts = Vec::new();
+    for line in rendered.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !parts.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if parts.is_empty() {
+            parts.push(
+                trimmed
+                    .strip_prefix("error: ")
+                    .unwrap_or(trimmed)
+                    .to_owned(),
+            );
+        } else {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        "invalid usage".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn clap_recovery(err: &clap::Error, args: &[OsString], rendered: &str) -> (String, String, String) {
+    let (path, mut parser) = resolve_partial(args);
+    let resolved = resolve_subcommand(&mut parser, &path);
+
+    let message = if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        if path.is_empty() {
+            format!("'{ROOT}' requires a subcommand but one was not provided")
+        } else {
+            format!(
+                "'{ROOT} {}' requires a subcommand but one was not provided",
+                path.replace('.', " ")
+            )
+        }
+    } else {
+        extract_error_message(rendered)
+    };
+
     let mut hints = rendered
         .lines()
         .map(str::trim)
         .filter(|line| line.starts_with("tip:"))
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    hints.extend(cli_suggest::extra_tips(
+        err, args, resolved, &path, rendered,
+    ));
+
+    if err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        let subs: Vec<&str> = resolved
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+            .map(Command::get_name)
+            .collect();
+        if !subs.is_empty() {
+            hints.push(format!("Subcommands: {}", subs.join(", ")));
+        }
+    }
+
     let usage = rendered
         .lines()
         .find(|line| line.starts_with("Usage:"))
@@ -588,10 +945,10 @@ fn clap_recovery(err: &clap::Error, args: &[OsString], rendered: &str) -> (Strin
 
     if path.is_empty() {
         hints.push(format!("{ROOT} --help"));
-        (ROOT.into(), hints.join("\n"))
+        (ROOT.into(), message, hints.join("\n"))
     } else {
         hints.push(format!("{ROOT} {} --help", path.replace('.', " ")));
-        (path, hints.join("\n"))
+        (path, message, hints.join("\n"))
     }
 }
 
@@ -609,6 +966,8 @@ fn requested_format(args: &[OsString]) -> Format {
                 a.strip_prefix("--format=").map(str::to_string)
             }
         });
-    let value = flag.or_else(|| std::env::var("MUSTER_FORMAT").ok());
+    let value = flag
+        .filter(|v| matches!(v.as_str(), "text" | "json"))
+        .or_else(|| std::env::var("MUSTER_FORMAT").ok());
     value.map_or(Format::Text, |v| parse_format(&v))
 }

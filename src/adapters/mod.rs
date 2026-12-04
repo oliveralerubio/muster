@@ -507,11 +507,16 @@ pub fn unknown_agent_message(input: &str) -> String {
     )
 }
 
-pub(crate) fn unknown_agent_error(message: impl Into<String>) -> MusterError {
+pub(crate) fn unknown_agent_error_for(input: &str, message: impl Into<String>) -> MusterError {
+    let normalized = input.trim().to_ascii_lowercase();
+    let ids: Vec<&'static str> = ADAPTERS.iter().map(|a| a.id).collect();
+    let prefix = crate::manifest::closest(&normalized, &ids)
+        .map(|best| format!("Did you mean '{best}'? "))
+        .unwrap_or_default();
     MusterError::Usage(message.into()).with_diagnostic(
         "unknown_agent_id",
         Some(format!(
-            "Use one of these agent ids: {}.",
+            "{prefix}Use one of these agent ids: {}.",
             known_agent_ids()
         )),
     )

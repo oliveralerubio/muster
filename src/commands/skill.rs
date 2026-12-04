@@ -321,6 +321,14 @@ pub const FILES_LIST: CommandSpec = CommandSpec {
     handler: files_list,
 };
 
+pub const FILE_LIST: CommandSpec = CommandSpec {
+    name: "skill.file.list",
+    about: "List all files inside a skill with sizes",
+    params: &[param("name", "Skill name", ParamKind::String, true, true)],
+    mutating: false,
+    handler: files_list,
+};
+
 const MAX_SKILL_FILE_BYTES: usize = 256 * 1024;
 
 fn file_get(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {

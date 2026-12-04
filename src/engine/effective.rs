@@ -504,8 +504,9 @@ fn select_adapters(
     merged: &layer::Merged,
 ) -> Result<Vec<&'static Adapter>, MusterError> {
     if let Some(id) = agent {
-        let adapter = adapters::find(id)
-            .ok_or_else(|| adapters::unknown_agent_error(format!("unknown agent `{id}`")))?;
+        let adapter = adapters::find(id).ok_or_else(|| {
+            adapters::unknown_agent_error_for(id, format!("unknown agent `{id}`"))
+        })?;
         if !adapter.available() {
             return Err(MusterError::Unavailable(format!(
                 "agent `{id}` is unavailable"

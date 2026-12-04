@@ -37,6 +37,5 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 .map_err(|_| MusterError::Usage(format!("invalid port {port}: expected 0-65535")))
         })
         .transpose()?;
-    crate::web::serve(ctx, port, !params.get_bool("no-open"))?;
-    Ok(Value::Null)
+    crate::web::serve(ctx, port, !params.get_bool("no-open"))
 }

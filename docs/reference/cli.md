@@ -34,6 +34,14 @@ Changes state: yes.
 |---|---|---|---|
 | `--agent` | `string` | no | Install a single agent from muster.lock |
 
+### `muster agents list`
+
+List agents and their adapters (files, scopes, capabilities).
+
+Changes state: no.
+
+Parameters: none.
+
 ## `approve`
 
 ### `muster approve`
@@ -102,6 +110,14 @@ Changes state: no.
 
 Parameters: none.
 
+### `muster cloud proposals list`
+
+List the open Cloud proposals of the linked workspace.
+
+Changes state: no.
+
+Parameters: none.
+
 ### `muster cloud proposals resolve`
 
 Close an open Cloud proposal (the service decides who may).
@@ -136,6 +152,18 @@ List Cloud workspaces.
 Changes state: no.
 
 Parameters: none.
+
+## `completion`
+
+### `muster completion`
+
+Generate shell completion scripts (bash, zsh, fish, powershell, elvish, nushell).
+
+Changes state: no.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<shell>` | `string` | yes | Target shell (bash, zsh, fish, powershell, elvish, nushell) |
 
 ## `connection`
 
@@ -1197,6 +1225,16 @@ Changes state: no.
 | `<name>` | `string` | yes | Skill name |
 | `--path` | `string` | yes | Relative file path inside the skill |
 
+### `muster skill file list`
+
+List all files inside a skill with sizes.
+
+Changes state: no.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<name>` | `string` | yes | Skill name |
+
 ### `muster skill file set`
 
 Write a UTF-8 file inside a skill (at most 256 KB).
@@ -1383,6 +1421,16 @@ Changes state: no.
 | `--agent` | `string` | no | Filter by agent |
 | `--max-file-bytes` | `int` | no | Maximum transcript size |
 | `--project` | `string` | no | Filter by project directory |
+
+## `version`
+
+### `muster version`
+
+Print Muster version and platform information.
+
+Changes state: no.
+
+Parameters: none.
 
 ## `why`
 

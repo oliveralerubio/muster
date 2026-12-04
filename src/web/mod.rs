@@ -237,7 +237,7 @@ const DRY_RUN: &str = "dry_run";
 /// port when another program holds it. If a `muster ui` for this same config
 /// already serves the port, nothing new is started: a fresh one-time login for
 /// the running server is printed (and opened) instead.
-pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<(), MusterError> {
+pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, MusterError> {
     let wanted = port.unwrap_or(DEFAULT_PORT);
     let server = match Server::http(("127.0.0.1", wanted)) {
         Ok(server) => server,
@@ -264,6 +264,7 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<(), MusterE
         .ok_or_else(|| MusterError::Operational("server has no TCP address".into()))?;
     let token = random_hex()?;
     let url = format!("http://127.0.0.1:{port}/?token={token}");
+    let _ = crate::lock::create_private_dir(&ctx.state_dir);
     let _ = write_private(
         &ctx.state_dir.join(INSTANCE_FILE),
         &json!({ "port": port, "pid": std::process::id(), "config": ctx.config_dir }).to_string(),
@@ -302,14 +303,20 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<(), MusterE
         }
     }
     let _ = std::fs::remove_file(ctx.state_dir.join(INSTANCE_FILE));
-    Ok(())
+    Ok(Value::Null)
 }
 
-/// Print the login line (`url` alone as text, an object as JSON).
+/// Print the login line (`url` alone as text, standard envelope as JSON).
 fn announce(ctx: &Context, url: &str, port: u16, token: &str, handoff: bool) {
     let line = match ctx.format {
         Format::Json => {
-            json!({ "url": url, "port": port, "token": token, "handoff": handoff }).to_string()
+            let envelope = Envelope::new(
+                "ui",
+                true,
+                json!({ "url": url, "port": port, "token": token, "handoff": handoff }),
+                Vec::new(),
+            );
+            serde_json::to_string(&envelope).expect("envelope serializes")
         }
         Format::Text => url.to_owned(),
     };
@@ -347,21 +354,21 @@ fn probe_muster(port: u16) -> bool {
         && reply.contains("`muster ui`")
 }
 
-/// Leave a one-time login for the running server and print/open its URL.
-fn hand_off(ctx: &Context, port: u16, open: bool) -> Result<(), MusterError> {
+/// Leave a one-time login for the running server and return its URL/JSON result.
+fn hand_off(ctx: &Context, port: u16, open: bool) -> Result<Value, MusterError> {
     let token = random_hex()?;
     crate::lock::create_private_dir(&ctx.state_dir)?;
     write_private(&ctx.state_dir.join(LOGIN_FILE), &token)
         .map_err(|e| MusterError::Operational(format!("cannot hand off the login: {e}")))?;
     let url = format!("http://127.0.0.1:{port}/?token={token}");
-    announce(ctx, &url, port, &token, true);
     ctx.progress(&format!(
         "Muster UI is already running on port {port}; this is a fresh login for it."
     ));
     if open {
         open_browser(&url);
     }
-    Ok(())
+    let data = json!({ "url": url, "port": port, "token": token, "handoff": true });
+    Ok(crate::commands::text::human(ctx, data, |_| url))
 }
 
 /// Write `contents` to `path` with mode 0600, atomically.

@@ -23,6 +23,14 @@ pub const SPEC: CommandSpec = CommandSpec {
     handler: list,
 };
 
+pub const LIST_SPEC: CommandSpec = CommandSpec {
+    name: "agents.list",
+    about: "List agents and their adapters (files, scopes, capabilities)",
+    params: &[],
+    mutating: false,
+    handler: list,
+};
+
 pub const APPLY_SPEC: CommandSpec = CommandSpec {
     name: "agents.apply",
     about: "Write the canonical agent configuration into each agent's native files",

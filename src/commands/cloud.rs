@@ -698,6 +698,14 @@ pub const PROPOSALS: CommandSpec = CommandSpec {
     handler: proposals,
 };
 
+pub const PROPOSALS_LIST: CommandSpec = CommandSpec {
+    name: "cloud.proposals.list",
+    about: "List the open Cloud proposals of the linked workspace",
+    params: &[],
+    mutating: false,
+    handler: proposals,
+};
+
 fn linked(ctx: &Context) -> Result<crate::cloud_client::CloudLink, MusterError> {
     crate::cloud_client::CloudLink::load(&ctx.state_dir)?
         .ok_or_else(|| MusterError::Usage("link this machine first: muster cloud link".into()))

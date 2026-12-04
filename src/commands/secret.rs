@@ -1338,7 +1338,10 @@ pub(crate) fn declared_actor(
 ) -> Result<Option<String>, MusterError> {
     if let Some(raw) = params.get_string("agent") {
         let id = crate::adapters::resolve_agent_id(raw).ok_or_else(|| {
-            crate::adapters::unknown_agent_error(crate::adapters::unknown_agent_message(raw))
+            crate::adapters::unknown_agent_error_for(
+                raw,
+                crate::adapters::unknown_agent_message(raw),
+            )
         })?;
         return Ok(Some(id.to_owned()));
     }

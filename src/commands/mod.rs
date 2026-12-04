@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod approve;
 pub mod cloud;
+pub mod completion;
 pub mod connection;
 pub mod doctor;
 pub mod effective;
@@ -35,4 +36,5 @@ pub mod trust;
 pub mod ui;
 pub mod uninstall;
 pub mod usage;
+pub mod version;
 pub mod why;

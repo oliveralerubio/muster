@@ -1808,9 +1808,10 @@ fn shared_project_mcp_readers(enabled: &[&Adapter], selected: &[&Adapter]) -> Ve
 
 fn single_adapter(id: &str) -> Result<&'static Adapter, MusterError> {
     let adapter = adapters::find(id).ok_or_else(|| {
-        adapters::unknown_agent_error(format!(
-            "unknown agent `{id}`; run `muster agents` to list adapters"
-        ))
+        adapters::unknown_agent_error_for(
+            id,
+            format!("unknown agent `{id}`; run `muster agents` to list adapters"),
+        )
     })?;
     if !adapter.available() {
         return Err(MusterError::Unavailable(format!(

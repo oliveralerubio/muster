@@ -85,7 +85,8 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     let selected = if let Some(id) = params.get_string("agent") {
         let message = || format!("unknown or unavailable agent `{id}`");
-        let adapter = adapters::find(id).ok_or_else(|| adapters::unknown_agent_error(message()))?;
+        let adapter =
+            adapters::find(id).ok_or_else(|| adapters::unknown_agent_error_for(id, message()))?;
         if !adapter.available() {
             return Err(MusterError::Usage(message()));
         }

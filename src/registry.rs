@@ -66,8 +66,11 @@ impl CommandSpec {
             | "cloud.workspaces"
             | "cloud.export"
             | "cloud.proposals"
+            | "cloud.proposals.list"
             | "cloud.proposals.resolve"
-            | "self.update" => CommandScope::LocalAccount,
+            | "completion"
+            | "self.update"
+            | "version" => CommandScope::LocalAccount,
             _ => CommandScope::Fleet,
         }
     }
@@ -148,6 +151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::cloud::STATUS,
     crate::commands::cloud::UNLINK,
     crate::commands::cloud::PROPOSALS,
+    crate::commands::cloud::PROPOSALS_LIST,
     crate::commands::cloud::PROPOSALS_RESOLVE,
     crate::commands::provider::LIST,
     crate::commands::provider::ADD,
@@ -155,6 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::provider::LOGIN,
     crate::commands::provider::USE,
     crate::commands::agents::SPEC,
+    crate::commands::agents::LIST_SPEC,
     crate::commands::agents::APPLY_SPEC,
     crate::commands::agents::INSTALL_SPEC,
     crate::commands::init::SPEC,
@@ -214,6 +219,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::skill::RM,
     crate::commands::skill::FILE_GET,
     crate::commands::skill::FILE_SET,
+    crate::commands::skill::FILE_LIST,
     crate::commands::skill::FILES_LIST,
     crate::commands::member::ADD,
     crate::commands::member::APPROVE,
@@ -259,6 +265,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::trust::COSIGN,
     crate::commands::trust::CHECKPOINT,
     crate::commands::history::SPEC,
+    crate::commands::completion::SPEC,
+    crate::commands::version::SPEC,
 ];
 
 pub fn find(name: &str) -> Option<&'static CommandSpec> {

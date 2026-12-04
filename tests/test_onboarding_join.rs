@@ -99,18 +99,40 @@ fn manifest(env: &MusterEnv) -> String {
 // --help
 // ---------------------------------------------------------------------------
 
-/// The `Commands:` lines of a help page: `(name, description)`.
+/// The command lines across all command sections of a help page: `(name, description)`.
 fn help_commands(help: &str) -> Vec<(String, String)> {
-    help.lines()
-        .skip_while(|l| l.trim() != "Commands:")
-        .skip(1)
-        .take_while(|l| !l.trim().is_empty())
-        .map(|l| {
-            let l = l.trim();
-            let (name, about) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
-            (name.to_string(), about.trim().to_string())
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut in_cmd_section = false;
+    for line in help.lines() {
+        if !line.starts_with(' ') {
+            let trimmed = line.trim();
+            if trimmed.starts_with("Usage:") {
+                in_cmd_section = false;
+            } else if trimmed.ends_with(':') {
+                in_cmd_section = !matches!(
+                    trimmed,
+                    "Options:" | "Global options:" | "Arguments:" | "Examples:"
+                );
+            } else if trimmed.is_empty() {
+                in_cmd_section = false;
+            }
+            continue;
+        }
+        if in_cmd_section
+            && line.starts_with("  ")
+            && line
+                .as_bytes()
+                .get(2)
+                .is_some_and(|b| !b.is_ascii_whitespace())
+        {
+            let trimmed = line.trim();
+            let (name, about) = trimmed
+                .split_once(char::is_whitespace)
+                .unwrap_or((trimmed, ""));
+            out.push((name.to_string(), about.trim().to_string()));
+        }
+    }
+    out
 }
 
 #[test]

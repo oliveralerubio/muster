@@ -322,9 +322,10 @@ pub fn serve(globals: Globals, pinned: Option<String>) -> i32 {
         match client_agent(a).or_else(|| crate::adapters::resolve_agent_id(a)) {
             Some(id) => Some(id),
             None => {
-                let err = crate::adapters::unknown_agent_error(format!(
-                    "unknown agent `{a}` for --agent"
-                ));
+                let err = crate::adapters::unknown_agent_error_for(
+                    a,
+                    format!("unknown agent `{a}` for --agent"),
+                );
                 if globals.format == Some(Format::Json) {
                     let envelope =
                         Envelope::new(SPEC.name, false, Value::Null, vec![err.to_diagnostic()]);

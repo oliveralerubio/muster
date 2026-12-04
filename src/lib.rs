@@ -5,6 +5,8 @@ pub mod adapters;
 pub mod audit;
 pub mod broker;
 pub mod cli;
+pub(crate) mod cli_help;
+pub(crate) mod cli_suggest;
 pub mod cloud_client;
 pub mod cloud_protocol;
 pub mod commands;
