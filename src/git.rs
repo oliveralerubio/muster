@@ -577,7 +577,7 @@ fn empty_ssh_command_override(var: impl Fn(&str) -> Option<String>) -> Option<St
     // `GIT_CONFIG_PARAMETERS` (`git -c`) outranks `GIT_CONFIG_COUNT`: when it
     // names the setting, leave the decision to git.
     let in_parameters = var("GIT_CONFIG_PARAMETERS")
-        .is_some_and(|p| p.to_ascii_lowercase().contains("core.sshcommand"));
+        .is_some_and(|p| parameter_keys(&p).any(|k| k.eq_ignore_ascii_case("core.sshCommand")));
     if set("GIT_SSH_COMMAND").is_some() || in_parameters {
         return None;
     }
@@ -597,6 +597,59 @@ fn empty_ssh_command_override(var: impl Fn(&str) -> Option<String>) -> Option<St
         Some(program) => format!("'{}'", program.replace('\'', r"'\''")),
         None => "ssh".to_string(),
     })
+}
+
+/// Keys in `GIT_CONFIG_PARAMETERS`: single-quoted `'key'='value'` pairs (or
+/// the older `'key=value'`), separated by spaces, with `'\''` for a quote.
+fn parameter_keys(parameters: &str) -> impl Iterator<Item = String> + '_ {
+    let mut chars = parameters.chars().peekable();
+    let quoted = move || -> Option<String> {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.next()? != '\'' {
+            return None;
+        }
+        let mut text = String::new();
+        loop {
+            match chars.next()? {
+                '\'' if chars.peek() == Some(&'\\') => {
+                    // `'\''`: close, escaped quote, reopen.
+                    chars.next();
+                    chars.next();
+                    chars.next();
+                    text.push('\'');
+                }
+                '\'' => break,
+                c => text.push(c),
+            }
+        }
+        // `'key'='value'`: skip the value.
+        if chars.peek() == Some(&'=') {
+            chars.next();
+            let _ = quoted_value(&mut chars);
+            return Some(text);
+        }
+        Some(text.split('=').next().unwrap_or_default().to_string())
+    };
+    std::iter::from_fn(quoted)
+}
+
+fn quoted_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<()> {
+    if chars.next()? != '\'' {
+        return None;
+    }
+    loop {
+        match chars.next()? {
+            '\'' if chars.peek() == Some(&'\\') => {
+                chars.next();
+                chars.next();
+                chars.next();
+            }
+            '\'' => return Some(()),
+            _ => {}
+        }
+    }
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
@@ -818,6 +871,18 @@ mod ssh_command_tests {
         let mut overridden = gemini.to_vec();
         overridden.push(("GIT_CONFIG_PARAMETERS", "'core.sshCommand'='ssh -i k'"));
         assert_eq!(with(&overridden), None);
+        let mut alias = gemini.to_vec();
+        alias.push((
+            "GIT_CONFIG_PARAMETERS",
+            "'alias.sshcmd'='config core.sshCommand'",
+        ));
+        assert_eq!(with(&alias).as_deref(), Some("ssh"));
+        let mut old_style = gemini.to_vec();
+        old_style.push((
+            "GIT_CONFIG_PARAMETERS",
+            "'color.ui=auto' 'core.sshcommand=ssh -v'",
+        ));
+        assert_eq!(with(&old_style), None);
     }
 
     #[test]

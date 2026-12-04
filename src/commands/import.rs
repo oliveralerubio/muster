@@ -609,7 +609,7 @@ pub(crate) fn import_agent_configs(
                 )
                 .with_path(literal.reference.clone()),
             );
-            blocked.insert((literal.agent, literal.server.clone()));
+            blocked.insert(literal.reference.clone());
         }
     }
     // Servers now in the manifest exactly as this machine's agents run them.
@@ -617,7 +617,14 @@ pub(crate) fn import_agent_configs(
     let mut used_references = std::collections::BTreeSet::new();
     for found in std::mem::take(&mut scan.mcp) {
         let name = found.name;
-        if blocked.contains(&(found.agent, name.clone())) {
+        // Every agent's server that names a blocked reference stays native.
+        if found
+            .server
+            .env
+            .values()
+            .chain(found.server.headers.values())
+            .any(|value| blocked.contains(value))
+        {
             kept_native.push((found.agent, name.clone()));
             mcp.push(json!({ "name": name, "agent": found.agent, "action": "skipped" }));
             continue;

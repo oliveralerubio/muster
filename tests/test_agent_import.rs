@@ -1079,3 +1079,36 @@ fn a_newer_import_replaces_the_older_pre_approval() {
     assert_eq!(digests(&second).len(), 1, "{second}");
     assert_ne!(digests(&first), digests(&second));
 }
+
+#[test]
+fn a_predeclared_reference_keeps_every_agent_sharing_it_native() {
+    let env = machine();
+    let server = format!(
+        r#"{{"mcpServers": {{"github": {{"command": "gh-mcp", "env": {{"API_KEY": "{LITERAL_KEY}"}}}}}}}}"#
+    );
+    write(&env.path().join(".claude.json"), &server);
+    write(
+        &env.path().join(".codex/config.toml"),
+        &format!(
+            "[mcp_servers.github]\ncommand = \"gh-mcp\"\nenv = {{ API_KEY = \"{LITERAL_KEY}\" }}\n"
+        ),
+    );
+    init(&env);
+    let path = env.config_dir().join("muster.toml");
+    let text = read(&path);
+    write(
+        &path,
+        &format!(
+            "{text}\n[secrets.\"native://imported/github-api_key\"]\nallow = [\"opencode\"]\n"
+        ),
+    );
+    git(&env, &["commit", "-qam", "declare"]);
+    run(&env, &["--yes", "trust", "resign"]);
+    run(&env, &["import", "agents"]);
+    let toml = manifest(&env);
+    assert!(toml.get("mcp").and_then(|m| m.get("github")).is_none());
+    assert!(!env
+        .path()
+        .join(".local/state/muster/preapproved.json")
+        .exists());
+}

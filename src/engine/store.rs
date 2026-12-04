@@ -377,7 +377,21 @@ pub fn add_preapproved(state_dir: &Path, approved: &Approved) -> Result<(), Must
     let path = state_dir.join(PREAPPROVED);
     let mut current = read_preapproved(&path);
     // The latest import is what runs here now: it replaces older digests of
-    // the same names, so a superseded definition is not approved anymore.
+    // the same names (also carried ones), so a superseded definition is not
+    // approved anymore.
+    let carried_path = state_dir.join(PREAPPROVED_CARRIED);
+    if carried_path.exists() {
+        let mut carried = read_preapproved(&carried_path);
+        carried.mcp.retain(|name, _| !add.mcp.contains_key(name));
+        carried
+            .hooks
+            .retain(|event, _| !add.hooks.contains_key(event));
+        if carried.is_empty() {
+            std::fs::remove_file(&carried_path).map_err(|e| io_error(&carried_path, e))?;
+        } else {
+            write_preapproved(state_dir, &carried_path, &carried)?;
+        }
+    }
     current.mcp.extend(add.mcp);
     current.hooks.extend(add.hooks);
     write_preapproved(state_dir, &path, &current)
@@ -461,4 +475,29 @@ fn write_private(path: &Path, contents: &str) -> Result<(), MusterError> {
 
 fn io_error(path: &Path, e: std::io::Error) -> MusterError {
     MusterError::Operational(format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod preapproved_tests {
+    use super::*;
+
+    #[test]
+    fn a_new_import_supersedes_a_carried_digest_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = serde_json::json!({ "command": "docs-old" });
+        let new = serde_json::json!({ "command": "docs-new" });
+        let carried = Preapproved {
+            mcp: BTreeMap::from([("docs".to_string(), vec![definition_digest(&old)])]),
+            ..Default::default()
+        };
+        write_preapproved(dir.path(), &dir.path().join(PREAPPROVED_CARRIED), &carried).unwrap();
+        let imported = Approved {
+            mcp: BTreeMap::from([("docs".to_string(), new.clone())]),
+            ..Default::default()
+        };
+        add_preapproved(dir.path(), &imported).unwrap();
+        let all = preapproved(dir.path());
+        assert!(all.allows_mcp("docs", &new));
+        assert!(!all.allows_mcp("docs", &old));
+    }
 }
