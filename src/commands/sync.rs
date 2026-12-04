@@ -196,6 +196,25 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "skills_updated": skills_updated,
         }));
     }
+    // Machines that answered one of this admin machine's invitation links
+    // are approved as soon as their requests arrive.
+    if !ctx.dry_run && !ctx.governance_pending {
+        let invited = crate::commands::invite::approve_invited(ctx)?;
+        if !invited.is_empty() {
+            ctx.diag(Diagnostic::new(
+                Severity::Info,
+                "invite_approved",
+                format!(
+                    "approved invited machine(s): {}",
+                    invited
+                        .into_iter()
+                        .map(|(_, m)| m)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+    }
     // A governance change is waiting for admin co-signatures: the pull above
     // may bring them, but nothing is applied from the unaccepted state.
     if ctx.governance_pending {

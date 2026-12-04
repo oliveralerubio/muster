@@ -1,7 +1,14 @@
-//! `muster join <git-url>`: set up a second machine in one step. Pulls the
-//! fleet's config repo (pinning its signer exactly like `muster sync --remote
-//! <url> --pull`) and publishes this machine's enrollment request (`muster
-//! enroll`), so an enrolled machine only has to run `muster approve`.
+//! `muster join <git-url | invitation link>`: set up a second machine in one
+//! step. Pulls the fleet's config repo (pinning its signer exactly like
+//! `muster sync --remote <url> --pull`) and publishes this machine's
+//! enrollment request (`muster enroll`), so an enrolled machine only has to
+//! run `muster approve`.
+//!
+//! With an invitation link (`muster invite`) the link names the remote and the
+//! signer, the request carries the invitation's proof, and `join` waits for
+//! the inviting admin's machine to approve it, then runs the first `sync`:
+//! one command from an empty machine to configured agents with the group's
+//! secrets.
 
 use serde_json::{json, Value};
 
@@ -13,6 +20,8 @@ use crate::machine;
 use crate::manifest::Manifest;
 use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
 
+use crate::invite::Token;
+
 use super::text;
 
 pub const SPEC: CommandSpec = CommandSpec {
@@ -21,8 +30,8 @@ pub const SPEC: CommandSpec = CommandSpec {
     params: &[
         ParamSpec {
             name: "remote",
-            about: "Git URL of the fleet's config repo (`muster trust show` on an enrolled \
-                    machine prints the full command)",
+            about: "Invitation link from `muster invite`, or the Git URL of the fleet's config \
+                    repo (`muster trust show` on an enrolled machine prints the full command)",
             kind: ParamKind::String,
             required: true,
             positional: true,
@@ -31,6 +40,14 @@ pub const SPEC: CommandSpec = CommandSpec {
             name: "name",
             about: "Name of this machine in the fleet [default: hostname]",
             kind: ParamKind::String,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
+            name: "wait",
+            about: "With an invitation: seconds to wait for the approval before giving up \
+                    [default: 600]",
+            kind: ParamKind::Int,
             required: false,
             positional: false,
         },
@@ -71,14 +88,36 @@ pub(crate) fn preflight(ctx: &Context) -> Result<(), MusterError> {
 }
 
 fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
-    let remote = params
+    let given = params
         .get_string("remote")
         .ok_or_else(|| MusterError::Usage("the fleet's Git URL is required".into()))?
         .to_string();
+    let invite = if Token::looks_like(&given) {
+        Some(Token::parse(&given).ok_or_else(|| {
+            MusterError::Usage(
+                "this invitation link is incomplete or damaged; copy it again whole, or ask the \
+                 admin for a new one with `muster invite`"
+                    .into(),
+            )
+        })?)
+    } else {
+        None
+    };
+    let remote = invite.as_ref().map_or(given, |t| t.r.clone());
     let name = match params.get_string("name") {
         Some(n) => machine::validate_name(n)?,
         None => machine::default_name(),
     };
+    if let Some(token) = &invite {
+        // The link names the fleet signer: the same pin `--expect-signer`
+        // gives, delivered by the admin who issued the invitation.
+        if ctx.expect_signer.is_none() {
+            ctx.expect_signer = Some(token.s.clone());
+        }
+        if resumable(ctx, token) {
+            return invited(ctx, params, token, &remote, &name, Value::Null);
+        }
+    }
     preflight(ctx)?;
     let shown = text::display_url(&remote);
     if ctx.dry_run {
@@ -154,6 +193,9 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         });
         return Ok(text::human(ctx, result, text::join));
     }
+    if let Some(token) = &invite {
+        return invited(ctx, params, token, &remote, &name, transport);
+    }
     if manifest.machines.contains_key(&name) {
         return Err(MusterError::Usage(format!(
             "the fleet already has a machine named '{name}'. This machine pulled and pinned \
@@ -162,7 +204,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         )));
     }
 
-    let request = super::enroll::request(ctx, Some(&name))?;
+    let request = super::enroll::request(ctx, Some(&name), None)?;
     let pushed = request["pushed"] == true;
     let mut next = Vec::new();
     if !pushed {
@@ -189,4 +231,194 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         "next": next,
     });
     Ok(text::human(ctx, result, text::join))
+}
+
+/// A machine that already pulled this invitation's fleet (an earlier `join`
+/// with the same link stopped while waiting) picks up where it stopped
+/// instead of being refused as "not empty".
+fn resumable(ctx: &Context, token: &Token) -> bool {
+    let pinned = FleetState::load(&ctx.config_dir)
+        .ok()
+        .flatten()
+        .is_some_and(|state| crate::signing::signer_matches(&token.s, &state.payload.signer))
+        && TrustAnchor::load(&ctx.state_dir).ok().flatten().is_some();
+    pinned && crate::git::remote_url(&ctx.config_dir).is_ok_and(|url| url == token.r)
+}
+
+/// The invitation path after the fleet was pulled and pinned: publish the
+/// request with the invitation's proof, wait for the admin machine to
+/// approve it, then apply the fleet's configuration.
+fn invited(
+    ctx: &mut Context,
+    params: &Params,
+    token: &Token,
+    remote: &str,
+    name: &str,
+    transport: Value,
+) -> Result<Value, MusterError> {
+    let shown = text::display_url(remote);
+    let resuming = transport.is_null();
+    if resuming {
+        // An earlier run may have been approved since: see the fleet now.
+        pull_quietly(ctx)?;
+    }
+    let manifest = Manifest::load(&ctx.config_dir)?;
+    // The identity is read each time: `enroll::request` creates it.
+    let mine = |ctx: &Context, m: &Manifest| {
+        Identity::load(&ctx.state_dir).ok().and_then(|id| {
+            m.machines
+                .iter()
+                .find(|(_, machine)| machine.recipient == id.recipient())
+                .map(|(n, _)| n.clone())
+        })
+    };
+    let mut machine = mine(ctx, &manifest);
+    if machine.is_none() {
+        // A request this machine already published keeps its name; two
+        // laptops called "laptop" are common, so a new one takes the member's
+        // name as a prefix instead of failing on a taken hostname.
+        let recipient = Identity::load(&ctx.state_dir).ok().map(|id| id.recipient());
+        let earlier = crate::fleet::EnrollmentRequest::pending(&ctx.config_dir)?
+            .into_iter()
+            .find(|r| Some(&r.recipient) == recipient.as_ref())
+            .map(|r| r.name);
+        let name = match earlier {
+            Some(earlier) if params.get_string("name").is_none() => earlier,
+            _ if manifest.machines.contains_key(name) && params.get_string("name").is_none() => {
+                machine::validate_name(&format!("{}-{name}", token.m))?
+            }
+            _ => name.to_string(),
+        };
+        super::enroll::request(ctx, Some(&name), Some(token))?;
+        publish(ctx, &shown)?;
+        ctx.progress(&format!(
+            "Waiting for the fleet to approve '{name}' (the inviting admin's Muster does it \
+             automatically)…"
+        ));
+        let wait = params.get_int("wait").unwrap_or(600).max(0) as u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        loop {
+            pull_quietly(ctx)?;
+            machine = mine(ctx, &Manifest::load(&ctx.config_dir)?);
+            if machine.is_some() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        if machine.is_none() {
+            let result = json!({
+                "joined": true,
+                "enrolled": true,
+                "status": "pending",
+                "remote": shown,
+                "machine": name,
+                "member": token.m,
+                "pushed": true,
+                "resumed": resuming,
+                "transport": transport,
+                "next": [
+                    format!("ask the admin who invited you to run `muster sync` (or `muster \
+                             approve {name} --member {}`)", token.m),
+                    "then run this same `muster join` command again".to_string(),
+                ],
+            });
+            return Ok(text::human(ctx, result, text::join));
+        }
+    }
+    let machine = machine.unwrap_or_default();
+    ctx.progress("Approved. Configuring your agents…");
+    let format = ctx.format;
+    ctx.format = crate::output::Format::Json;
+    let synced = (super::sync::SPEC.handler)(ctx, &Params::default());
+    ctx.format = format;
+    let synced = synced?;
+    let agents: Vec<Value> = synced["agents"]
+        .as_array()
+        .map(|agents| {
+            agents
+                .iter()
+                .filter(|a| a["status"] != "failed")
+                .filter_map(|a| a["id"].as_str())
+                .map(|id| {
+                    let label = crate::adapters::ADAPTERS
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map_or(id, |a| a.name);
+                    Value::from(label)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let secrets = readable_secrets(ctx);
+    let result = json!({
+        "joined": true,
+        "enrolled": true,
+        "status": "active",
+        "remote": shown,
+        "machine": machine,
+        "member": token.m,
+        "agents": agents,
+        "secrets": secrets,
+        "generation": synced["generation"],
+        "transport": transport,
+    });
+    Ok(text::human(ctx, result, text::joined_by_invite))
+}
+
+/// Verified pull (as `sync --pull`) without progress lines; a pull that could
+/// not run (offline, local changes) is only reported with `--verbose`.
+fn pull_quietly(ctx: &mut Context) -> Result<(), MusterError> {
+    let quiet = std::mem::replace(&mut ctx.quiet, true);
+    let fetched = super::approve::pull_verified(ctx);
+    ctx.quiet = quiet;
+    if let super::approve::GitFetch::Skipped(why) = fetched? {
+        ctx.detail(&format!("pull skipped: {why}"));
+    }
+    Ok(())
+}
+
+/// Pushes the committed request, pulling first when another machine pushed
+/// in between (a few tries: admins may be publishing at the same moment).
+fn publish(ctx: &mut Context, shown: &str) -> Result<(), MusterError> {
+    let mut last = None;
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(500 * attempt));
+            pull_quietly(ctx)?;
+        }
+        match crate::git::push(&ctx.config_dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(MusterError::Operational(format!(
+        "this machine could not publish its request to {shown} ({}); check its network access \
+         to that repo and run the same `muster join` command again",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
+}
+
+/// `group/name` of every secret this machine can decrypt (names, never values).
+fn readable_secrets(ctx: &Context) -> Vec<String> {
+    let (Ok(identity), Ok(vault)) = (
+        Identity::load(&ctx.state_dir),
+        crate::vault::Vault::open(&ctx.config_dir),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group in vault.groups().unwrap_or_default() {
+        if !vault
+            .readers(&group)
+            .is_ok_and(|r| r.contains(&identity.recipient()))
+        {
+            continue;
+        }
+        for meta in vault.list(&group).unwrap_or_default() {
+            if vault.get(&group, &meta.name, &identity).is_ok() {
+                out.push(format!("{group}/{}", meta.name));
+            }
+        }
+    }
+    out
 }

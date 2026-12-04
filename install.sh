@@ -8,12 +8,18 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/oliveralerubio/muster/main/install.sh | sh
 #
+#   ... | sh -s -- join '<invitation>'
+#       also joins a team from an invitation (`muster invite`): installs git
+#       when it is missing, puts Muster on your PATH, then runs `muster join`.
+#
 # Environment:
 #   MUSTER_VERSION      release tag to install, with or without the leading "v"
 #                       (default: latest published release)
 #   MUSTER_INSTALL_DIR  where to place the binary (default: ~/.local/bin)
 #   MUSTER_REPO         GitHub repository to download from
 #                       (default: oliveralerubio/muster)
+#   MUSTER_RELEASE_URL  base URL that serves SHA256SUMS and the tarballs of
+#                       the release (default: the GitHub release of the tag)
 #
 # POSIX sh. Requires curl or wget, tar, and sha256sum or shasum.
 set -eu
@@ -173,7 +179,70 @@ warn_if_not_in_path() {
     esac
 }
 
+# Run "$@" as root: directly when already root, else through sudo.
+as_root() {
+    if [ "$(id -u)" = "0" ]; then
+        "$@"
+    elif have sudo; then
+        sudo "$@"
+    else
+        return 1
+    fi
+}
+
+# Install git with the system package manager when it is missing: Muster
+# keeps the team's configuration in a Git repository.
+ensure_git() {
+    have git && return 0
+    log "Muster needs git; installing it..."
+    if have apt-get; then
+        as_root sh -c 'DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git >/dev/null'
+    elif have dnf; then
+        as_root dnf install -y -q git
+    elif have yum; then
+        as_root yum install -y -q git
+    elif have apk; then
+        as_root apk add -q git
+    elif have pacman; then
+        as_root pacman -S --noconfirm --needed git >/dev/null
+    elif have zypper; then
+        as_root zypper -q install -y git
+    elif have brew; then
+        brew install git
+    else
+        false
+    fi || die "could not install git automatically; install git and run the same command again"
+    have git || die "git is still missing; install git and run the same command again"
+}
+
+# Put $MUSTER_INSTALL_DIR on PATH for new shells (agents start `muster` by
+# name), once, in the profile of the user's shell.
+ensure_path() {
+    case ":$PATH:" in
+        *":$MUSTER_INSTALL_DIR:"*) return 0 ;;
+    esac
+    case "${SHELL:-}" in
+        */zsh) _rc="$HOME/.zshrc" ;;
+        */bash) _rc="$HOME/.bashrc" ;;
+        *) _rc="$HOME/.profile" ;;
+    esac
+    _line="export PATH=\"$MUSTER_INSTALL_DIR:\$PATH\""
+    if ! grep -qsF "$_line" "$_rc"; then
+        printf '\n# Added by the Muster installer\n%s\n' "$_line" >>"$_rc" &&
+            log "Added $MUSTER_INSTALL_DIR to PATH in $_rc (new terminals pick it up)."
+    fi
+}
+
 main() {
+    join_token=""
+    case "${1:-}" in
+        "") ;;
+        join)
+            [ -n "${2:-}" ] || die "usage: install.sh join '<invitation>'"
+            join_token="$2"
+            ;;
+        *) die "unknown argument: $1 (usage: install.sh [join '<invitation>'])" ;;
+    esac
     log "Installing Muster ($MUSTER_REPO)..."
 
     target="$(resolve_target)"
@@ -187,7 +256,7 @@ main() {
         *) tag="v$version" ;;
     esac
 
-    base_url="https://github.com/$MUSTER_REPO/releases/download/$tag"
+    base_url="${MUSTER_RELEASE_URL:-https://github.com/$MUSTER_REPO/releases/download/$tag}"
 
     tmpdir="$(mktemp -d 2>/dev/null)" || die "cannot create a temporary directory"
     staged=""
@@ -220,6 +289,12 @@ main() {
     staged=""
 
     log "Installed $MUSTER_INSTALL_DIR/muster ($tag, $target)."
+    if [ -n "$join_token" ]; then
+        ensure_git
+        ensure_path
+        log ""
+        exec "$MUSTER_INSTALL_DIR/muster" join "$join_token"
+    fi
     warn_if_not_in_path
     log ""
     log "Next steps:"

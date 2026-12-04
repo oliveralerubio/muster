@@ -69,7 +69,7 @@ make_release() { # tag target...
         staging="$WORK/staging-$tag-$target"
         mkdir -p "$staging"
         # Fake but executable "binary" that identifies its release when run.
-        printf '#!/bin/sh\necho muster-fixture-%s-%s\n' "$tag" "$target" >"$staging/muster"
+        printf '#!/bin/sh\necho muster-fixture-%s-%s "$@"\n' "$tag" "$target" >"$staging/muster"
         chmod +x "$staging/muster"
         cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$staging/"
         tar -czf "$FIXTURE/$tag/muster-$tag-$target.tar.gz" -C "$staging" muster LICENSE README.md
@@ -185,7 +185,8 @@ chmod +x "$FAKE_BIN/uname"
 # ------------------------------------------------------------------ runner --
 
 # run_install <shell> [extra env as NAME=VALUE...] ; sets $status, $output, $requests.
-# Set RUN_INSTALL_PATH to replace the whole PATH given to install.sh.
+# Set RUN_INSTALL_PATH to replace the whole PATH given to install.sh and
+# RUN_INSTALL_ARGS to pass it arguments (split on spaces).
 run_install() {
     local shell_bin="$1"
     shift
@@ -198,7 +199,7 @@ run_install() {
             MOCK_FIXTURE="$FIXTURE" MOCK_LOG="$log_file" \
             MOCK_UNAME_S="${MOCK_UNAME_S:-Linux}" MOCK_UNAME_M="${MOCK_UNAME_M:-x86_64}" \
             "$@" \
-            "$shell_bin" "$INSTALL_SH" 2>&1
+            "$shell_bin" "$INSTALL_SH" ${RUN_INSTALL_ARGS:-} 2>&1
     )"
     status=$?
     set -e
@@ -451,6 +452,27 @@ run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
     MUSTER_VERSION=v0.1.0 MUSTER_INSTALL_DIR="$dest"
 assert_contains "advice to extend PATH is shown when needed" "$output" \
     'export PATH="'"$dest"':$PATH"'
+
+echo "# join from an invitation"
+
+dest="$WORK/dest-join"
+home="$WORK/home-join"
+mkdir -p "$home"
+RUN_INSTALL_ARGS="join mi1.TESTTOKEN" run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" SHELL=/bin/bash
+assert_eq "join mode exits with muster join's status" "$status" "0"
+assert_contains "join mode runs muster join with the invitation" "$output" \
+    "muster-fixture-v0.2.0-x86_64-unknown-linux-musl join mi1.TESTTOKEN"
+assert_contains "join mode puts Muster on PATH for new shells" "$(cat "$home/.bashrc")" \
+    'export PATH="'"$dest"':$PATH"'
+RUN_INSTALL_ARGS="join mi1.TESTTOKEN" run_install sh MOCK_UNAME_S=Linux MOCK_UNAME_M=x86_64 \
+    MUSTER_VERSION=v0.2.0 MUSTER_INSTALL_DIR="$dest" HOME="$home" SHELL=/bin/bash
+assert_eq "the PATH line is added only once" "$(grep -c "$dest" "$home/.bashrc")" "1"
+
+RUN_INSTALL_ARGS="join" run_install sh MUSTER_VERSION=v0.2.0
+assert_eq "join without an invitation fails" "$status" "1"
+RUN_INSTALL_ARGS="--bogus" run_install sh MUSTER_VERSION=v0.2.0
+assert_eq "an unknown argument fails" "$status" "1"
 
 echo "# POSIX compliance"
 if command -v dash >/dev/null 2>&1; then

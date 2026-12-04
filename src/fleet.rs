@@ -41,6 +41,10 @@ pub struct EnrollmentRequest {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
+    /// Invitation the request answers (`muster join <invitation link>`): the
+    /// admin machine that issued it approves the request automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<crate::invite::Claim>,
 }
 
 /// One admin's signed approval of an enrollment request.

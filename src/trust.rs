@@ -156,8 +156,11 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     }
     // `join` runs only where there is no config, pin or signed state to verify
     // yet (anything else is refused here, before a pull); the fleet it pulls
-    // is verified by `verify_pulled` exactly like `sync --remote --pull`.
-    if command == "join" {
+    // is verified by `verify_pulled` exactly like `sync --remote --pull`. A
+    // machine that already pinned a fleet is verified in full like any
+    // mutating command: `join` then only resumes an invitation it was
+    // waiting on, and refuses everything else itself.
+    if command == "join" && TrustAnchor::load(&ctx.state_dir)?.is_none() {
         return crate::commands::join::preflight(ctx);
     }
     // Every mutating command verifies in full, even one not listed as
@@ -439,6 +442,11 @@ pub(crate) fn verify_anchored(
         first_use: true,
     } = &result
     {
+        // A signer named in advance (`--expect-signer` or an invitation link
+        // from the admin) was already checked out of band: nothing to ask.
+        if ctx.expect_signer.is_some() {
+            return Ok(result);
+        }
         ctx.diag(Diagnostic::new(
             Severity::Info,
             "fleet_signer_pinned",

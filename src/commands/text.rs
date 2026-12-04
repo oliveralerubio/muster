@@ -461,6 +461,56 @@ pub(crate) fn join(r: &Value) -> String {
     t
 }
 
+/// `muster join <invitation link>` once the machine is approved and synced.
+pub(crate) fn joined_by_invite(r: &Value) -> String {
+    let member = s(&r["member"]);
+    let machine = s(&r["machine"]);
+    if r["status"] != "active" {
+        return join(r);
+    }
+    let mut t = format!("Done. You are in the team as '{member}' on machine '{machine}'.\n");
+    let agents = list(&r["agents"]);
+    if agents.is_empty() {
+        t.push_str("No agent needed changes.\n");
+    } else {
+        t.push_str(&format!("Agents configured: {}\n", agents.join(", ")));
+    }
+    let secrets = list(&r["secrets"]);
+    if secrets.is_empty() {
+        t.push_str("Secrets you can use: none yet\n");
+    } else {
+        t.push_str(&format!(
+            "Secrets you can use ({}): {}\n",
+            secrets.len(),
+            secrets.join(", ")
+        ));
+    }
+    t.push_str("Open your agent as usual; Muster keeps this machine in sync with `muster sync`.\n");
+    t
+}
+
+/// `muster invite` result.
+pub(crate) fn invite(r: &Value) -> String {
+    let member = s(&r["member"]);
+    let mut t = String::new();
+    for machine in list(&r["approved"]) {
+        t.push_str(&format!("✓ {member} joined with machine '{machine}'.\n"));
+    }
+    if count(&r["approved"]) == 0 {
+        t.push_str(&format!(
+            "Invitation for '{member}' is open until {}.\n",
+            short_time(&r["expires_at"])
+        ));
+        if r["waited"] == true {
+            t.push_str(
+                "Nobody used it while this command waited. It still works: when they open it, \
+                 any `muster sync` on this machine approves them.\n",
+            );
+        }
+    }
+    t
+}
+
 pub(crate) fn approve(r: &Value, dry_run: bool) -> String {
     let received = r["approvals_received"].as_u64().unwrap_or_default();
     let required = r["approvals_required"].as_u64().unwrap_or_default();

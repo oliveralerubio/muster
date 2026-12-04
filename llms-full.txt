@@ -41,6 +41,14 @@ muster ui                             # web admin on 127.0.0.1 with a one-time l
 2. **`muster agents apply`** renders your configuration into the native files of every agent in `[agents].enabled` — by default every stable adapter in the table below, whether or not its binary is installed on this machine. List the agents you want in `muster.toml` to restrict the set; preview first with `muster plan` if you want the exact diff.
 3. **`muster ui`** opens the web admin interface in your browser: machines, secrets, agents, skills and history in one panel.
 
+### Invite someone
+
+```sh
+muster invite beto --group equipo   # prints a link and a QR code, then waits
+```
+
+Beto opens the link on their new computer and pastes the one command it shows. That command installs Muster (and git if missing), joins the fleet with the signer pinned by the link, and waits a few seconds while your machine approves it automatically. Beto ends with every agent configured and the `equipo` secrets, without reading anything else. The link works once and expires (24 h by default); the new machine generates its own keys, and its private key never leaves it. See [invitations](docs/guides/team-mode.md#invitar-con-un-enlace-o-un-qr).
+
 Everything the UI does has a CLI equivalent, and every ordinary command answers `--format json` with a stable envelope for scripts and AI agents. Two commands are their own protocol: `muster mcp` speaks JSON-RPC over stdio, and `muster ui` prints one startup JSON object (`url`, `port`, `token`) before serving.
 
 ## Supported agents
@@ -552,6 +560,23 @@ Changes state: yes.
 | `--only-detected` | `bool` | no | Enable only the agents installed here, or else the ones with configuration here ([agents] enabled), so `agents apply` does not create folders for agents you do not use |
 | `--recovery-key-file` | `string` | no | Write the recovery key to this new file (mode 0600) instead of printing it |
 
+## `invite`
+
+### `muster invite`
+
+Invite a person with one link or QR code: their new machine joins with your groups' secrets and configured agents.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<name>` | `string` | yes | Member name of the person you invite (created if new) |
+| `--group` | `list` | no | Secret group the member gets (repeatable) |
+| `--role` | `string` | no | Team role for a new member: admin or member [default: member] |
+| `--remote` | `string` | no | Git URL the new machine uses for the fleet repo [default: this repo's remote]; give one with a token when the new machine has no Git credentials |
+| `--expires` | `string` | no | How long the link works: e.g. 30m, 24h, 7d [default: 24h] |
+| `--wait` | `int` | no | Seconds to wait here and approve the new machine [default: 900 on a terminal, 0 otherwise] |
+
 ## `join`
 
 ### `muster join`
@@ -562,8 +587,9 @@ Changes state: yes.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `<remote>` | `string` | yes | Git URL of the fleet's config repo (`muster trust show` on an enrolled machine prints the full command) |
+| `<remote>` | `string` | yes | Invitation link from `muster invite`, or the Git URL of the fleet's config repo (`muster trust show` on an enrolled machine prints the full command) |
 | `--name` | `string` | no | Name of this machine in the fleet [default: hostname] |
+| `--wait` | `int` | no | With an invitation: seconds to wait for the approval before giving up [default: 600] |
 
 ## `machine`
 
@@ -2249,6 +2275,32 @@ El **Modo Equipo** extiende las capacidades individuales de Muster para flotas c
 * **Aislamiento Criptográfico Local:** Cada máquina enrolada posee su propio par de claves criptográficas age (`x25519`). La clave privada reside exclusivamente en el almacenamiento local del dispositivo (`~/.local/state/muster/identity.txt` en Linux o su ruta equivalente según XDG/macOS). **La clave privada nunca sale de la máquina**, ni se envía por Git ni se comparte con otros miembros.
 * **Gobernanza con Quórum Multi-Administrador:** Las altas de nuevas máquinas y la aceptación de nuevos miembros en el equipo pueden requerir la aprobación de múltiples administradores (`[team] required_approvals = N`). Cada aprobación parcial se asienta con registro de auditoría y trailer de actor (`Muster-Actor: <admin>`) en el historial de Git.
 * **Clave de Recuperación Fuera de Línea (*Recovery Key*):** Generada una única vez al inicializar el repositorio (`muster init`), es destinataria de todos los grupos del almacén y actúa como mecanismo de emergencia (*break-glass*) capaz de cumplir quórums de forma atómica en caso de inaccesibilidad de administradores.
+
+---
+
+## Invitar con un enlace o un QR
+
+La forma corta de sumar a una persona con un ordenador nuevo:
+
+```sh
+muster invite beto --group equipo
+```
+
+1. Muster crea a `beto` como miembro activo, le da acceso al grupo `equipo` y publica el cambio.
+2. Muestra un enlace (`https://oliveralerubio.github.io/muster/join/#mi1.…`) y su QR. El enlace lleva el remoto Git del equipo, la huella del firmante de la flota y un código de un solo uso. El código va en el fragmento (`#…`), que el navegador nunca envía al servidor.
+3. Beto abre el enlace en su ordenador nuevo, copia el comando que aparece y lo pega en una terminal. El comando instala Muster (y git si falta), añade Muster al `PATH` y ejecuta `muster join '<invitación>'`.
+4. La máquina de Beto genera sus propias claves, publica su solicitud con una prueba HMAC del código y espera. La máquina del admin, que guarda el código solo en su estado local, comprueba la prueba y aprueba la máquina para `beto`. Después Beto descarga la flota y aplica la configuración: todos los agentes quedan configurados y los secretos de `equipo` disponibles.
+
+Mientras el admin tiene abierto `muster invite`, la aprobación tarda segundos. Si lo cierra, el enlace sigue sirviendo hasta que caduca: cualquier `muster sync` en esa máquina (también el programado con `muster schedule enable`) aprueba la solicitud. Si Beto deja de esperar, vuelve a ejecutar el mismo comando y retoma donde quedó.
+
+Reglas:
+
+* El enlace sirve una sola vez y caduca a las 24 h (`--expires 30m`, `--expires 7d`, máximo 30 días). Quien tenga el enlace antes que Beto puede usarlo: compártelo por un canal privado.
+* La clave privada de la máquina nunca viaja en el enlace.
+* Una solicitud que propone su propio dueño, rol, perfil o host no se aprueba sola; queda para `muster approve`.
+* Con `[team] required_approvals` mayor que 1, la invitación cuenta como la aprobación de un admin; faltan las demás.
+* Un grupo sin lectores declarados lo lee toda máquina de la flota. `muster invite` avisa si existe alguno, porque Beto también lo leería.
+* Si el remoto es SSH (`git@…`), un ordenador vacío no tendrá claves para usarlo: pasa `--remote https://<token>@…` con un token que pueda leer y escribir el repositorio de la flota.
 
 ---
 

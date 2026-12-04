@@ -28,7 +28,7 @@ pub const SPEC: CommandSpec = CommandSpec {
 };
 
 fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
-    let result = request(ctx, params.get_string("name"))?;
+    let result = request(ctx, params.get_string("name"), None)?;
     let has_remote = git::has_remote(&ctx.config_dir);
     Ok(super::text::human(ctx, result, |r| {
         super::text::enroll(r, has_remote)
@@ -37,8 +37,14 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
 /// Creates (or keeps) this machine's enrollment request as `name` (default:
 /// the hostname), commits it and publishes it to the remote. Shared by
-/// `enroll` and `join`; returns the JSON result.
-pub(crate) fn request(ctx: &mut Context, name: Option<&str>) -> Result<Value, MusterError> {
+/// `enroll` and `join`; returns the JSON result. With `invite` (a `join`
+/// from an invitation link) the request carries the invitation's claim and
+/// is committed but not pushed: the caller publishes it.
+pub(crate) fn request(
+    ctx: &mut Context,
+    name: Option<&str>,
+    invite: Option<&crate::invite::Token>,
+) -> Result<Value, MusterError> {
     let name = match name {
         Some(n) => machine::validate_name(n)?,
         None => machine::default_name(),
@@ -98,6 +104,14 @@ pub(crate) fn request(ctx: &mut Context, name: Option<&str>) -> Result<Value, Mu
     }
 
     let signer = Signer::load_or_create(&ctx.state_dir)?;
+    let claim = |req: &EnrollmentRequest| {
+        invite.and_then(|token| {
+            crate::invite::proof(&token.c, &token.i, req).map(|proof| crate::invite::Claim {
+                id: token.i.clone(),
+                proof,
+            })
+        })
+    };
     let (req, path) = match existing.filter(|e| {
         e.recipient == identity.recipient()
             && e.signing_key.as_deref() == Some(&signer.public())
@@ -105,6 +119,9 @@ pub(crate) fn request(ctx: &mut Context, name: Option<&str>) -> Result<Value, Mu
     }) {
         Some(mut prev) => {
             let path = if prev.approvals.is_empty() {
+                if invite.is_some() {
+                    prev.invite = claim(&prev);
+                }
                 prev.platform = machine::platform();
                 prev.muster_version = env!("CARGO_PKG_VERSION").into();
                 prev.agents = agents;
@@ -131,7 +148,7 @@ pub(crate) fn request(ctx: &mut Context, name: Option<&str>) -> Result<Value, Mu
                 .format(&time::format_description::well_known::Rfc3339)
                 .expect("RFC 3339 formatting of current UTC time cannot fail");
 
-            let req = EnrollmentRequest {
+            let mut req = EnrollmentRequest {
                 name: name.clone(),
                 recipient: identity.recipient(),
                 signing_key: Some(signer.public()),
@@ -145,7 +162,9 @@ pub(crate) fn request(ctx: &mut Context, name: Option<&str>) -> Result<Value, Mu
                 role: None,
                 profile: None,
                 member: None,
+                invite: None,
             };
+            req.invite = claim(&req);
 
             let path = req.save(&ctx.config_dir)?;
             (req, path)
@@ -156,8 +175,9 @@ pub(crate) fn request(ctx: &mut Context, name: Option<&str>) -> Result<Value, Mu
         &ctx.config_dir,
         &format!("chore(fleet): enrollment request for {name}"),
     )?;
-    // The request must reach the machines that can approve it.
-    let pushed = if git::has_remote(&ctx.config_dir) {
+    // The request must reach the machines that can approve it. A `join` from
+    // an invitation publishes it itself, pulling and retrying on a race.
+    let pushed = if invite.is_none() && git::has_remote(&ctx.config_dir) {
         match git::push(&ctx.config_dir) {
             Ok(()) => true,
             Err(e) => {

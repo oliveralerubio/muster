@@ -16,6 +16,32 @@ El **Modo Equipo** extiende las capacidades individuales de Muster para flotas c
 
 ---
 
+## Invitar con un enlace o un QR
+
+La forma corta de sumar a una persona con un ordenador nuevo:
+
+```sh
+muster invite beto --group equipo
+```
+
+1. Muster crea a `beto` como miembro activo, le da acceso al grupo `equipo` y publica el cambio.
+2. Muestra un enlace (`https://oliveralerubio.github.io/muster/join/#mi1.…`) y su QR. El enlace lleva el remoto Git del equipo, la huella del firmante de la flota y un código de un solo uso. El código va en el fragmento (`#…`), que el navegador nunca envía al servidor.
+3. Beto abre el enlace en su ordenador nuevo, copia el comando que aparece y lo pega en una terminal. El comando instala Muster (y git si falta), añade Muster al `PATH` y ejecuta `muster join '<invitación>'`.
+4. La máquina de Beto genera sus propias claves, publica su solicitud con una prueba HMAC del código y espera. La máquina del admin, que guarda el código solo en su estado local, comprueba la prueba y aprueba la máquina para `beto`. Después Beto descarga la flota y aplica la configuración: todos los agentes quedan configurados y los secretos de `equipo` disponibles.
+
+Mientras el admin tiene abierto `muster invite`, la aprobación tarda segundos. Si lo cierra, el enlace sigue sirviendo hasta que caduca: cualquier `muster sync` en esa máquina (también el programado con `muster schedule enable`) aprueba la solicitud. Si Beto deja de esperar, vuelve a ejecutar el mismo comando y retoma donde quedó.
+
+Reglas:
+
+* El enlace sirve una sola vez y caduca a las 24 h (`--expires 30m`, `--expires 7d`, máximo 30 días). Quien tenga el enlace antes que Beto puede usarlo: compártelo por un canal privado.
+* La clave privada de la máquina nunca viaja en el enlace.
+* Una solicitud que propone su propio dueño, rol, perfil o host no se aprueba sola; queda para `muster approve`.
+* Con `[team] required_approvals` mayor que 1, la invitación cuenta como la aprobación de un admin; faltan las demás.
+* Un grupo sin lectores declarados lo lee toda máquina de la flota. `muster invite` avisa si existe alguno, porque Beto también lo leería.
+* Si el remoto es SSH (`git@…`), un ordenador vacío no tendrá claves para usarlo: pasa `--remote https://<token>@…` con un token que pueda leer y escribir el repositorio de la flota.
+
+---
+
 ## 2. Ciclo de Vida Paso a Paso
 
 A continuación se detalla el flujo de trabajo completo desde la creación del repositorio hasta la baja de miembros y rotación de credenciales.

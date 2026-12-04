@@ -1888,6 +1888,7 @@ fn valid_enrollment_approvals(old: &Value, evidence: &EnrollmentEvidence, state:
         role: evidence.role.clone(),
         profile: evidence.profile.clone(),
         member: evidence.member.clone(),
+        invite: None,
     };
     let Ok(message) = request.approval_message(Some(state)) else {
         return 0;
@@ -3030,6 +3031,7 @@ mod tests {
             role: None,
             profile: None,
             member: Some(member.into()),
+            invite: None,
         };
         let at = current_hash(&f.config).unwrap();
         for admin in who {
@@ -3353,6 +3355,7 @@ mod tests {
             role: None,
             profile: None,
             member: Some("carol".into()),
+            invite: None,
         };
         let at = current_hash(&f.config).unwrap();
         request
@@ -3562,6 +3565,7 @@ mod tests {
             role: None,
             profile: None,
             member: Some("alice".into()),
+            invite: None,
         };
         request
             .sign_approval("alice", "node1", &f.signer, Some("stale"))
@@ -3646,6 +3650,7 @@ mod tests {
             role: None,
             profile: None,
             member: Some("carol".into()),
+            invite: None,
         };
         let at = current_hash(&f.config).unwrap();
         request

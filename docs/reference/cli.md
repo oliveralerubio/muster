@@ -393,6 +393,23 @@ Changes state: yes.
 | `--only-detected` | `bool` | no | Enable only the agents installed here, or else the ones with configuration here ([agents] enabled), so `agents apply` does not create folders for agents you do not use |
 | `--recovery-key-file` | `string` | no | Write the recovery key to this new file (mode 0600) instead of printing it |
 
+## `invite`
+
+### `muster invite`
+
+Invite a person with one link or QR code: their new machine joins with your groups' secrets and configured agents.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `<name>` | `string` | yes | Member name of the person you invite (created if new) |
+| `--group` | `list` | no | Secret group the member gets (repeatable) |
+| `--role` | `string` | no | Team role for a new member: admin or member [default: member] |
+| `--remote` | `string` | no | Git URL the new machine uses for the fleet repo [default: this repo's remote]; give one with a token when the new machine has no Git credentials |
+| `--expires` | `string` | no | How long the link works: e.g. 30m, 24h, 7d [default: 24h] |
+| `--wait` | `int` | no | Seconds to wait here and approve the new machine [default: 900 on a terminal, 0 otherwise] |
+
 ## `join`
 
 ### `muster join`
@@ -403,8 +420,9 @@ Changes state: yes.
 
 | Parameter | Kind | Required | Description |
 |---|---|---|---|
-| `<remote>` | `string` | yes | Git URL of the fleet's config repo (`muster trust show` on an enrolled machine prints the full command) |
+| `<remote>` | `string` | yes | Invitation link from `muster invite`, or the Git URL of the fleet's config repo (`muster trust show` on an enrolled machine prints the full command) |
 | `--name` | `string` | no | Name of this machine in the fleet [default: hostname] |
+| `--wait` | `int` | no | With an invitation: seconds to wait for the approval before giving up [default: 600] |
 
 ## `machine`
 

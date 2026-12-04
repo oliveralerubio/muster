@@ -131,7 +131,7 @@ pub(super) fn approve_with_identity(
         let fetched = if ctx.dry_run {
             GitFetch::Skipped("--dry-run never pulls".into())
         } else {
-            pull_for_request(ctx)?
+            pull_verified(ctx)?
         };
         if fetched == GitFetch::Pulled {
             // The pull may have changed the fleet: decide on what it brought.
@@ -463,7 +463,7 @@ pub(super) fn approve_with_identity(
 
 /// What `approve` did to bring a missing enrollment request from the Git remote.
 #[derive(Debug, PartialEq, Eq)]
-enum GitFetch {
+pub(crate) enum GitFetch {
     Pulled,
     Skipped(String),
 }
@@ -473,7 +473,7 @@ enum GitFetch {
 /// a forged vault, an unrelated history or an unsigned governance change is
 /// refused and the pull undone (Security error). A dirty repo or a failed
 /// fetch is not pulled and reported as the reason.
-fn pull_for_request(ctx: &mut Context) -> Result<GitFetch, MusterError> {
+pub(crate) fn pull_verified(ctx: &mut Context) -> Result<GitFetch, MusterError> {
     if git::status(&ctx.config_dir)?.changed != 0 {
         return Ok(GitFetch::Skipped(
             "the config repo has uncommitted changes".into(),

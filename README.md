@@ -37,6 +37,14 @@ muster ui                             # web admin on 127.0.0.1 with a one-time l
 2. **`muster agents apply`** renders your configuration into the native files of every agent in `[agents].enabled` — by default every stable adapter in the table below, whether or not its binary is installed on this machine. List the agents you want in `muster.toml` to restrict the set; preview first with `muster plan` if you want the exact diff.
 3. **`muster ui`** opens the web admin interface in your browser: machines, secrets, agents, skills and history in one panel.
 
+### Invite someone
+
+```sh
+muster invite beto --group equipo   # prints a link and a QR code, then waits
+```
+
+Beto opens the link on their new computer and pastes the one command it shows. That command installs Muster (and git if missing), joins the fleet with the signer pinned by the link, and waits a few seconds while your machine approves it automatically. Beto ends with every agent configured and the `equipo` secrets, without reading anything else. The link works once and expires (24 h by default); the new machine generates its own keys, and its private key never leaves it. See [invitations](docs/guides/team-mode.md#invitar-con-un-enlace-o-un-qr).
+
 Everything the UI does has a CLI equivalent, and every ordinary command answers `--format json` with a stable envelope for scripts and AI agents. Two commands are their own protocol: `muster mcp` speaks JSON-RPC over stdio, and `muster ui` prints one startup JSON object (`url`, `port`, `token`) before serving.
 
 ## Supported agents
