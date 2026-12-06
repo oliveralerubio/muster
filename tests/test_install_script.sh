@@ -400,13 +400,21 @@ installed_marker="$("$dest/muster" 2>/dev/null || true)"
 assert_eq "reinstall replaces the existing binary" "$installed_marker" "muster-fixture-v0.2.0-x86_64-unknown-linux-musl"
 assert_eq "reinstall leaves no temporary file behind" "$(ls -A "$dest")" "muster"
 
-# A real executable that keeps running: a copy of `sleep`, published as a
-# release. Copying over a running binary fails on Linux with "Text file busy";
-# install.sh must rename the new binary into place instead.
+# A real executable that keeps running, published as a release. Copying over
+# a running binary fails on Linux with "Text file busy"; install.sh must rename
+# the new binary into place instead. A copy of `sleep` does not work
+# everywhere: Ubuntu 26.04 ships uutils, whose `sleep` is a multicall binary
+# that exits at once when started under another name, so build a sleeper
+# when a C compiler is available.
 sleep_bin="$(command -v sleep)"
 busy_staging="$WORK/staging-busy"
 mkdir -p "$busy_staging" "$FIXTURE/v0.1.9"
-cp "$sleep_bin" "$busy_staging/muster"
+if command -v cc >/dev/null 2>&1; then
+    printf '#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n' >"$WORK/sleeper.c"
+    cc -o "$busy_staging/muster" "$WORK/sleeper.c"
+else
+    cp "$sleep_bin" "$busy_staging/muster"
+fi
 chmod +x "$busy_staging/muster"
 for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
     tar -czf "$FIXTURE/v0.1.9/muster-v0.1.9-$target.tar.gz" -C "$busy_staging" muster
