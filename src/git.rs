@@ -287,6 +287,14 @@ pub fn push(dir: &Path) -> Result<(), MusterError> {
     check(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
 }
 
+/// Whether `error` is a [`push`] git refused because the remote gained commits
+/// this repository has not pulled yet (another machine pushed in between).
+pub fn push_was_behind(error: &MusterError) -> bool {
+    matches!(error, MusterError::Operational(message)
+        if message.starts_with("git push failed")
+            && (message.contains("(fetch first)") || message.contains("(non-fast-forward)")))
+}
+
 /// Fetches `origin` and integrates its copy of the current branch. When the
 /// remote only serves another branch (fleet bundles publish `refs/heads/main`),
 /// an unborn repository aligns its HEAD with the remote's branch; a repository

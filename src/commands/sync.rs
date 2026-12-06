@@ -183,6 +183,22 @@ pub(crate) fn pull_verified(ctx: &mut Context) -> Result<Value, MusterError> {
     Ok(transport(ctx, &params, false)?.0)
 }
 
+/// Pushes the config repo after this run pulled. When another machine pushed
+/// in between (a hub syncs itself right after every push it receives), its
+/// commits are pulled with the usual verification and the push is retried.
+fn push_after_pull(ctx: &mut Context) -> Result<(), MusterError> {
+    for _ in 0..2 {
+        match git::push(&ctx.config_dir) {
+            Err(e) if git::push_was_behind(&e) => {
+                ctx.progress("Remote changed meanwhile; pulling again…");
+                pull_verified(ctx)?;
+            }
+            pushed => return pushed,
+        }
+    }
+    git::push(&ctx.config_dir)
+}
+
 /// The lock file remains in place: unlinking it would allow a second inode
 /// to be locked while a waiting process still owns the first one.
 fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
@@ -323,8 +339,10 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         if recorded && transport["pushed"] == true {
             if let Some(link) = crate::cloud_client::CloudLink::load(&ctx.state_dir)? {
                 crate::sync_transport::push(ctx, &link)?;
-            } else {
+            } else if params.get_bool("push") {
                 git::push(&ctx.config_dir)?;
+            } else {
+                push_after_pull(ctx)?;
             }
         }
         if !ctx.dry_run && !params.get_bool("pull") && !params.get_bool("push") {
@@ -595,7 +613,11 @@ pub(crate) fn transport(
     };
     if do_push {
         ctx.progress("Pushing config repo…");
-        git::push(&ctx.config_dir)?;
+        if do_pull {
+            push_after_pull(ctx)?;
+        } else {
+            git::push(&ctx.config_dir)?;
+        }
     }
     Ok((
         json!({

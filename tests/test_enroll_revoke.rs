@@ -961,3 +961,93 @@ fn revocation_that_fails_before_the_journal_changes_nothing_and_rerun_completes(
     assert!(out.status.success(), "{}", env.raw);
     assert!(!bob_reads(&bob, &alice, "native://g1/s"));
 }
+
+#[test]
+fn sync_pulls_again_when_another_machine_pushes_between_its_pull_and_push() {
+    let (remote_guard, remote) = bare_remote();
+    let alice = support::MusterEnv::new();
+    assert_cli_success(&alice, &["--format", "json", "init", "--yes"]);
+    assert_cli_success(
+        &alice,
+        &[
+            "--format",
+            "json",
+            "sync",
+            "--remote",
+            remote.to_str().unwrap(),
+        ],
+    );
+
+    // Another machine's clone, which pushes right before alice's next push
+    // (as a hub does when it syncs itself after receiving a push).
+    let other = remote_guard.path().join("other");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Other",
+                "-c",
+                "user.email=other@example.com",
+            ])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(
+        remote_guard.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            "other",
+        ],
+    );
+    fs::write(other.join("notes.md"), "from the other machine\n").unwrap();
+    git(&other, &["add", "notes.md"]);
+    git(&other, &["commit", "--quiet", "-m", "notes"]);
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let marker = remote_guard.path().join("raced");
+    alice.fake_exe(
+        "git",
+        &format!(
+            "case \" $* \" in *\" push \"*) [ -e '{marker}' ] || {{ touch '{marker}'; '{git}' -C '{other}' push --quiet origin HEAD:main || exit 1; }};; esac\nexec '{git}' \"$@\"",
+            marker = marker.display(),
+            git = real_git.trim(),
+            other = other.display(),
+        ),
+    );
+
+    fs::write(alice.config_dir().join("AGENTS.md"), "# Alice\n").unwrap();
+    assert_cli_success(&alice, &["--format", "json", "--yes", "sync"]);
+
+    assert!(marker.exists(), "the other machine pushed during the sync");
+    assert_eq!(
+        fs::read_to_string(alice.config_dir().join("notes.md")).unwrap(),
+        "from the other machine\n"
+    );
+    let log = Command::new("git")
+        .arg("--git-dir")
+        .arg(&remote)
+        .args(["log", "--format=%s", "main"])
+        .output()
+        .unwrap();
+    let subjects = String::from_utf8(log.stdout).unwrap();
+    let position = |subject: &str| subjects.lines().position(|s| s == subject);
+    // Alice's commit landed on top of the other machine's.
+    assert!(
+        position("chore(muster): sync") < position("notes") && position("notes").is_some(),
+        "{subjects}"
+    );
+}
