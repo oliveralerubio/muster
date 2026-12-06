@@ -614,10 +614,32 @@ pub(crate) fn settle(ctx: &mut Context) -> Result<(), MusterError> {
     let Some(snapshot) = ctx.signed_snapshot.take() else {
         return Ok(());
     };
-    if !content_is_signed(&ctx.config_dir) {
-        snapshot.restore(ctx)?;
-    }
+    undo_unsigned(ctx, &snapshot)?;
     remove_journal(&journal_file(&ctx.state_dir, &ctx.config_dir))
+}
+
+/// Restores `snapshot` when the signed files no longer verify. Returns
+/// whether it did. A stale snapshot is never applied: the repo is left as it
+/// is and the refusal names the repair.
+fn undo_unsigned(ctx: &mut Context, snapshot: &Snapshot) -> Result<bool, MusterError> {
+    if content_is_signed(&ctx.config_dir) {
+        return Ok(false);
+    }
+    if !snapshot.is_current(ctx)? {
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Warning,
+                "unsigned_change_left",
+                "a muster command failed and left signed files that no fleet signature covers, \
+                 after the repo had moved on (a pull or a commit), so they were not put back \
+                 automatically",
+            )
+            .with_suggestion("muster doctor --fix --yes"),
+        );
+        return Ok(false);
+    }
+    snapshot.restore(ctx)?;
+    Ok(true)
 }
 
 /// Undoes what a command that died half-way left in the signed files, from
@@ -627,8 +649,7 @@ fn recover_interrupted(ctx: &mut Context) -> Result<(), MusterError> {
     let Some(snapshot) = Snapshot::load(&journal)? else {
         return Ok(());
     };
-    if !content_is_signed(&ctx.config_dir) {
-        snapshot.restore(ctx)?;
+    if undo_unsigned(ctx, &snapshot)? {
         ctx.diag(Diagnostic::new(
             Severity::Warning,
             "interrupted_change_restored",
@@ -756,6 +777,7 @@ pub(crate) fn ensure_can_sign(
 pub(crate) struct Snapshot {
     files: std::collections::BTreeMap<String, Vec<u8>>,
     pin: Option<Vec<u8>>,
+    head: Option<String>,
 }
 
 /// Config-repo-relative paths of the signed files present now.
@@ -812,11 +834,13 @@ impl Snapshot {
         let snapshot = Self {
             files,
             pin: read_optional(&ctx.state_dir.join(fleet_state::TRUST_FILE))?,
+            head: git::head_commit_opt(&ctx.config_dir),
         };
         let text = |bytes: &[u8]| signing::to_hex(bytes);
         let journal = serde_json::json!({
             "files": snapshot.files.iter().map(|(k, v)| (k.clone(), text(v))).collect::<std::collections::BTreeMap<_, _>>(),
             "pin": snapshot.pin.as_deref().map(text),
+            "head": snapshot.head,
         });
         crate::vault::write_atomic(
             &journal_file(&ctx.state_dir, &ctx.config_dir),
@@ -857,14 +881,21 @@ impl Snapshot {
             serde_json::Value::Null => None,
             v => Some(bytes_of(v)?),
         };
-        Ok(Some(Self { files, pin }))
+        let head = journal["head"].as_str().map(str::to_owned);
+        Ok(Some(Self { files, pin, head }))
+    }
+
+    /// Whether the repo still stands where the snapshot was taken: same
+    /// commit, same pin. Otherwise something accepted since (a pull, a
+    /// commit) and the captured files would no longer match it.
+    fn is_current(&self, ctx: &Context) -> Result<bool, MusterError> {
+        Ok(git::head_commit_opt(&ctx.config_dir) == self.head
+            && read_optional(&ctx.state_dir.join(fleet_state::TRUST_FILE))? == self.pin)
     }
 
     /// Puts every signed file back as captured and removes the vault files
-    /// created since. The fleet state stays as it is when the local pin moved
-    /// meanwhile: a published pin keeps the state it covers.
+    /// created since. Only for a snapshot that [`Self::is_current`].
     fn restore(&self, ctx: &Context) -> Result<(), MusterError> {
-        let pin_moved = read_optional(&ctx.state_dir.join(fleet_state::TRUST_FILE))? != self.pin;
         let io = |path: &Path, e: std::io::Error| {
             MusterError::Operational(format!("{}: {e}", path.display()))
         };
@@ -875,9 +906,6 @@ impl Snapshot {
             }
         }
         for (rel, bytes) in &self.files {
-            if pin_moved && rel == fleet_state::STATE_FILE {
-                continue;
-            }
             let path = ctx.config_dir.join(rel);
             // Never write through a link that appeared in the repo since.
             if crate::platform::fs::symlink_metadata(&path)
@@ -1045,6 +1073,37 @@ pub fn verify_pulled(
     rejoin: bool,
     own_scaffold_pin: bool,
 ) -> Result<(), MusterError> {
+    verify_pulled_inner(ctx, previous, joined, rejoin, own_scaffold_pin)?;
+    refresh_snapshot(ctx)
+}
+
+/// [`verify_pulled`] against an explicit anchor.
+pub(crate) fn verify_pulled_from(
+    ctx: &mut Context,
+    previous: Option<&str>,
+    anchor: &TrustAnchor,
+    rolled_back: &str,
+) -> Result<(), MusterError> {
+    verify_pulled_from_inner(ctx, previous, anchor, rolled_back)?;
+    refresh_snapshot(ctx)
+}
+
+/// A verified pull is the new starting point: a later failure of the same
+/// command goes back to it, not to the files from before the pull.
+fn refresh_snapshot(ctx: &mut Context) -> Result<(), MusterError> {
+    if ctx.signed_snapshot.is_some() {
+        ctx.signed_snapshot = Some(Snapshot::take(ctx)?);
+    }
+    Ok(())
+}
+
+fn verify_pulled_inner(
+    ctx: &mut Context,
+    previous: Option<&str>,
+    joined: bool,
+    rejoin: bool,
+    own_scaffold_pin: bool,
+) -> Result<(), MusterError> {
     // The pin is loaded, never pre-deleted: the substitution below is
     // evaluated against an explicit anchor by the pure verifier and only the
     // accepted replacement is published (atomically) inside the verification.
@@ -1126,7 +1185,7 @@ pub fn verify_pulled(
 /// its own never-accepted seals, established by the caller's rollback rule)
 /// instead of the pin on disk, and the accepted state becomes the pin. A
 /// refusal restores `previous` and leaves the pin untouched.
-pub(crate) fn verify_pulled_from(
+fn verify_pulled_from_inner(
     ctx: &mut Context,
     previous: Option<&str>,
     anchor: &TrustAnchor,

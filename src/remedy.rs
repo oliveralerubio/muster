@@ -1083,6 +1083,11 @@ pub const CATALOG: &[Remedy] = &[
         "",
     ),
     r(
+        "unsigned_change_left",
+        "a command failed after the repo had moved on, so its unsigned leftovers could not be undone from the copy taken when it started",
+        DOCTOR_YES,
+    ),
+    r(
         "state_refused_by_peers",
         "the signed state would be refused by other machines, so it was not accepted here or published",
         "muster trust show",

@@ -80,6 +80,7 @@ pub const AUTO_REPAIRED: &[&str] = &[
     "secret_leases_corrupt",
     "fleet_state_invalid",
     "vault_unsigned",
+    "unsigned_change_left",
     "operational",
     "invalid_config",
     "interrupted",
