@@ -20,12 +20,9 @@ env:
 jobs:
   test:
     name: test
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
-    # runner-up pool: fresh container per job (no docker daemon, no preinstalled
-    # rust/jq/gh). The fork guard above is kept: this repository is public.
-    runs-on: ci-docker
+    # GitHub-hosted: Actions minutes are free for public repositories, and
+    # fork pull requests never reach self-hosted machines.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -78,10 +75,7 @@ jobs:
 
   install-script:
     name: scripts
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ci-docker
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -101,10 +95,7 @@ jobs:
 
   gitleaks:
     name: gitleaks
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ci-docker
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: read
