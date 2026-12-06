@@ -779,21 +779,45 @@ pub fn path_dirty(dir: &Path, rel_path: &str) -> Result<bool, MusterError> {
 /// publication cannot be determined without the network.
 pub fn path_on_upstream(dir: &Path, rel_path: &str) -> Result<Option<bool>, MusterError> {
     require_repo(dir)?;
-    // The last-known state of the fleet remote: the current branch's
-    // tracking ref (updated by every fetch, pull and push), falling back to
-    // `@{upstream}` (set by `git push -u`).
+    let Some(target) = upstream_ref(dir) else {
+        return Ok(None);
+    };
+    let check = run(dir, &["cat-file", "-e", &format!("{target}:{rel_path}")])?;
+    Ok(Some(check.status.success()))
+}
+
+/// The last-known state of the fleet remote: the current branch's tracking
+/// ref (updated by every fetch, pull and push), falling back to
+/// `@{upstream}` (set by `git push -u`).
+fn upstream_ref(dir: &Path) -> Option<String> {
     let mut candidates = Vec::new();
     if let Ok(branch) = current_branch(dir) {
         candidates.push(format!("refs/remotes/{REMOTE}/{branch}"));
     }
     candidates.push("@{upstream}".to_owned());
-    let Some(target) = candidates.iter().find(|rev| {
+    candidates.into_iter().find(|rev| {
         run(dir, &["rev-parse", "--verify", "--quiet", rev]).is_ok_and(|out| out.status.success())
-    }) else {
-        return Ok(None);
+    })
+}
+
+/// Whether `rel_path` differs from the last-known state of the fleet remote
+/// (committed, staged or not, untracked files included): a change made on
+/// this machine and not published yet. Without a remote every change is
+/// local; with one whose state is unknown, `None`.
+pub fn differs_from_upstream(dir: &Path, rel_path: &str) -> Result<Option<bool>, MusterError> {
+    require_repo(dir)?;
+    let Some(target) = upstream_ref(dir) else {
+        return Ok((!has_remote(dir)).then_some(true));
     };
-    let check = run(dir, &["cat-file", "-e", &format!("{target}:{rel_path}")])?;
-    Ok(Some(check.status.success()))
+    let diff = run(dir, &["diff", "--quiet", &target, "--", rel_path])?;
+    if diff.status.code() == Some(1) {
+        return Ok(Some(true));
+    }
+    let untracked = run(
+        dir,
+        &["ls-files", "--others", "--exclude-standard", "--", rel_path],
+    )?;
+    Ok(Some(!untracked.stdout.is_empty()))
 }
 
 fn require_remote(dir: &Path) -> Result<(), MusterError> {

@@ -1037,8 +1037,7 @@ fn pin(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let name = required_name(params)?;
     let (dir, _) = skills_dir(ctx, &manifest)?;
     let mut lock = SkillsLock::load(&ctx.config_dir)?;
-    let previous = lock.get(&name);
-    if previous.is_some_and(|entry| !entry.is_local()) {
+    if lock.get(&name).is_some_and(|entry| !entry.is_local()) {
         return Err(MusterError::Usage(format!(
             "skill '{name}' is subscribed; to keep local edits as an own skill run \
              `muster skill rm {name} --detach --yes` (then `muster skill pin {name}`), \
@@ -1046,28 +1045,7 @@ fn pin(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
              or use `muster skill update {name}` to pull upstream"
         )));
     }
-    let files = read_skill_files(&dir.join(&name))?;
-    let skill_md = files
-        .get("SKILL.md")
-        .ok_or_else(|| MusterError::Usage(format!("skill '{name}' has no SKILL.md")))?;
-    let metadata = parse_frontmatter(skill_md).ok_or_else(|| {
-        MusterError::Usage(format!(
-            "invalid skill '{name}': missing name or description"
-        ))
-    })?;
-    if metadata.name.as_deref() != Some(&name) || metadata.description.is_none() {
-        return Err(MusterError::Usage(format!(
-            "invalid skill '{name}': SKILL.md needs a matching name and description"
-        )));
-    }
-    let entry = LockEntry {
-        name: name.clone(),
-        origin: lock::LOCAL.into(),
-        commit: None,
-        content_hash: content_hash(&files),
-        version: metadata.version,
-        updated_at: now(),
-    };
+    let entry = own_skill_pin(&dir, &name)?;
     let result = json!({"name": name, "origin": lock::LOCAL, "content_hash": entry.content_hash});
     if !ctx.dry_run {
         lock.upsert(entry);
@@ -1080,6 +1058,89 @@ fn pin(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         )?;
     }
     Ok(result)
+}
+
+/// The pin of own skill `name` as its files are now, after checking it is a
+/// valid skill.
+fn own_skill_pin(dir: &std::path::Path, name: &str) -> Result<LockEntry, MusterError> {
+    let files = read_skill_files(&dir.join(name))?;
+    let skill_md = files
+        .get("SKILL.md")
+        .ok_or_else(|| MusterError::Usage(format!("skill '{name}' has no SKILL.md")))?;
+    let metadata = parse_frontmatter(skill_md).ok_or_else(|| {
+        MusterError::Usage(format!(
+            "invalid skill '{name}': missing name or description"
+        ))
+    })?;
+    if metadata.name.as_deref() != Some(name) || metadata.description.is_none() {
+        return Err(MusterError::Usage(format!(
+            "invalid skill '{name}': SKILL.md needs a matching name and description"
+        )));
+    }
+    Ok(LockEntry {
+        name: name.to_owned(),
+        origin: lock::LOCAL.into(),
+        commit: None,
+        content_hash: content_hash(&files),
+        version: metadata.version,
+        updated_at: now(),
+    })
+}
+
+/// Own skills edited on this machine and not yet published are pinned as
+/// they are, as `muster skill pin` would: an edit made here (by hand, by an
+/// agent, committed with plain git) takes effect on the next sync instead
+/// of being skipped. An edit that arrived from the remote without its pin
+/// is left for review. Returns the skills pinned.
+pub(crate) fn pin_local_edits(ctx: &mut Context) -> Result<Vec<String>, MusterError> {
+    let manifest = Manifest::load(&ctx.config_dir)?;
+    let Ok(actor) = admin(ctx, &manifest) else {
+        return Ok(Vec::new());
+    };
+    let (dir, source) = skills_dir(ctx, &manifest)?;
+    let mut lock = SkillsLock::load(&ctx.config_dir)?;
+    let mut pinned = Vec::new();
+    let names: Vec<String> = lock
+        .skills
+        .iter()
+        .filter(|entry| entry.is_local())
+        .map(|entry| entry.name.clone())
+        .collect();
+    for name in names {
+        let Ok(files) = read_skill_files(&dir.join(&name)) else {
+            continue;
+        };
+        if files.is_empty()
+            || lock
+                .get(&name)
+                .is_some_and(|pin| pin.content_hash == content_hash(&files))
+        {
+            continue;
+        }
+        let rel = format!("{}/{name}", source.trim_end_matches('/'));
+        if crate::git::differs_from_upstream(&ctx.config_dir, &rel)? != Some(true) {
+            continue;
+        }
+        let Ok(entry) = own_skill_pin(&dir, &name) else {
+            continue;
+        };
+        lock.upsert(entry);
+        pinned.push(name);
+    }
+    if pinned.is_empty() {
+        return Ok(pinned);
+    }
+    lock.save(&ctx.config_dir)?;
+    edit_manifest(ctx, |_| Ok(()))?;
+    commit(
+        ctx,
+        actor.as_ref(),
+        &format!(
+            "feat(skills): pin own skill edits made on this machine: {}",
+            pinned.join(", ")
+        ),
+    )?;
+    Ok(pinned)
 }
 
 fn add_local(

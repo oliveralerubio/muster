@@ -38,6 +38,9 @@ pub struct Context {
     /// Break-glass signing key derived from the recovery key, set when the
     /// command received the recovery key (see `team::recovery_identity`).
     pub recovery_signer: Option<Signer>,
+    /// The signed files as this mutating command found them; `trust::commit`
+    /// restores them when the change cannot be signed.
+    pub(crate) signed_snapshot: Option<crate::trust::Snapshot>,
     /// `--expect-signer`: full 256-bit fingerprint or full public key the fleet state's first
     /// signer must have when this machine pins it for the first time.
     pub expect_signer: Option<String>,
@@ -98,6 +101,7 @@ impl Context {
             enrollments: Vec::new(),
             governance_pending: false,
             fleet_state_invalid: false,
+            signed_snapshot: None,
             diagnostics: Vec::new(),
             failed: false,
         })
@@ -278,6 +282,7 @@ mod tests {
             enrollments: Vec::new(),
             governance_pending: false,
             fleet_state_invalid: false,
+            signed_snapshot: None,
             diagnostics: Vec::new(),
             failed: false,
         }

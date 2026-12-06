@@ -541,6 +541,12 @@ pub(crate) fn approve(r: &Value, dry_run: bool) -> String {
         );
     }
     let name = s(&r["approved"]);
+    if let Some(fingerprint) = r["signing_key_fingerprint"].as_str() {
+        return format!(
+            "Approved the signing key of '{name}' ({fingerprint}); it can now change the fleet.\n\
+             Next: run `muster sync` on '{name}'.\n"
+        );
+    }
     let mut t = format!("Approved '{name}'; it is now an active fleet member.\n");
     if required > 1 {
         t.push_str(&format!("Approvals: {received} of {required}.\n"));

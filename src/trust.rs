@@ -98,6 +98,13 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
             }
         }
     }
+    // A command that died half-way through a change it never signed is
+    // undone from its journal, under the same lock as live commands.
+    if !ctx.dry_run && crate::platform::exists(&journal_file(&ctx.state_dir, &ctx.config_dir)) {
+        if let Some(_lock) = crate::lock::try_acquire(&ctx.state_dir)? {
+            recover_interrupted(ctx)?;
+        }
+    }
     // Likewise a Cloud pull interrupted while it changed local history is
     // rolled back to where it started; the next pull redoes it. When the
     // user has started a Git operation of their own since, the rollback is
@@ -266,6 +273,9 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     }
     if verification == Verification::Legacy && mutating && !ctx.dry_run {
         migrate_legacy(ctx, manifest)?;
+    }
+    if mutating && !ctx.dry_run && git::is_repo(&ctx.config_dir) {
+        ctx.signed_snapshot = Some(Snapshot::take(ctx)?);
     }
     // A governance change short of its admin co-signatures is held: this
     // machine keeps its last accepted state, so a command that would consume
@@ -572,12 +582,77 @@ fn migrate_legacy(ctx: &mut Context, mut manifest: Manifest) -> Result<(), Muste
 /// Commit the working tree, re-signing the fleet state first when the
 /// security fields or the vault changed. Replaces `git::commit_if_configured`
 /// for every command that can change them.
+///
 pub fn commit(ctx: &mut Context, message: &str) -> Result<bool, MusterError> {
+    sign(ctx)?;
+    let committed = git::commit_if_configured(&ctx.config_dir, message)?;
+    // A command may commit more than once: what it committed is kept even
+    // when a later step fails (see [`settle`]).
+    if ctx.signed_snapshot.is_some() {
+        ctx.signed_snapshot = Some(Snapshot::take(ctx)?);
+    }
+    Ok(committed)
+}
+
+/// Whether the signed files verify against the fleet state as they are.
+fn content_is_signed(config_dir: &Path) -> bool {
+    let Ok(manifest) = Manifest::load(config_dir) else {
+        return false;
+    };
+    match FleetState::load(config_dir) {
+        Ok(Some(state)) => fleet_state::is_current(config_dir, &manifest, &state).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Ends a mutating command: when it leaves signed files that no fleet
+/// signature covers (it failed, or could not sign), they go back to how it
+/// found them, so a refused or broken command never leaves behind content
+/// that every later verification would reject. Signed leftovers (a failed
+/// Git commit after a successful signature) stay: they verify as they are.
+pub(crate) fn settle(ctx: &mut Context) -> Result<(), MusterError> {
+    let Some(snapshot) = ctx.signed_snapshot.take() else {
+        return Ok(());
+    };
+    if !content_is_signed(&ctx.config_dir) {
+        snapshot.restore(ctx)?;
+    }
+    remove_journal(&journal_file(&ctx.state_dir, &ctx.config_dir))
+}
+
+/// Undoes what a command that died half-way left in the signed files, from
+/// its journal. Runs under the mutation lock, before verification.
+fn recover_interrupted(ctx: &mut Context) -> Result<(), MusterError> {
+    let journal = journal_file(&ctx.state_dir, &ctx.config_dir);
+    let Some(snapshot) = Snapshot::load(&journal)? else {
+        return Ok(());
+    };
+    if !content_is_signed(&ctx.config_dir) {
+        snapshot.restore(ctx)?;
+        ctx.diag(Diagnostic::new(
+            Severity::Warning,
+            "interrupted_change_restored",
+            "a muster command stopped half-way through a change it never signed; the files it \
+             had changed were put back as they were",
+        ));
+    }
+    remove_journal(&journal)
+}
+
+fn remove_journal(path: &Path) -> Result<(), MusterError> {
+    match crate::platform::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(MusterError::Operational(format!("{}: {e}", path.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sign(ctx: &mut Context) -> Result<(), MusterError> {
     if !ctx.dry_run {
         fleet_state::ensure_not_behind_pin(&ctx.config_dir, &ctx.state_dir, "commit on top of")?;
     }
-    seal_if_changed(ctx)?;
-    git::commit_if_configured(&ctx.config_dir, message)
+    seal_if_changed(ctx)
 }
 
 fn seal_if_changed(ctx: &mut Context) -> Result<(), MusterError> {
@@ -587,6 +662,233 @@ fn seal_if_changed(ctx: &mut Context) -> Result<(), MusterError> {
     let dir = ctx.config_dir.clone();
     seal_in(ctx, &dir, true)?;
     Ok(())
+}
+
+/// The key that may sign the next fleet state: the recovery signer when the
+/// command runs with recovery authority (so peers recognize the break-glass),
+/// else this machine's key, provided `pin` lists it as a writer (vault-only
+/// change) or an admin (governance change).
+fn authorized_signer<'a>(
+    recovery: Option<&'a Signer>,
+    local: Option<&'a Signer>,
+    pin: &TrustAnchor,
+    vault_only: bool,
+) -> Result<&'a Signer, MusterError> {
+    let allowed = if vault_only {
+        &pin.writers
+    } else {
+        &pin.admins
+    };
+    match (recovery, local) {
+        (Some(r), _) if allowed.contains(&r.public()) => Ok(r),
+        (_, Some(s)) if allowed.contains(&s.public()) => Ok(s),
+        _ => Err(MusterError::Security(format!(
+            "this machine cannot sign the fleet state: its signing key is not {} under the \
+             last accepted state. {}",
+            if vault_only {
+                "an authorized writer"
+            } else {
+                "an admin key"
+            },
+            if local.is_some() {
+                "Run the change on an admin machine, or have an admin approve this machine's \
+                 key (`muster sync` here publishes it; `muster approve <machine>` there)."
+            } else {
+                "Run `muster sync` here to publish this machine's key, then `muster approve \
+                 <machine>` on an admin machine."
+            }
+        ))
+        .with_diagnostic(
+            "cannot_sign_fleet_state",
+            Some(
+                "Nothing was written. Run this change on a machine that can sign the fleet, \
+                 or approve this machine's key from one: `muster approve <machine>`."
+                    .into(),
+            ),
+        )),
+    }
+}
+
+/// Fails before a command writes anything when this machine could not sign
+/// the result afterwards, so the user is told before being asked for input.
+/// `after` is `muster.toml` as the change will leave it (`None`: unchanged);
+/// `groups` are the vault groups it writes. A repo without a signed fleet
+/// state needs no signature.
+pub(crate) fn ensure_can_sign(
+    ctx: &Context,
+    after: Option<&Manifest>,
+    groups: &[String],
+) -> Result<(), MusterError> {
+    if ctx.dry_run || !git::is_repo(&ctx.config_dir) {
+        return Ok(());
+    }
+    let Ok(manifest) = Manifest::load(&ctx.config_dir) else {
+        return Ok(());
+    };
+    if FleetState::load(&ctx.config_dir)?.is_none() {
+        return Ok(());
+    }
+    let Some(pin) = TrustAnchor::load(&ctx.state_dir)? else {
+        return Err(MusterError::Security(
+            "no local trust pin; run `muster sync` to pin the fleet first".into(),
+        ));
+    };
+    let target = after.unwrap_or(&manifest);
+    let vault_only = fleet_state::governance_digest(target)? == pin.governance;
+    let local = Signer::load(&ctx.state_dir)?;
+    let signer = authorized_signer(
+        ctx.recovery_signer.as_ref(),
+        local.as_ref(),
+        &pin,
+        vault_only,
+    )?;
+    if vault_only && !pin.admins.contains(&signer.public()) {
+        fleet_state::ensure_reads_groups(target, &signer.public(), groups)?;
+    }
+    Ok(())
+}
+
+/// Every file the fleet signature covers (`muster.toml`, `fleet.state.json`,
+/// the vault ciphertexts and sidecars) as a mutating command found it, plus
+/// the local pin. [`commit`] puts them back when the change cannot be signed,
+/// so a refused command never leaves content that every later verification
+/// would reject.
+pub(crate) struct Snapshot {
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+    pin: Option<Vec<u8>>,
+}
+
+/// Config-repo-relative paths of the signed files present now.
+fn signed_files(config_dir: &Path) -> Result<Vec<String>, MusterError> {
+    let mut paths = vec![
+        crate::manifest::FILE_NAME.to_owned(),
+        fleet_state::STATE_FILE.to_owned(),
+    ];
+    let dir = config_dir.join("vault");
+    let entries = match crate::platform::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
+        Err(e) => return Err(MusterError::Operational(format!("{}: {e}", dir.display()))),
+    };
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| MusterError::Operational(format!("{}: {e}", dir.display())))?;
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if let (true, Some(name)) = (is_file, entry.file_name().to_str()) {
+            if name.ends_with(".age") || name.ends_with(".meta.json") {
+                paths.push(format!("vault/{name}"));
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, MusterError> {
+    match crate::platform::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(MusterError::Operational(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Where the snapshot of a running command on `config_dir` is kept, so a
+/// command that dies half-way is undone by the next one on the same repo
+/// (one journal per repo: `--config` may name another).
+fn journal_file(state_dir: &Path, config_dir: &Path) -> std::path::PathBuf {
+    let repo = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let id = crate::hash::sha256_hex(repo.to_string_lossy().as_bytes());
+    state_dir.join(format!("signed-files.{}.journal.json", &id[..16]))
+}
+
+impl Snapshot {
+    /// Captures the signed files and writes them to the journal.
+    pub(crate) fn take(ctx: &Context) -> Result<Self, MusterError> {
+        let mut files = std::collections::BTreeMap::new();
+        for rel in signed_files(&ctx.config_dir)? {
+            if let Some(bytes) = read_optional(&ctx.config_dir.join(&rel))? {
+                files.insert(rel, bytes);
+            }
+        }
+        let snapshot = Self {
+            files,
+            pin: read_optional(&ctx.state_dir.join(fleet_state::TRUST_FILE))?,
+        };
+        let text = |bytes: &[u8]| signing::to_hex(bytes);
+        let journal = serde_json::json!({
+            "files": snapshot.files.iter().map(|(k, v)| (k.clone(), text(v))).collect::<std::collections::BTreeMap<_, _>>(),
+            "pin": snapshot.pin.as_deref().map(text),
+        });
+        crate::vault::write_atomic(
+            &journal_file(&ctx.state_dir, &ctx.config_dir),
+            journal.to_string().as_bytes(),
+        )?;
+        Ok(snapshot)
+    }
+
+    /// The journal a command left behind, `None` when there is none.
+    fn load(path: &Path) -> Result<Option<Self>, MusterError> {
+        let Some(bytes) = read_optional(path)? else {
+            return Ok(None);
+        };
+        let unreadable = |e: String| MusterError::Operational(format!("{}: {e}", path.display()));
+        let journal: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+        let bytes_of = |v: &serde_json::Value| {
+            v.as_str()
+                .and_then(signing::from_hex)
+                .ok_or_else(|| unreadable("a damaged entry".into()))
+        };
+        let mut files = std::collections::BTreeMap::new();
+        for (rel, v) in journal["files"]
+            .as_object()
+            .ok_or_else(|| unreadable("no files".into()))?
+        {
+            let signed = rel == crate::manifest::FILE_NAME
+                || rel == fleet_state::STATE_FILE
+                || rel
+                    .strip_prefix("vault/")
+                    .is_some_and(|n| !n.is_empty() && !n.contains(['/', '\\']) && n != "..");
+            if !signed {
+                return Err(unreadable(format!("unexpected path {rel}")));
+            }
+            files.insert(rel.clone(), bytes_of(v)?);
+        }
+        let pin = match &journal["pin"] {
+            serde_json::Value::Null => None,
+            v => Some(bytes_of(v)?),
+        };
+        Ok(Some(Self { files, pin }))
+    }
+
+    /// Puts every signed file back as captured and removes the vault files
+    /// created since. The fleet state stays as it is when the local pin moved
+    /// meanwhile: a published pin keeps the state it covers.
+    fn restore(&self, ctx: &Context) -> Result<(), MusterError> {
+        let pin_moved = read_optional(&ctx.state_dir.join(fleet_state::TRUST_FILE))? != self.pin;
+        let io = |path: &Path, e: std::io::Error| {
+            MusterError::Operational(format!("{}: {e}", path.display()))
+        };
+        for rel in signed_files(&ctx.config_dir)? {
+            if !self.files.contains_key(&rel) && rel.starts_with("vault/") {
+                let path = ctx.config_dir.join(&rel);
+                crate::platform::fs::remove_file(&path).map_err(|e| io(&path, e))?;
+            }
+        }
+        for (rel, bytes) in &self.files {
+            if pin_moved && rel == fleet_state::STATE_FILE {
+                continue;
+            }
+            let path = ctx.config_dir.join(rel);
+            // Never write through a link that appeared in the repo since.
+            if crate::platform::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                crate::platform::fs::remove_file(&path).map_err(|e| io(&path, e))?;
+            }
+            crate::platform::fs::write(&path, bytes).map_err(|e| io(&path, e))?;
+        }
+        Ok(())
+    }
 }
 
 /// Re-signs the repository content under `dir` when it changed. With
@@ -610,34 +912,13 @@ pub(crate) fn seal_in(
         MusterError::Security("no local trust pin; run `muster sync` to pin the fleet first".into())
     })?;
     let vault_only = fleet_state::governance_digest(&manifest)? == pin.governance;
-    let allowed = if vault_only {
-        &pin.writers
-    } else {
-        &pin.admins
-    };
     let local = Signer::load(&ctx.state_dir)?;
-    // When the command executes with recovery authority, prefer the recovery
-    // signer over the local admin machine key so peers recognize the break-glass.
-    let signer = match (&ctx.recovery_signer, &local) {
-        (Some(r), _) if allowed.contains(&r.public()) => r,
-        (_, Some(s)) if allowed.contains(&s.public()) => s,
-        _ => {
-            return Err(MusterError::Security(format!(
-                "this machine cannot sign the fleet state: its signing key is not {} under the \
-                 last accepted state. {}",
-                if vault_only {
-                    "an authorized writer"
-                } else {
-                    "an admin key"
-                },
-                if local.is_some() {
-                    "Ask an admin to run the change, or pass --recovery-key-stdin."
-                } else {
-                    "Run `muster enroll` and have an admin approve this machine."
-                }
-            )))
-        }
-    };
+    let signer = authorized_signer(
+        ctx.recovery_signer.as_ref(),
+        local.as_ref(),
+        &pin,
+        vault_only,
+    )?;
     if vault_only && !pin.admins.contains(&signer.public()) {
         // A non-admin writer may only re-sign groups it can read.
         let changed = fleet_state::changed_groups(
@@ -912,4 +1193,22 @@ fn rollout_note_err(e: MusterError, restored: Result<(), MusterError>) -> Muster
 /// Whether `state_dir` already holds a pin (used by `doctor`).
 pub fn has_pin(state_dir: &Path) -> bool {
     matches!(TrustAnchor::load(state_dir), Ok(Some(_)))
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::journal_file;
+
+    #[test]
+    fn each_config_repo_has_its_own_journal() {
+        let state = std::path::Path::new("/state");
+        let a = journal_file(state, std::path::Path::new("/home/a/.config/muster"));
+        let b = journal_file(state, std::path::Path::new("/srv/other-fleet"));
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            journal_file(state, std::path::Path::new("/home/a/.config/muster"))
+        );
+        assert!(a.starts_with(state));
+    }
 }

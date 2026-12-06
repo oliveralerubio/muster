@@ -48,6 +48,14 @@ contacts skill upstreams. Editing an own skill now requires an explicit
 `skills.lock` together. `skill add` records the initial pin and `skill update`
 continues to record subscribed skill changes. Deletion remains explicit.
 
+## Amendment — local edits pin themselves (ADR 0010)
+
+`muster sync` pins an own skill whose files differ from the last-known remote
+state, before it publishes them: the edit was made on this machine, so the
+machine that would run `muster skill pin` is the one syncing. An edit that
+reached the remote without its pin still fails verification on every machine
+until someone reviews it and runs `muster skill pin`.
+
 ## Amendment — source hygiene
 
 Vendoring, pinning and apply use the same UTF-8 file set: dot-names, names

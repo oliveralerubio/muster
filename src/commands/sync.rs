@@ -204,6 +204,21 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     Manifest::load(&ctx.config_dir)?;
     let target = target(params)?;
+    // Before the transport publishes them, while "made here" can still be
+    // told apart from "arrived from the remote".
+    if !ctx.dry_run {
+        let pinned = crate::commands::skill::pin_local_edits(ctx)?;
+        if !pinned.is_empty() {
+            ctx.diag(Diagnostic::new(
+                Severity::Info,
+                "skills_pinned",
+                format!(
+                    "pinned own skill edits made on this machine: {}",
+                    pinned.join(", ")
+                ),
+            ));
+        }
+    }
     let (transport, skills_updated) = if ctx.dry_run {
         (Value::Null, Vec::new())
     } else {
@@ -238,6 +253,9 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 ),
             ));
         }
+    }
+    if !ctx.dry_run && !ctx.governance_pending {
+        signing_keys(ctx)?;
     }
     // A governance change is waiting for admin co-signatures: the pull above
     // may bring them, but nothing is applied from the unaccepted state.
@@ -322,6 +340,64 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         result["adapter_definitions"] = outcome;
     }
     Ok(result)
+}
+
+/// Machines enrolled before the fleet was signed have no signing key, so
+/// they cannot change secrets or governance. Such a machine publishes the key
+/// it holds as a request (once); a machine that can approve it is told so on
+/// every sync until it does.
+fn signing_keys(ctx: &mut Context) -> Result<(), MusterError> {
+    use crate::fleet::EnrollmentRequest;
+    let manifest = Manifest::load(&ctx.config_dir)?;
+    let own = manifest
+        .machines
+        .iter()
+        .find(|(_, m)| crate::commands::enroll::needs_signing_key(ctx, m))
+        .map(|(name, _)| name.clone());
+    if let Some(name) = own {
+        let key = crate::signing::Signer::load_or_create(&ctx.state_dir)?.public();
+        let published = EnrollmentRequest::load(&ctx.config_dir, &name)
+            .is_ok_and(|r| r.signing_key.as_deref() == Some(key.as_str()));
+        if !published {
+            crate::commands::enroll::request(ctx, Some(&name), None)?;
+        }
+        ctx.diag(
+            Diagnostic::new(
+                Severity::Warning,
+                "signing_key_pending",
+                format!(
+                    "machine '{name}' joined before the fleet was signed and has no signing key \
+                     yet, so it cannot change secrets or governance. It asked for key {}",
+                    crate::signing::fingerprint(&key)
+                ),
+            )
+            .with_suggestion(format!("On an admin machine: muster approve {name}")),
+        );
+        return Ok(());
+    }
+    for req in EnrollmentRequest::pending(&ctx.config_dir)? {
+        let keyless = manifest
+            .machines
+            .get(&req.name)
+            .is_some_and(|m| m.signing_key.is_none() && m.recipient == req.recipient);
+        if let (true, Some(key)) = (keyless, &req.signing_key) {
+            ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    "signing_key_approval_needed",
+                    format!(
+                        "machine '{}' has no signing key and asks for {}; until it is approved it \
+                         cannot change secrets or governance. Check that `muster trust show` on \
+                         it shows the same fingerprint",
+                        req.name,
+                        crate::signing::fingerprint(key)
+                    ),
+                )
+                .with_suggestion(format!("muster approve {}", req.name)),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `muster sync --format text`: a concise summary. The full per-file diffs

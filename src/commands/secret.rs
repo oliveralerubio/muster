@@ -530,26 +530,12 @@ fn allow(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     // deny-all must still be seen as a change.
     let after = manifest.secrets.get(&reference).cloned();
     let changed = current != after;
-    let original_text =
-        crate::platform::fs::read_to_string(ctx.config_dir.join(crate::manifest::FILE_NAME)).ok();
     let result_policy = if changed {
         crate::audit::record(&ctx.state_dir, "secret.allow", &reference)?;
         manifest.save(&ctx.config_dir)?;
-        // If this machine cannot sign the change, nothing lands: the working
-        // tree goes back to byte-identical so no unsigned policy is left
-        // behind for the next command to trip over.
-        match crate::trust::commit(ctx, &format!("feat(secret): access policy for {reference}")) {
-            Ok(committed) => committed,
-            Err(e) => {
-                if let Some(text) = original_text {
-                    let _ = crate::platform::fs::write(
-                        ctx.config_dir.join(crate::manifest::FILE_NAME),
-                        text,
-                    );
-                }
-                return Err(e);
-            }
-        }
+        // If this machine cannot sign the change, `trust::commit` puts
+        // muster.toml back: no unsigned policy is left behind.
+        crate::trust::commit(ctx, &format!("feat(secret): access policy for {reference}"))?
     } else {
         false
     };
@@ -677,6 +663,11 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         }
         let identity = Identity::load(&ctx.state_dir)?;
         let _ = resolve_recipients(ctx, &vault, &group, &identity)?;
+        crate::trust::ensure_can_sign(
+            ctx,
+            with_allow(ctx, &group, &name, &allow, true)?.as_ref(),
+            std::slice::from_ref(&group),
+        )?;
         let value = prompt_secret_gui(ctx, &group, &name, false, reason, &allow)?;
         return add_with_value(ctx, params, value);
     }
@@ -713,6 +704,11 @@ pub(crate) fn add_with_value(
     let identity = Identity::load(&ctx.state_dir)?;
     let mut vault = vault.with_actor(machine::load_name(&ctx.state_dir));
     let recipients = resolve_recipients(ctx, &vault, &group, &identity)?;
+    crate::trust::ensure_can_sign(
+        ctx,
+        with_allow(ctx, &group, &name, &allow, true)?.as_ref(),
+        std::slice::from_ref(&group),
+    )?;
     crate::audit::record(&ctx.state_dir, "secret.add", &format!("{group}/{name}"))?;
     vault.add(&group, &name, value, &recipients, &identity)?;
     if !allow.is_empty() {
@@ -1112,6 +1108,7 @@ fn rotate(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             }));
         }
         let _ = Identity::load(&ctx.state_dir)?;
+        crate::trust::ensure_can_sign(ctx, None, std::slice::from_ref(&group))?;
         let value = prompt_secret_gui(ctx, &group, &name, true, reason, &[])?;
         return rotate_with_value(ctx, params, value);
     }
@@ -1142,6 +1139,7 @@ pub(crate) fn rotate_with_value(
 
     let identity = Identity::load(&ctx.state_dir)?;
     let mut vault = vault.with_actor(machine::load_name(&ctx.state_dir));
+    crate::trust::ensure_can_sign(ctx, None, std::slice::from_ref(&group))?;
     crate::audit::record(&ctx.state_dir, "secret.rotate", &format!("{group}/{name}"))?;
     vault.rotate(&group, &name, value, &identity)?;
 
@@ -1175,6 +1173,10 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
 
     let identity = Identity::load(&ctx.state_dir)?;
+    let mut after = Manifest::load(&ctx.config_dir)?;
+    after.secrets.remove(&format!("native://{group}/{name}"));
+    crate::trust::ensure_can_sign(ctx, Some(&after), std::slice::from_ref(&group))?;
+    crate::audit::record(&ctx.state_dir, "secret.rm", &format!("{group}/{name}"))?;
     vault.remove(&group, &name, &identity)?;
     let mut manifest = Manifest::load(&ctx.config_dir)?;
     if manifest
@@ -1188,6 +1190,35 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     crate::trust::commit(ctx, &format!("feat(secret): remove {group}/{name}"))?;
 
     Ok(json!({ "removed": format!("{group}/{name}") }))
+}
+
+/// `muster.toml` as setting `allow` on `group/name` leaves it, `None` when
+/// `allow` is empty (no policy written). `replace` writes a fresh policy (a
+/// new secret); otherwise only the allow list of the current one changes.
+fn with_allow(
+    ctx: &Context,
+    group: &str,
+    name: &str,
+    allow: &[String],
+    replace: bool,
+) -> Result<Option<Manifest>, MusterError> {
+    if allow.is_empty() {
+        return Ok(None);
+    }
+    let mut manifest = Manifest::load(&ctx.config_dir)?;
+    let reference = format!("native://{group}/{name}");
+    if replace {
+        manifest.secrets.insert(
+            reference,
+            SecretPolicy {
+                allow: Some(allow.to_vec()),
+                ..Default::default()
+            },
+        );
+    } else {
+        manifest.secrets.entry(reference).or_default().allow = Some(allow.to_vec());
+    }
+    Ok(Some(manifest))
 }
 
 fn missing_native_secret(group: &str, name: &str) -> MusterError {
@@ -1455,6 +1486,11 @@ fn prompt_command(ctx: &mut Context, params: &Params) -> Result<Value, MusterErr
     if !exists {
         let _ = resolve_recipients(ctx, &vault, &group, &identity)?;
     }
+    crate::trust::ensure_can_sign(
+        ctx,
+        with_allow(ctx, &group, &name, &allow, !exists)?.as_ref(),
+        std::slice::from_ref(&group),
+    )?;
     let value = prompt_secret_gui(ctx, &group, &name, exists, reason, &allow)?;
     if exists {
         let mut out = rotate_with_value(ctx, params, value)?;

@@ -2334,7 +2334,15 @@ pub fn verify_against(
     {
         return Err(MusterError::Security(format!(
             "vault group '{group}' is not in the signed fleet state (unsigned ciphertext)"
-        )));
+        ))
+        .with_diagnostic(
+            "vault_unsigned",
+            Some(format!(
+                "If a secret command on this machine wrote vault/{group}.* and could not sign \
+                 it, `muster doctor --fix --yes` restores the signed copy and keeps this one as \
+                 a backup. If nobody here wrote it, do not trust this repo"
+            )),
+        ));
     }
     // A state signed before sidecars were covered has no digests: nothing to
     // compare until the next change re-signs it.

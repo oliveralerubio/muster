@@ -1053,6 +1053,36 @@ pub const CATALOG: &[Remedy] = &[
         DOCTOR_YES,
     ),
     r(
+        "vault_unsigned",
+        "a vault group is in the working tree but no fleet signature covers it: usually a secret command on this machine that could not sign, sometimes ciphertext someone else planted",
+        DOCTOR_YES,
+    ),
+    r(
+        "cannot_sign_fleet_state",
+        "this machine's key may not sign this change under the fleet's last accepted state, so the change was refused before anything was written",
+        "muster trust show",
+    ),
+    r(
+        "interrupted_change_restored",
+        "a muster command stopped (crash, kill, power loss) in the middle of a change it had not signed yet",
+        "",
+    ),
+    r(
+        "signing_key_pending",
+        "this machine joined before the fleet was signed, so the fleet does not know its signing key yet",
+        "",
+    ),
+    r(
+        "signing_key_approval_needed",
+        "a machine that joined before the fleet was signed asks for its signing key to be approved",
+        "",
+    ),
+    r(
+        "skills_pinned",
+        "own skills edited on this machine were pinned so the edits take effect",
+        "",
+    ),
+    r(
         "state_refused_by_peers",
         "the signed state would be refused by other machines, so it was not accepted here or published",
         "muster trust show",

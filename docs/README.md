@@ -61,3 +61,4 @@ Index of documentation, references, guides, security notes, and architectural de
 - [ADR 0007: Remote MCP server and `secret_fetch`](adr/0007-remote-mcp-and-secret-fetch.md)
 - [ADR 0008: OAuth connections and their token store](adr/0008-oauth-connections.md)
 - [ADR 0009: Signed adapter definitions, updated apart from the binary](adr/0009-signed-adapter-definitions.md)
+- [ADR 0010: Signed changes are all or nothing, and no machine is left without a key](adr/0010-signed-changes-are-all-or-nothing.md)

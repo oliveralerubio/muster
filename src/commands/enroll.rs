@@ -35,6 +35,12 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }))
 }
 
+/// Whether `entry` is this machine, enrolled without a signing key.
+pub(crate) fn needs_signing_key(ctx: &Context, entry: &crate::manifest::Machine) -> bool {
+    entry.signing_key.is_none()
+        && Identity::load(&ctx.state_dir).is_ok_and(|id| id.recipient() == entry.recipient)
+}
+
 /// A fresh enrollment request for this machine's keys, with a new nonce.
 pub(crate) fn new_request(
     name: &str,
@@ -82,10 +88,15 @@ pub(crate) fn request(
     };
 
     let manifest = Manifest::load(&ctx.config_dir)?;
-    if manifest.machines.contains_key(&name) {
-        return Err(MusterError::Usage(format!(
-            "machine '{name}' is already a member of the fleet"
-        )));
+    // A machine enrolled before the fleet was signed has no signing key and
+    // cannot sign anything. Its request publishes the key it holds, for an
+    // admin to bind with `muster approve`; any other member is refused.
+    if let Some(entry) = manifest.machines.get(&name) {
+        if !needs_signing_key(ctx, entry) {
+            return Err(MusterError::Usage(format!(
+                "machine '{name}' is already a member of the fleet"
+            )));
+        }
     }
     let existing = match EnrollmentRequest::load(&ctx.config_dir, &name) {
         Ok(existing) => {

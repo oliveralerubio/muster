@@ -74,6 +74,21 @@ added on the second machine reaches the first one on its own. The second
 machine picks up changes on its next `muster sync` (or on its schedule, see
 `muster schedule enable`).
 
+## A machine that joined before the fleet was signed
+
+A machine enrolled before signed fleet state existed has no signing key in
+`muster.toml`. It can read the secrets it was given but cannot change secrets
+or governance. Its `muster sync` publishes the key it holds and says so
+(`signing_key_pending`). On an admin machine, `muster sync` shows the request
+and its fingerprint. Check that `muster trust show` on the other machine
+prints the same fingerprint, then run:
+
+```sh
+muster approve <machine>
+```
+
+After its next `muster sync`, the machine can make changes.
+
 ## Limits
 
 - The hub must be on and reachable from the other machines (same network, a

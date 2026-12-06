@@ -130,7 +130,13 @@ pub(crate) fn execute_with(
                             registry::CommandScope::LocalAccount => Ok(()),
                         }
                     };
-                    guard.and_then(|()| handler(&mut ctx))
+                    let result = guard.and_then(|()| handler(&mut ctx));
+                    // Unsigned leftovers of a failed change are undone
+                    // before the lock is released.
+                    match crate::trust::settle(&mut ctx) {
+                        Ok(()) => result,
+                        Err(e) => result.and(Err(e)),
+                    }
                 }
             };
             (result, ctx.take_diagnostics(), ctx.failed())

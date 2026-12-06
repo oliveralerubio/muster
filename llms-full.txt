@@ -1793,7 +1793,7 @@ include = ["pdf"]                          # optional: only these skills
 | `muster skill update [name] [--all] [--force]` | Apply upstream changes, showing files added, changed or removed (`--force` overwrites local edits). |
 | `muster skill rm <name> [--detach]` | Delete a skill, or with `--detach` keep a subscribed skill as your own. |
 
-Editing an own skill through Muster (`skill file set`, or the panel) re-pins it in `skills.lock` in the same commit, so the edit spreads on the next sync. Edits made by hand outside Muster still need `muster skill pin <name>`. Subscribed skills use `skill update` and are never re-pinned.
+Editing an own skill through Muster (`skill file set`, or the panel) re-pins it in `skills.lock` in the same commit, so the edit spreads on the next sync. Edits made on this machine outside Muster (by hand, by an agent, committed with plain git) are pinned by the next `muster sync` before it publishes them. An edit that reaches a machine from the remote without its pin is skipped with `skill_verification_failed` until someone reviews it and runs `muster skill pin <name>`. Subscribed skills use `skill update` and are never re-pinned.
 
 **Auto-update.** With `[agents.skills] auto_update = true` (`muster skill auto-update on`), `muster sync` checks the subscribed sources after pulling and before pushing, updates the skills, pushes the commit and applies the new files in the same run, and lists them as `skills_updated`. It needs no `--yes`, so a scheduled sync (`muster schedule enable`) keeps skills current; `--yes` is not used because it would also approve new hooks and MCP servers. Locally modified skills are skipped with a warning, never overwritten; an unreachable source is a warning, not a failure; in a team only admins update skills. It is off by default; see [ADR 0004](docs/adr/0004-skill-auto-update.md).
 
@@ -2773,6 +2773,21 @@ When another machine pushes, the hub runs `muster sync` on itself, so a secret
 added on the second machine reaches the first one on its own. The second
 machine picks up changes on its next `muster sync` (or on its schedule, see
 `muster schedule enable`).
+
+## A machine that joined before the fleet was signed
+
+A machine enrolled before signed fleet state existed has no signing key in
+`muster.toml`. It can read the secrets it was given but cannot change secrets
+or governance. Its `muster sync` publishes the key it holds and says so
+(`signing_key_pending`). On an admin machine, `muster sync` shows the request
+and its fingerprint. Check that `muster trust show` on the other machine
+prints the same fingerprint, then run:
+
+```sh
+muster approve <machine>
+```
+
+After its next `muster sync`, the machine can make changes.
 
 ## Limits
 

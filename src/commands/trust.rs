@@ -151,11 +151,18 @@ fn run_show(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         }
     };
 
+    // This machine's own key, to compare out of band with what an approver
+    // sees in `muster approve`.
+    let local_key = crate::signing::Signer::load(&ctx.state_dir)?.map(|s| {
+        let public = s.public();
+        json!({ "key": public, "fingerprint": signing::fingerprint(&public) })
+    });
     let result = json!({
         "status": status,
         "fleet_state": state_json,
         "trust_pin": pin_json,
         "current_governance_digest": current_gov,
+        "this_machine_signing_key": local_key,
     });
     // The join line only applies to a fleet shared over its own Git remote.
     // Text only, and best effort: the JSON result never depends on it.

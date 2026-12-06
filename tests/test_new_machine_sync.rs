@@ -124,7 +124,9 @@ fn modified_skill_is_skipped_and_all_previous_files_stay_owned() {
     );
     std::fs::remove_file(source.parent().unwrap().join("old.md")).unwrap();
 
-    let (out, envelope) = env.run_json(&["--format", "json", "sync", "--yes"]);
+    // `sync` would pin an edit made on this machine (test_skill_local_edits);
+    // `agents apply` renders without pinning, like an edit from the remote.
+    let (out, envelope) = env.run_json(&["--format", "json", "agents", "apply", "--yes"]);
     assert!(out.status.success(), "{}", envelope.raw);
     assert!(envelope
         .raw
@@ -180,7 +182,8 @@ fn pinning_an_edited_own_skill_allows_sync_to_install_it() {
     let source = own_skill(&env);
     let edited = "---\nname: review\ndescription: Review code\n---\nReviewed new instructions.\n";
     write(&source, edited);
-    let skipped = ok(&env, &["sync", "--yes"]);
+    // `agents apply` renders without pinning (`sync` pins edits made here).
+    let skipped = ok(&env, &["agents", "apply", "--yes"]);
     assert_eq!(skipped["skipped_skills"], serde_json::json!(["review"]));
     assert!(!env.path().join(".claude/skills/review/SKILL.md").exists());
     let before = std::fs::read(env.config_dir().join("skills.lock")).unwrap();

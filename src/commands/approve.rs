@@ -107,7 +107,7 @@ pub(super) fn approve_with_identity(
         .ok_or_else(|| MusterError::Usage("machine name is required".into()))?;
     machine::validate_name(name)?;
     let mut manifest = Manifest::load(&ctx.config_dir)?;
-    if manifest.machines.contains_key(name) {
+    if has_signing_key(&manifest, name) {
         return Err(MusterError::Usage(format!(
             "machine '{name}' is already a member of the fleet"
         )));
@@ -137,7 +137,7 @@ pub(super) fn approve_with_identity(
         if fetched == GitFetch::Pulled {
             // The pull may have changed the fleet: decide on what it brought.
             manifest = Manifest::load(&ctx.config_dir)?;
-            if manifest.machines.contains_key(name) {
+            if has_signing_key(&manifest, name) {
                 return Err(MusterError::Usage(format!(
                     "machine '{name}' is already a member of the fleet"
                 )));
@@ -198,6 +198,9 @@ pub(super) fn approve_with_identity(
             "recipient '{}' has been revoked and cannot be approved",
             req.recipient
         )));
+    }
+    if manifest.machines.contains_key(name) {
+        return bind_signing_key(ctx, name, &req, manifest, by_recovery);
     }
     let before = manifest;
     let host = proposal(params, "host", &mut req.host)?;
@@ -458,6 +461,90 @@ pub(super) fn approve_with_identity(
         "reencrypted_groups": reencrypted_groups,
         "approvals_received": quorum.received,
         "approvals_required": quorum.required,
+        "break_glass": by_recovery,
+    }))
+}
+
+/// Whether `name` is an enrolled machine that already has a signing key.
+fn has_signing_key(manifest: &Manifest, name: &str) -> bool {
+    manifest
+        .machines
+        .get(name)
+        .is_some_and(|m| m.signing_key.is_some())
+}
+
+/// Approves the signing key of a machine enrolled before the fleet was
+/// signed: same machine (the request comes from its age key), a key nobody
+/// else holds, signed by an admin like any governance change. Nothing else
+/// about the machine changes and no group is re-encrypted.
+fn bind_signing_key(
+    ctx: &mut Context,
+    name: &str,
+    req: &EnrollmentRequest,
+    mut manifest: Manifest,
+    by_recovery: bool,
+) -> Result<Value, MusterError> {
+    let key = req.signing_key.clone().ok_or_else(|| {
+        MusterError::Security(format!("the request for '{name}' carries no signing key"))
+    })?;
+    let entry = manifest.machines.get(name).expect("checked by the caller");
+    if req.recipient != entry.recipient {
+        return Err(MusterError::Security(format!(
+            "the request for '{name}' was not made by the enrolled machine (another age key); \
+             refusing to give it '{name}'s place"
+        )));
+    }
+    if manifest
+        .machines
+        .values()
+        .any(|m| m.signing_key.as_deref() == Some(key.as_str()))
+    {
+        return Err(MusterError::Security(format!(
+            "the signing key requested for '{name}' already belongs to another machine"
+        )));
+    }
+    if !manifest.members.is_empty() && !by_recovery {
+        team::admin(&manifest, &ctx.state_dir)?;
+    }
+    manifest
+        .machines
+        .get_mut(name)
+        .expect("checked by the caller")
+        .signing_key = Some(key.clone());
+    let fingerprint = crate::signing::fingerprint(&key);
+    if ctx.dry_run {
+        return Ok(json!({
+            "dry_run": true,
+            "machine": name,
+            "signing_key_fingerprint": fingerprint,
+            "groups": [],
+            "status": "active",
+        }));
+    }
+    crate::trust::ensure_can_sign(ctx, Some(&manifest), &[])?;
+    manifest.save(&ctx.config_dir)?;
+    EnrollmentRequest::remove(&ctx.config_dir, name)?;
+    crate::trust::commit(
+        ctx,
+        &format!("feat(fleet): approve the signing key of {name}"),
+    )?;
+    if git::has_remote(&ctx.config_dir) {
+        if let Err(e) = git::push(&ctx.config_dir) {
+            ctx.diag(Diagnostic::new(
+                Severity::Warning,
+                "push_failed",
+                format!("approval committed but not pushed: {e}; run `muster sync --push`"),
+            ));
+        }
+    }
+    Ok(json!({
+        "approved": name,
+        "status": "active",
+        "recipient": req.recipient,
+        "signing_key_fingerprint": fingerprint,
+        "reencrypted_groups": [],
+        "approvals_received": 1,
+        "approvals_required": 1,
         "break_glass": by_recovery,
     }))
 }
