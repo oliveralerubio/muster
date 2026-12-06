@@ -9,7 +9,7 @@
 //! catalog repairs itself. `docs/reference/doctor-faults.md` lists the
 //! catalog and its result.
 
-mod support;
+use crate::support;
 
 use assert_cmd::Command;
 use std::os::unix::fs::PermissionsExt;

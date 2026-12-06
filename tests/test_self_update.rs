@@ -5,7 +5,7 @@
 //! tarball named like a real asset holding a tiny `muster` script, plus its
 //! `SHA256SUMS`, laid out like GitHub's download URLs.
 
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;

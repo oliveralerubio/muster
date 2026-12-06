@@ -2,8 +2,8 @@
 //! against a local fake OAuth provider that issues codes, verifies PKCE,
 //! rotates refresh tokens and answers `invalid_grant`.
 
-mod fake_oauth;
-mod support;
+use crate::fake_oauth;
+use crate::support;
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};

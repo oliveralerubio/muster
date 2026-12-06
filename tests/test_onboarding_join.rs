@@ -4,7 +4,7 @@
 //! `trust show` (machine 1), `join` (machine 2), `approve` (machine 1),
 //! without weakening first-use trust pinning (ADR-0005).
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

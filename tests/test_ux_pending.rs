@@ -4,7 +4,7 @@
 //! provenance in `effective`, and the requesting machine's view of pending
 //! secret approvals.
 
-mod support;
+use crate::support;
 
 use std::io::Write;
 use std::process::Stdio;

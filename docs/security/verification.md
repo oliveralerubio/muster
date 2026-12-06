@@ -16,7 +16,7 @@ different class of bug.
 
 ```sh
 # Property tests (default 512 cases each)
-cargo test --test test_security_properties
+cargo test --test integration test_security_properties::
 
 # Fuzzing (nightly + `cargo install cargo-fuzz`)
 cargo +nightly fuzz list
@@ -54,7 +54,7 @@ tests/wasm/size.sh             # .wasm size per build profile (needs wasm-opt, b
 ## Signed fleet state (ADR 0005)
 
 ```sh
-cargo test --test test_fleet_state
+cargo test --test integration test_fleet_state::
 muster trust show      # epoch, signer fingerprints, local pin
 muster trust resign    # after an intentional hand edit of muster.toml
 ```

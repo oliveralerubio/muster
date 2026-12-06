@@ -1,6 +1,6 @@
 //! Skill customization overlays: stitched on top at render time while the
 //! vendored files, their pin and upstream updates stay clean.
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::process::Command;

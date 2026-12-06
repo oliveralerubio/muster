@@ -8,7 +8,7 @@
 //! - `muster agents apply [--agent <name>]` renders managed files into $HOME.
 //! - Adapter declarations (which agents are enabled) come from `muster.toml`.
 
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use std::io::Write;

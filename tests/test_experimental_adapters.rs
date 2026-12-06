@@ -1,5 +1,5 @@
 //! Experimental adapters use only formats verified in upstream and installed CLIs.
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use support::MusterEnv;

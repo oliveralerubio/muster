@@ -2,7 +2,7 @@
 //!
 //! Several simulated machines (each its own `MusterEnv`: HOME, state, identity)
 //! share one config repository through `--config`, as they would through git.
-mod support;
+use crate::support;
 
 use std::io::Write;
 use std::path::Path;

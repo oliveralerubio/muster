@@ -3,7 +3,7 @@
 //! pin` would. An edit that reached the remote without its pin is still
 //! skipped and flagged for review.
 
-mod support;
+use crate::support;
 
 use support::{Envelope, MusterEnv};
 

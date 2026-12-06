@@ -11,7 +11,7 @@
 //! - New hooks or MCP servers require explicit approval: no TTY, no `--yes` → exit 2.
 //! - Unmanaged keys in agent configs are preserved; drift is detected and reported.
 
-mod support;
+use crate::support;
 
 use support::MusterEnv;
 

@@ -4,7 +4,7 @@
 //! machine that joined before the fleet was signed can get its signing key
 //! approved instead of staying read-only for good.
 
-mod support;
+use crate::support;
 
 use support::{Envelope, MusterEnv};
 

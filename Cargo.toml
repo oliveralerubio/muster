@@ -12,6 +12,8 @@ license = "Apache-2.0"
 repository = "https://github.com/oliveralerubio/muster"
 homepage = "https://github.com/oliveralerubio/muster"
 readme = "README.md"
+# Integration tests are listed below: one binary for all `tests/test_*.rs`.
+autotests = false
 keywords = ["ai-agents", "claude-code", "mcp", "dotfiles", "secrets"]
 categories = ["command-line-utilities", "config", "development-tools"]
 
@@ -64,6 +66,15 @@ insta = "1.49.0"
 predicates = "3.1"
 proptest = "1.5"
 tempfile = "3.10"
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+
+# Changes HOME for the whole process, so it must not share one with other tests.
+[[test]]
+name = "test_effective_engine"
+path = "tests/test_effective_engine.rs"
 
 # Release binaries carry no debug symbols: smaller downloads.
 [profile.release]

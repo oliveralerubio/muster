@@ -2,7 +2,7 @@
 //! `mcp-server add|rm|list` for the manifest's `[mcp]` table and `profile set
 //! --toml` / `profile show --toml` for inline profile text, both with
 //! `--dry-run` diffs that write nothing.
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use support::{Envelope, MusterEnv};

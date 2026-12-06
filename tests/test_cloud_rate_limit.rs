@@ -2,7 +2,7 @@
 //! waits that long (capped) and retries once when the request is safe to
 //! repeat, and otherwise reports a `cloud_rate_limited` diagnostic with when
 //! to retry. Real `muster` binary against a minimal local HTTP stub.
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;

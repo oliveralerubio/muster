@@ -3,7 +3,7 @@
 //! machine approves the request that proves the invitation exactly once,
 //! and the new machine ends with its agents applied and its group's secrets.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

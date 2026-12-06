@@ -1,6 +1,6 @@
 //! Code-review fixes on `feat/muster-v1`: `secret check` without decryption,
 //! recovery key off argv, `profile`, agent installer, scheduler, uninstall.
-mod support;
+use crate::support;
 
 use std::io::Write;
 use std::path::Path;

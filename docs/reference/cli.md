@@ -1,6 +1,6 @@
 # CLI reference
 
-Generated from `muster::registry::COMMANDS`. Run `MUSTER_BLESS=1 cargo test --test test_docs` to regenerate this file after changing commands.
+Generated from `muster::registry::COMMANDS`. Run `MUSTER_BLESS=1 cargo test --test integration test_docs::` to regenerate this file after changing commands.
 
 Every ordinary command accepts the global options `--config <PATH>`, `--format text|json`, `--yes`, `--dry-run`, `--quiet`, `--verbose`, `--expect-signer <KEY>`, and `--expect-state <SHA256>`.
 

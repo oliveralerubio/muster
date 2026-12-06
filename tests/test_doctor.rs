@@ -9,7 +9,7 @@
 //! Every run uses an isolated PATH (temp bin dir only) so the host's real
 //! agent CLIs never leak into the result.
 
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;

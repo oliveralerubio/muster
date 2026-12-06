@@ -3,7 +3,7 @@
 //! what `git pull` integrates (`origin/<current-branch>`). Covers the repo
 //! creation default and the pull alignment for repositories that predate it.
 
-mod support;
+use crate::support;
 
 use muster::git;
 use std::path::{Path, PathBuf};

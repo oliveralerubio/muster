@@ -15,7 +15,7 @@
 //! 5. A second apply reports no changes; `muster schema` lists
 //!    `agents.subagents`.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use support::MusterEnv;

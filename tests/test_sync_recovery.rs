@@ -1,6 +1,6 @@
 #![cfg(debug_assertions)]
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -1,7 +1,7 @@
 //! `muster machine add`: SSH enrollment, driven end to end with fake `ssh` and
 //! `scp` scripts (selected through `MUSTER_SSH` / `MUSTER_SCP`). The fake ssh
 //! runs the remote command locally as a second, isolated machine.
-mod support;
+use crate::support;
 
 use assert_cmd::Command;
 use serde_json::Value;

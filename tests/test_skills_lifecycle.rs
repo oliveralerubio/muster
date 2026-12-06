@@ -2,7 +2,7 @@
 //! repositories, `skills.lock`, upstream checks, updates and removal.
 //!
 //! Upstream repositories are real local git repos subscribed by `file://` URL.
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

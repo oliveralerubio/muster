@@ -124,7 +124,7 @@ for (const fixture of readdirSync(fixturesDir).sort()) {
   const diag = (e) => e.diagnostics.map((d) => `${d.severity}:${d.code}`).sort().join(',');
   check(diag(nativeEnvelope) === diag(rendered.envelope), `${fixture}: same diagnostics`, diag(rendered.envelope) || 'none');
   for (const [name, rel] of Object.entries(snapshotsUsed[fixture] ?? {})) {
-    const snap = readFileSync(join(ROOT, 'tests/snapshots', `test_adapters__${name}.snap`), 'utf8');
+    const snap = readFileSync(join(ROOT, 'tests/snapshots', `integration__test_adapters__${name}.snap`), 'utf8');
     const body = snap.replace(/^---\n[\s\S]*?\n---\n/, '');
     // insta stores the value without its trailing newline.
     check(body.trimEnd() === (rendered.files[rel] ?? '').trimEnd(), `${fixture}: wasm ${rel} matches snapshot ${name}`);

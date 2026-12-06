@@ -1,6 +1,6 @@
 //! `muster import agents` and the first-run `init` / `doctor` experience.
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 

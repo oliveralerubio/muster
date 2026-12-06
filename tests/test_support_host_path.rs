@@ -1,6 +1,6 @@
 //! The test PATH keeps the runner's tools but none of its agent CLIs.
 
-mod support;
+use crate::support;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

@@ -2,7 +2,7 @@
 //! joins through the first one's hub with no Git remote, gets its skills and
 //! secrets, and changes flow both ways.
 
-mod support;
+use crate::support;
 
 use std::time::{Duration, Instant};
 

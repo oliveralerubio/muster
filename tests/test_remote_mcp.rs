@@ -6,7 +6,7 @@
 //! `initialize` session of 2025-11-25 and earlier), and a fake upstream on
 //! 127.0.0.1 records what the broker sends. The secret value is fake.
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};

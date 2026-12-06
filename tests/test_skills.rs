@@ -13,7 +13,7 @@
 //!    `AGENTS.md`, `@AGENTS.md` import in `CLAUDE.md`, user-scope copies for
 //!    every adapter, and a second apply reports no changes.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use support::MusterEnv;

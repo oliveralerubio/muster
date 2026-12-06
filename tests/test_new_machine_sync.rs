@@ -1,5 +1,5 @@
 //! A fresh machine installs pinned agent binaries as part of sync.
-mod support;
+use crate::support;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

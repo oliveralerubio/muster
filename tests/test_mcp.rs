@@ -4,7 +4,7 @@
 //! JSON-RPC 2.0 messages, mirroring the minimal MCP lifecycle in
 //! `docs`/agent_formats: initialize -> notifications/initialized -> tools.
 
-mod support;
+use crate::support;
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};

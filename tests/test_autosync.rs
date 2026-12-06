@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 #[test]
 fn sync_records_last_result_and_status_exposes_it() {

@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use muster::manifest::{Group, Manifest, Readers};
 use serde_json::Value;

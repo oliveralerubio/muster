@@ -7,7 +7,7 @@
 //! then checks that the repo, the remote and the applied files stay
 //! byte-for-byte identical.
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

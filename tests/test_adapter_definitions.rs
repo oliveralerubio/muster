@@ -1,7 +1,7 @@
 //! An agent changes its configuration format after a Muster release: the fix
 //! reaches users as signed adapter definitions, without a new Muster binary.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 

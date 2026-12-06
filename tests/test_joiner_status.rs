@@ -5,7 +5,7 @@
 //! approval is pulled. (Pending SECRET approvals are a different concern and
 //! live in `status` for the approving human, not for the joiner.)
 
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use std::process::Command;

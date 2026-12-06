@@ -5,7 +5,7 @@
 //! A local stub stands in for Cloud's `GET /v1/workspaces/{ws}/agent-key`; the
 //! private half of its key is a real age identity, so decryption is checked
 //! with the same vault code Cloud uses.
-mod support;
+use crate::support;
 
 use std::io::Write;
 use std::path::Path;

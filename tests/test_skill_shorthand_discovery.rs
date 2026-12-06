@@ -1,6 +1,6 @@
 //! Integration tests for `muster skill add` shorthand, auto-discovery,
 //! collision-free source IDs, single-skill root repos, and `--list`.
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::process::{Command, Output};

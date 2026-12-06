@@ -1,6 +1,6 @@
 //! Vendor CLIs run as fake executables on an isolated PATH, without credentials
 //! or network access. Exercise the public CLI and doctor diagnostics.
-mod support;
+use crate::support;
 
 use std::process::Output;
 use support::{Envelope, MusterEnv};

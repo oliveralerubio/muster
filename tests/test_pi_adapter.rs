@@ -1,5 +1,5 @@
 //! Pi adapter: subagents, packages and default enablement.
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use support::MusterEnv;

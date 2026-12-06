@@ -1,5 +1,5 @@
 //! Behavioral regression tests for user-testing findings (Items 1–8).
-mod support;
+use crate::support;
 
 use std::io::Write;
 use std::process::{Output, Stdio};

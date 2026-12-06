@@ -6,7 +6,7 @@
 //! readable folder, declaration removed, item disabled, `skill rm`) still
 //! retire what Muster manages.
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

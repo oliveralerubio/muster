@@ -1,5 +1,5 @@
 //! Pinned agent installs share sync's approval gate and local generations.
-mod support;
+use crate::support;
 
 use std::path::Path;
 

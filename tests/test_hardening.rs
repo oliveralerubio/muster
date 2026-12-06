@@ -2,7 +2,7 @@
 //! Adversarial setups are built by hand (raw files and git commits), not only
 //! through the happy-path CLI.
 
-mod support;
+use crate::support;
 
 use serde_json::Value;
 use support::MusterEnv;
