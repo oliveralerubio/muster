@@ -76,6 +76,16 @@ path = "tests/integration/main.rs"
 name = "test_effective_engine"
 path = "tests/test_effective_engine.rs"
 
+# Tests spend most of their time in dependencies (age, scrypt, git transport,
+# JSON/TOML parsing) run by hundreds of `muster` processes: optimize them once
+# (sccache keeps them) and keep only line tables for this crate's backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
 # Release binaries carry no debug symbols: smaller downloads.
 [profile.release]
 strip = true
