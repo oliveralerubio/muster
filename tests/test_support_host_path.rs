@@ -50,6 +50,36 @@ fn host_tools_skip_agents_and_mise_but_keep_their_neighbours() {
 }
 
 #[test]
+fn a_git_wrapper_script_gives_way_to_the_real_git() {
+    let root = tempfile::tempdir().unwrap();
+    let wrappers = root.path().join("wrappers");
+    let system = root.path().join("system");
+    let dest = root.path().join("dest");
+    for dir in [&wrappers, &system, &dest] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    executable(
+        &wrappers.join("git"),
+        "#!/bin/sh\nexec /usr/bin/git \"$@\"\n",
+    );
+    executable(&wrappers.join("curl"), "#!/bin/sh\n");
+    executable(&system.join("git"), "\x7fELF");
+    executable(&system.join("curl"), "\x7fELF");
+
+    let path = std::env::join_paths([&wrappers, &system]).unwrap();
+    assert_eq!(support::link_host_tools(&path, &dest), ["curl", "git"]);
+    assert_eq!(
+        std::fs::read_link(dest.join("git")).unwrap(),
+        system.join("git")
+    );
+    // Only git: other wrappers may set up the tool they run.
+    assert_eq!(
+        std::fs::read_link(dest.join("curl")).unwrap(),
+        wrappers.join("curl")
+    );
+}
+
+#[test]
 fn host_tools_from_a_relative_path_entry_still_resolve() {
     // Cargo runs integration tests from the package root.
     let root = tempfile::tempdir_in(".").unwrap();

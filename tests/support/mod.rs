@@ -16,11 +16,15 @@ pub fn agent_binaries() -> Vec<&'static str> {
 
 /// Fill `dest` with a symlink to the first executable of each name on `path`,
 /// skipping the agent CLIs and anything that runs mise (its shims and command
-/// wrappers are symlinks to the `mise` binary). Returns the linked names.
+/// wrappers are symlinks to the `mise` binary). A `git` script (a developer's
+/// guard or signing wrapper) gives way to a real `git` later on `path`: Muster
+/// runs git tens of thousands of times per test run, and a shell wrapper on
+/// each call cost more CPU than git itself. Returns the linked names.
 pub fn link_host_tools(path: &std::ffi::OsStr, dest: &Path) -> Vec<String> {
     use std::os::unix::fs::PermissionsExt;
     let agents = agent_binaries();
     let mut linked = std::collections::BTreeSet::new();
+    let mut git_script = None;
     for dir in std::env::split_paths(path) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -47,9 +51,18 @@ pub fn link_host_tools(path: &std::ffi::OsStr, dest: &Path) -> Vec<String> {
             // A relative PATH entry would make a relative link, resolved
             // against `dest` instead of the runner's directory.
             let source = std::path::absolute(&source).expect("absolute host tool path");
+            let script = std::fs::read(&source).is_ok_and(|bytes| bytes.starts_with(b"#!"));
+            if name == "git" && script {
+                git_script.get_or_insert(source);
+                continue;
+            }
             std::os::unix::fs::symlink(&source, dest.join(&name)).expect("link host tool");
             linked.insert(name);
         }
+    }
+    if let Some(source) = git_script.filter(|_| !linked.contains("git")) {
+        std::os::unix::fs::symlink(&source, dest.join("git")).expect("link host tool");
+        linked.insert("git".to_owned());
     }
     linked.into_iter().collect()
 }
