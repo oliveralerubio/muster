@@ -18,7 +18,7 @@
 //! the registry, the MCP tool and the web panel) only parses parameters,
 //! calls [`compute`] and serializes the result.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -454,7 +454,7 @@ fn scope(
         register_builtin_mcp,
     )?;
     let subagents = subagents(inputs, &merged, layers, &selected, project, &empty)?;
-    let skills = skills(inputs, &merged, layers, &selected, project, &roots, &empty)?;
+    let skills = skills(inputs, &merged, layers, &selected, project, &roots)?;
     let totals: BTreeMap<String, u64> = selected
         .iter()
         .map(|adapter| {
@@ -647,6 +647,31 @@ fn mcp(
             },
         )
     });
+    let scoped = project.is_some();
+    let baseline_desired = empty.desired(inputs.config_dir, None);
+    let raw_adapter_files: HashMap<&'static str, Vec<(&'static str, String)>> = selected
+        .iter()
+        .map(|&adapter| {
+            let files = adapter
+                .files
+                .iter()
+                .filter_map(|file| {
+                    crate::platform::fs::read_to_string(locate_file(roots, file, project))
+                        .ok()
+                        .map(|content| (file.path, content))
+                })
+                .collect();
+            (adapter.id, files)
+        })
+        .collect();
+    let mut baseline_empty_by_adapter: HashMap<&'static str, adapters::RenderPlan> =
+        HashMap::with_capacity(selected.len());
+    for &adapter in selected {
+        baseline_empty_by_adapter.insert(
+            adapter.id,
+            adapter.render_scoped(&baseline_desired, &Current::new(), scoped, None)?,
+        );
+    }
     for (name, server) in merged
         .mcp
         .iter()
@@ -660,7 +685,6 @@ fn mcp(
         let sources: Vec<_> = layers.iter().filter(|l| l.mcp.contains_key(name)).collect();
         let env_secrets = secret_keys(&server.env);
         let header_secrets = secret_keys(&server.headers);
-        let baseline_desired = empty.desired(inputs.config_dir, None);
         let mut views: BTreeMap<String, State> = BTreeMap::new();
         for &adapter in selected {
             if is_builtin && !adapter.supports(Capability::McpStdio) {
@@ -683,17 +707,14 @@ fn mcp(
             let mcp = BTreeMap::from([(name.clone(), server)]);
             let desired = empty.desired_with_mcp(&config_dir, &mcp);
             let mut current = Current::new();
-            for file in adapter.files {
-                if let Ok(content) =
-                    crate::platform::fs::read_to_string(locate_file(roots, file, project))
-                {
+            if let Some(files) = raw_adapter_files.get(adapter.id) {
+                for (path, content) in files {
                     current.insert(
-                        file.path,
-                        scrub_mcp_secrets(&content, name, &env_secrets, &header_secrets),
+                        path,
+                        scrub_mcp_secrets(content, name, &env_secrets, &header_secrets),
                     );
                 }
             }
-            let scoped = project.is_some();
             let rendered = adapter.render_scoped(&desired, &current, scoped, None)?;
             let baseline = adapter.render_scoped(&baseline_desired, &current, scoped, None)?;
             let changed: Vec<_> = rendered
@@ -724,8 +745,7 @@ fn mcp(
             } else {
                 // Render against an empty current file to identify the MCP output.
                 let rendered = adapter.render_scoped(&desired, &Current::new(), scoped, None)?;
-                let baseline =
-                    adapter.render_scoped(&baseline_desired, &Current::new(), scoped, None)?;
+                let baseline = &baseline_empty_by_adapter[adapter.id];
                 if rendered.files.iter().any(|file| {
                     baseline
                         .files
@@ -879,10 +899,9 @@ fn skills(
     selected: &[&'static Adapter],
     project: Option<&Path>,
     roots: &Roots,
-    empty: &Empty,
 ) -> Result<SkillsSection, MusterError> {
     let mut items = Vec::new();
-    let mut skill_dirs: BTreeMap<String, PathBuf> =
+    let skill_dirs: BTreeMap<String, PathBuf> =
         skill_roots(inputs.config_dir, selected, roots, project)?
             .into_iter()
             .map(|(id, dir)| (id.to_owned(), dir))
@@ -913,9 +932,14 @@ fn skills(
         inputs.skill_listing.clone()
     };
     let lock = crate::skills::SkillsLock::load(inputs.config_dir)?;
+    let lock_by_name: HashMap<&str, &crate::skills::LockEntry> = lock
+        .skills
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry))
+        .collect();
     if let Some(dir) = merged.skills_path()? {
         if let Some(listed) = listed["skills"].as_array() {
-            for base in listed {
+            let process_skill = |base: &Value| -> Result<SkillItem, MusterError> {
                 let name = base["name"].as_str().unwrap_or_default();
                 let files = crate::skills::read_skill_files(&dir.join(name));
                 let customized =
@@ -930,7 +954,7 @@ fn skills(
                         });
                         let verification = if !valid {
                             Verification::Invalid
-                        } else if let Some(pin) = lock.get(name) {
+                        } else if let Some(pin) = lock_by_name.get(name) {
                             if pin.content_hash == crate::skills::content_hash(&files) {
                                 Verification::Verified
                             } else {
@@ -954,41 +978,57 @@ fn skills(
                         (verification, description_tokens, body_tokens, files)
                     }
                 };
+                let first_rel = data.keys().next();
                 let mut adapter_views: BTreeMap<String, SkillAdapterView> = BTreeMap::new();
                 for &adapter in selected {
-                    let skill_map = BTreeMap::from([(name.to_owned(), data.clone())]);
-                    let desired = empty.desired_with_skills(inputs.config_dir, &skill_map);
-                    let rendered = adapter.render(&desired, &Current::new())?;
-                    let paths: Vec<_> = rendered
-                        .tree
-                        .iter()
-                        .map(|f| (locate_tree(roots, f, project), &f.contents))
-                        .collect();
+                    let root_dir = skill_dirs.get(adapter.id);
+                    let skill_path = root_dir.map(|root| root.join(name));
+                    let path = skill_path
+                        .as_ref()
+                        .zip(first_rel)
+                        .and_then(|(sp, rel)| sp.join(rel).parent().map(Path::to_path_buf));
                     let state = if merged.disabled("skill", name, adapter.id).is_some() {
                         // Toggles remove the skill from this adapter, so its
                         // absence on disk is the desired state, not drift.
                         State::Disabled
-                    } else if paths.is_empty()
-                        || paths.iter().any(|(p, _)| !crate::platform::exists(&p))
-                    {
+                    } else if data.is_empty() || skill_path.is_none() {
                         State::Missing
-                    } else if paths.iter().any(|(p, c)| {
-                        crate::platform::fs::read_to_string(p).ok().as_ref() != Some(*c)
-                    }) {
-                        State::Drifted
                     } else {
-                        State::Installed
+                        let skill_path = skill_path.as_ref().unwrap();
+                        let mut any_missing = false;
+                        let mut any_drifted = false;
+                        for (rel, expected) in &data {
+                            let file_path = skill_path.join(rel);
+                            match crate::platform::fs::read_to_string(&file_path) {
+                                Ok(actual) => {
+                                    if actual != *expected {
+                                        any_drifted = true;
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    any_missing = true;
+                                    break;
+                                }
+                                Err(_) => {
+                                    if !crate::platform::exists(&file_path) {
+                                        any_missing = true;
+                                        break;
+                                    }
+                                    any_drifted = true;
+                                }
+                            }
+                        }
+                        if any_missing {
+                            State::Missing
+                        } else if any_drifted {
+                            State::Drifted
+                        } else {
+                            State::Installed
+                        }
                     };
-                    let path = paths
-                        .first()
-                        .and_then(|(p, _)| p.parent())
-                        .map(|p| p.to_path_buf());
-                    if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
-                        skill_dirs.insert(adapter.id.to_owned(), dir.to_path_buf());
-                    }
                     adapter_views.insert(adapter.id.to_owned(), SkillAdapterView { path, state });
                 }
-                items.push(SkillItem {
+                Ok(SkillItem {
                     name: name.to_owned(),
                     base: base.clone(),
                     customized,
@@ -997,7 +1037,53 @@ fn skills(
                     body_tokens,
                     layer: skill_layer,
                     adapters: adapter_views,
-                });
+                })
+            };
+
+            #[cfg(feature = "native")]
+            {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(1)
+                    .min(listed.len().max(1));
+                if workers > 1 && listed.len() >= 16 {
+                    let chunk_size = listed.len().div_ceil(workers);
+                    let chunks: Vec<Result<Vec<SkillItem>, MusterError>> =
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = listed
+                                .chunks(chunk_size)
+                                .map(|chunk| {
+                                    let process_skill = &process_skill;
+                                    s.spawn(move || {
+                                        chunk
+                                            .iter()
+                                            .map(process_skill)
+                                            .collect::<Result<Vec<_>, _>>()
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|h| h.join().expect("effective skill worker panicked"))
+                                .collect()
+                        });
+                    items.reserve(listed.len());
+                    for chunk in chunks {
+                        items.extend(chunk?);
+                    }
+                } else {
+                    items.reserve(listed.len());
+                    for base in listed {
+                        items.push(process_skill(base)?);
+                    }
+                }
+            }
+            #[cfg(not(feature = "native"))]
+            {
+                items.reserve(listed.len());
+                for base in listed {
+                    items.push(process_skill(base)?);
+                }
             }
         }
     }

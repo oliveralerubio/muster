@@ -1098,25 +1098,63 @@ pub(crate) fn pin_local_edits(ctx: &mut Context) -> Result<Vec<String>, MusterEr
         return Ok(Vec::new());
     };
     let (dir, source) = skills_dir(ctx, &manifest)?;
+    if source.trim_end_matches('/') == DEFAULT_SOURCE
+        && crate::engine::stat_cache::is_skills_clean(ctx)
+    {
+        return Ok(Vec::new());
+    }
     let mut lock = SkillsLock::load(&ctx.config_dir)?;
-    let mut pinned = Vec::new();
-    let names: Vec<String> = lock
+    let local_pins: Vec<(String, String)> = lock
         .skills
         .iter()
         .filter(|entry| entry.is_local())
-        .map(|entry| entry.name.clone())
+        .map(|entry| (entry.name.clone(), entry.content_hash.clone()))
         .collect();
-    for name in names {
-        let Ok(files) = read_skill_files(&dir.join(&name)) else {
-            continue;
-        };
-        if files.is_empty()
-            || lock
-                .get(&name)
-                .is_some_and(|pin| pin.content_hash == content_hash(&files))
-        {
-            continue;
+    if local_pins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let check_mismatched = |(name, expected_hash): &(String, String)| -> Option<String> {
+        let files = read_skill_files(&dir.join(name)).ok()?;
+        if files.is_empty() || content_hash(&files) == *expected_hash {
+            return None;
         }
+        Some(name.clone())
+    };
+    #[cfg(feature = "native")]
+    let mismatched: Vec<String> = {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(1)
+            .min(local_pins.len());
+        if workers <= 1 || local_pins.len() < 8 {
+            local_pins.iter().filter_map(check_mismatched).collect()
+        } else {
+            let chunk_size = local_pins.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = local_pins
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let check_mismatched = &check_mismatched;
+                        s.spawn(move || {
+                            chunk
+                                .iter()
+                                .filter_map(check_mismatched)
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().expect("skill pin check worker panicked"))
+                    .collect()
+            })
+        }
+    };
+    #[cfg(not(feature = "native"))]
+    let mismatched: Vec<String> = local_pins.iter().filter_map(check_mismatched).collect();
+
+    let mut pinned = Vec::new();
+    for name in mismatched {
         let rel = format!("{}/{name}", source.trim_end_matches('/'));
         if crate::git::differs_from_upstream(&ctx.config_dir, &rel)? != Some(true) {
             continue;
@@ -2277,13 +2315,23 @@ fn add_remote(
 
 fn check(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let fetcher = GitFetcher::from_env()?;
-    check_with(ctx, params, &fetcher)
+    check_inner(ctx, params, &fetcher, Some(&fetcher))
 }
 
+#[allow(dead_code)]
 fn check_with(
     ctx: &mut Context,
     params: &Params,
     fetcher: &dyn UpstreamFetcher,
+) -> Result<Value, MusterError> {
+    check_inner(ctx, params, fetcher, None)
+}
+
+fn check_inner(
+    ctx: &mut Context,
+    params: &Params,
+    fetcher: &dyn UpstreamFetcher,
+    parallel_fetcher: Option<&(dyn UpstreamFetcher + Sync)>,
 ) -> Result<Value, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
     let lock = SkillsLock::load(&ctx.config_dir)?;
@@ -2291,7 +2339,18 @@ fn check_with(
         Some(name) => CheckTarget::Named(validate_skill_name(name)?),
         None => CheckTarget::All,
     };
-    let report = lifecycle::check(&target, &manifest, &lock, fetcher, &ctx.state_dir, &now())?;
+    let mut sources = lifecycle::Sources::new(&manifest, fetcher);
+    if let (CheckTarget::All, Some(pf)) = (&target, parallel_fetcher) {
+        let origins: Vec<&str> = lock
+            .skills
+            .iter()
+            .filter(|e| !e.is_local())
+            .map(|e| e.origin.as_str())
+            .collect();
+        sources.prefetch_parallel(&origins, pf);
+    }
+    let report =
+        lifecycle::check_with_sources(&target, &lock, &mut sources, &ctx.state_dir, &now())?;
     emit_check_findings(ctx, &report);
     Ok(check_json(&report))
 }
@@ -2353,13 +2412,23 @@ fn unreachable(ctx: &mut Context, origin: &str, why: &str) {
 
 fn update(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let fetcher = GitFetcher::from_env()?;
-    update_with(ctx, params, &fetcher)
+    update_inner(ctx, params, &fetcher, Some(&fetcher))
 }
 
+#[allow(dead_code)]
 fn update_with(
     ctx: &mut Context,
     params: &Params,
     fetcher: &dyn UpstreamFetcher,
+) -> Result<Value, MusterError> {
+    update_inner(ctx, params, fetcher, None)
+}
+
+fn update_inner(
+    ctx: &mut Context,
+    params: &Params,
+    fetcher: &dyn UpstreamFetcher,
+    parallel_fetcher: Option<&(dyn UpstreamFetcher + Sync)>,
 ) -> Result<Value, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
     let actor = admin(ctx, &manifest)?;
@@ -2380,7 +2449,17 @@ fn update_with(
         Some(name) => UpdateSelection::Named(name),
         None => UpdateSelection::All,
     };
-    let plan = lifecycle::plan_update(&selection, force, &manifest, &dir, &lock, fetcher)?;
+    let mut sources = lifecycle::Sources::new(&manifest, fetcher);
+    if let (UpdateSelection::All, Some(pf)) = (&selection, parallel_fetcher) {
+        let origins: Vec<&str> = lock
+            .skills
+            .iter()
+            .filter(|e| !e.is_local())
+            .map(|e| e.origin.as_str())
+            .collect();
+        sources.prefetch_parallel(&origins, pf);
+    }
+    let plan = lifecycle::plan_update_with_sources(&selection, force, &dir, &lock, &mut sources)?;
     emit_update_diagnostics(ctx, &plan);
     let result = update_json(ctx, &plan);
     if plan.planned.is_empty() || ctx.dry_run {
@@ -2623,7 +2702,7 @@ pub fn auto_update_in_sync(ctx: &mut Context) -> Vec<Value> {
             return Vec::new();
         }
     };
-    match auto_update_with(ctx, &fetcher) {
+    match auto_update_with_sync(ctx, &fetcher) {
         Ok(updated) => updated.into_iter().map(Value::String).collect(),
         Err(e) => {
             auto_update_warning(ctx, &e.to_string());
@@ -2640,9 +2719,25 @@ fn auto_update_warning(ctx: &mut Context, why: &str) {
     ));
 }
 
+fn auto_update_with_sync(
+    ctx: &mut Context,
+    fetcher: &(dyn UpstreamFetcher + Sync),
+) -> Result<Vec<String>, MusterError> {
+    auto_update_inner(ctx, fetcher, Some(fetcher))
+}
+
+#[allow(dead_code)]
 fn auto_update_with(
     ctx: &mut Context,
     fetcher: &dyn UpstreamFetcher,
+) -> Result<Vec<String>, MusterError> {
+    auto_update_inner(ctx, fetcher, None)
+}
+
+fn auto_update_inner(
+    ctx: &mut Context,
+    fetcher: &dyn UpstreamFetcher,
+    parallel_fetcher: Option<&(dyn UpstreamFetcher + Sync)>,
 ) -> Result<Vec<String>, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
     let layers = crate::engine::layer::global_layers(
@@ -2669,24 +2764,35 @@ fn auto_update_with(
             return Ok(Vec::new());
         }
     };
-    let report = lifecycle::check(
+    // Share one `Sources` across `check` and `plan_update`, prefetching all
+    // unique upstream repos in parallel instead of fetching every repo twice sequentially.
+    let mut sources = lifecycle::Sources::new(&manifest, fetcher);
+    if let Some(pf) = parallel_fetcher {
+        let origins: Vec<&str> = lock
+            .skills
+            .iter()
+            .filter(|e| !e.is_local())
+            .map(|e| e.origin.as_str())
+            .collect();
+        sources.prefetch_parallel(&origins, pf);
+    }
+    let report = lifecycle::check_with_sources(
         &CheckTarget::All,
-        &manifest,
         &lock,
-        fetcher,
+        &mut sources,
         &ctx.state_dir,
         &now(),
     )?;
     emit_check_findings(ctx, &report);
     let (dir, _) = skills_dir(ctx, &manifest)?;
     // Never forced: locally modified skills are skipped with a warning.
-    let plan = lifecycle::plan_update(
+    // Reuses `sources` already fetched above (zero duplicate git fetches).
+    let plan = lifecycle::plan_update_with_sources(
         &UpdateSelection::All,
         false,
-        &manifest,
         &dir,
         &lock,
-        fetcher,
+        &mut sources,
     )?;
     emit_update_diagnostics(ctx, &plan);
     let names: Vec<String> = plan.planned.iter().map(|p| p.name.clone()).collect();

@@ -927,18 +927,15 @@ fn remote_sync_shell(yes: bool) -> String {
     )
 }
 
-/// Sync one remote machine over SSH. When `strict` is false (fleet fan-out
-/// during `muster sync`), SSH or remote errors become warning diagnostics so
-/// an offline machine never breaks the local sync.
-fn sync_one_remote(
-    ctx: &mut Context,
-    name: &str,
-    host: &str,
-    strict: bool,
-) -> Result<(bool, Value), MusterError> {
-    ctx.progress(&format!("Syncing {name} ({host})…"));
+type RemoteSyncOutcome = Result<(bool, Value, Vec<crate::output::Diagnostic>), MusterError>;
+
+/// Sync one remote machine over SSH without touching `Context` (safe to run
+/// concurrently across targets; diagnostics are collected and replayed in
+/// deterministic target order by the caller).
+fn sync_one_remote_detached(yes: bool, name: &str, host: &str, strict: bool) -> RemoteSyncOutcome {
     let remote = Remote { host };
-    let cmd = remote_sync_shell(ctx.yes);
+    let cmd = remote_sync_shell(yes);
+    let mut diags = Vec::new();
     match remote.muster(&format!("syncing '{name}'"), &cmd) {
         Ok((0, envelope)) if envelope["ok"] == true => {
             let applied = envelope["result"]["applied"].as_bool().unwrap_or(false);
@@ -950,13 +947,14 @@ fn sync_one_remote(
                     "ok": true,
                     "applied": applied,
                 }),
+                diags,
             ))
         }
         Ok((2, envelope)) => {
             let msg = format!(
                 "'{name}' ({host}) has pending approvals. Ask the user to run `muster sync` in a terminal on {host} or approve in `muster ui` there."
             );
-            ctx.diag(crate::output::Diagnostic::new(
+            diags.push(crate::output::Diagnostic::new(
                 crate::output::Severity::Warning,
                 "remote_sync_approval_needed",
                 &msg,
@@ -970,6 +968,7 @@ fn sync_one_remote(
                     "approval_needed": true,
                     "diagnostics": envelope["diagnostics"],
                 }),
+                diags,
             ))
         }
         Ok((_, envelope)) => {
@@ -982,7 +981,7 @@ fn sync_one_remote(
             if strict {
                 return Err(MusterError::Operational(msg));
             }
-            ctx.diag(crate::output::Diagnostic::new(
+            diags.push(crate::output::Diagnostic::new(
                 crate::output::Severity::Warning,
                 "remote_sync_failed",
                 &msg,
@@ -995,13 +994,14 @@ fn sync_one_remote(
                     "ok": false,
                     "error": detail,
                 }),
+                diags,
             ))
         }
         Err(err) => {
             if strict {
                 return Err(err);
             }
-            ctx.diag(crate::output::Diagnostic::new(
+            diags.push(crate::output::Diagnostic::new(
                 crate::output::Severity::Warning,
                 "remote_sync_failed",
                 format!("could not sync '{name}' ({err})"),
@@ -1014,9 +1014,68 @@ fn sync_one_remote(
                     "ok": false,
                     "error": err.to_string(),
                 }),
+                diags,
             ))
         }
     }
+}
+
+/// Sync a batch of remote machines over SSH, running them in parallel (capped
+/// at 8 concurrent SSH connections) while preserving deterministic report and
+/// diagnostic ordering.
+fn sync_remote_targets(
+    ctx: &mut Context,
+    targets: &[(String, String)],
+    strict: bool,
+) -> Result<(Vec<Value>, bool), MusterError> {
+    for (name, host) in targets {
+        ctx.progress(&format!("Syncing {name} ({host})…"));
+    }
+    let yes = ctx.yes;
+    #[cfg(feature = "native")]
+    let outcomes: Vec<RemoteSyncOutcome> = if targets.len() <= 1 {
+        targets
+            .iter()
+            .map(|(name, host)| sync_one_remote_detached(yes, name, host, strict))
+            .collect()
+    } else {
+        let workers = targets.len().min(8);
+        let chunk_size = targets.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = targets
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(name, host)| sync_one_remote_detached(yes, name, host, strict))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("remote sync worker panicked"))
+                .collect()
+        })
+    };
+    #[cfg(not(feature = "native"))]
+    let outcomes: Vec<RemoteSyncOutcome> = targets
+        .iter()
+        .map(|(name, host)| sync_one_remote_detached(yes, name, host, strict))
+        .collect();
+
+    let mut results = Vec::with_capacity(targets.len());
+    let mut any_ok = false;
+    for outcome in outcomes {
+        let (ok, report, diags) = outcome?;
+        for diag in diags {
+            ctx.diag(diag);
+        }
+        any_ok |= ok;
+        results.push(report);
+    }
+    Ok((results, any_ok))
 }
 
 /// Propagate `muster sync` over SSH to every other fleet machine that has an
@@ -1055,13 +1114,7 @@ pub fn sync_fleet_after_local_sync(ctx: &mut Context) -> Result<Value, MusterErr
         return Ok(Value::Null);
     }
 
-    let mut results = Vec::with_capacity(targets.len());
-    let mut any_ok = false;
-    for (name, host) in targets {
-        let (ok, report) = sync_one_remote(ctx, &name, &host, false)?;
-        any_ok |= ok;
-        results.push(report);
-    }
+    let (results, any_ok) = sync_remote_targets(ctx, &targets, false)?;
     if any_ok {
         let _ = crate::git::pull(&ctx.config_dir);
     }
@@ -1158,13 +1211,7 @@ fn sync_machines(ctx: &mut Context, params: &Params) -> Result<Value, MusterErro
     let _ = crate::git::push(&ctx.config_dir);
 
     let strict = requested.is_some();
-    let mut results = Vec::with_capacity(targets.len());
-    let mut any_ok = false;
-    for (name, host) in targets {
-        let (ok, report) = sync_one_remote(ctx, &name, &host, strict)?;
-        any_ok |= ok;
-        results.push(report);
-    }
+    let (results, any_ok) = sync_remote_targets(ctx, &targets, strict)?;
     if any_ok {
         let _ = crate::git::pull(&ctx.config_dir);
     }

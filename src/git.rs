@@ -102,12 +102,140 @@ const OPERATION_MARKERS: [(&str, &str, &str); 6] = [
     ),
 ];
 
-/// The unfinished Git operation or index conflict in `dir`, if any. Asks Git
-/// itself: unmerged index entries via `git ls-files --unmerged`, and the
-/// operation via its state files at their real paths.
+/// Resolve `.git` directory and common directory in pure Rust when standard
+/// layout applies (no `GIT_DIR` / `GIT_COMMON_DIR` override). Returns `None`
+/// if git env overrides are set or `.git` cannot be resolved cleanly.
+#[cfg(feature = "native")]
+fn fast_git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_COMMON_DIR").is_some() {
+        return None;
+    }
+    let dot_git = dir.join(".git");
+    let meta = std::fs::metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_dir() {
+        dot_git
+    } else if meta.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let rest = text.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(rest);
+        if p.is_absolute() {
+            p
+        } else {
+            dir.join(p)
+        }
+    } else {
+        return None;
+    };
+    let commondir_file = git_dir.join("commondir");
+    let common_dir = if let Ok(rel) = std::fs::read_to_string(&commondir_file) {
+        let rel = rel.trim();
+        if rel.is_empty() {
+            git_dir.clone()
+        } else {
+            let p = PathBuf::from(rel);
+            if p.is_absolute() {
+                p
+            } else {
+                git_dir.join(p)
+            }
+        }
+    } else {
+        git_dir.clone()
+    };
+    Some((git_dir, common_dir))
+}
+
+/// Fast pure-Rust check for whether `.git/index` has any unmerged entries
+/// (stage != 0). Returns `Some(false)` when proven clean, `Some(true)` if an
+/// unmerged entry is present, or `None` to fall back to `git ls-files`.
+#[cfg(feature = "native")]
+fn fast_index_has_unmerged(git_dir: &Path) -> Option<bool> {
+    let index_path = git_dir.join("index");
+    let bytes = match std::fs::read(&index_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    if bytes.len() < 12 || &bytes[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..count {
+        if pos + 62 > bytes.len() {
+            return None;
+        }
+        let flags = u16::from_be_bytes([bytes[pos + 60], bytes[pos + 61]]);
+        let stage = (flags >> 12) & 0x3;
+        if stage != 0 {
+            return Some(true);
+        }
+        let extended = version == 3 && (flags & 0x4000) != 0;
+        let name_start = pos + if extended { 64 } else { 62 };
+        if name_start >= bytes.len() {
+            return None;
+        }
+        let nul_rel = bytes[name_start..].iter().position(|&b| b == 0)?;
+        let entry_len = (name_start - pos) + nul_rel + 1;
+        let padded = (entry_len + 7) & !7;
+        pos += padded;
+    }
+    Some(false)
+}
+
+/// The unfinished Git operation or index conflict in `dir`, if any. Uses a
+/// pure-Rust fast check on clean native repos and falls back to Git whenever
+/// conflicts exist or non-standard git env/index formats are present.
 pub fn pending_operation(dir: &Path) -> Result<Option<PendingOperation>, MusterError> {
     if !is_repo(dir) {
         return Ok(None);
+    }
+    #[cfg(feature = "native")]
+    if let Some((git_dir, _common_dir)) = fast_git_dirs(dir) {
+        if fast_index_has_unmerged(&git_dir) == Some(false) {
+            let mut found = None;
+            for marker in &OPERATION_MARKERS {
+                let path = git_dir.join(marker.0);
+                if path.exists() {
+                    found = Some((marker, path));
+                    break;
+                }
+            }
+            if found.is_none() {
+                return Ok(None);
+            }
+            let rebase_onto = |state: &Path| {
+                std::fs::read_to_string(state.join("onto"))
+                    .ok()
+                    .map(|onto| onto.trim().to_owned())
+            };
+            let pending = match found {
+                Some((("rebase-apply", _, _), path)) if path.join("applying").exists() => {
+                    Some(PendingOperation {
+                        operation: Some("a `git am`"),
+                        finish:
+                            "Finish it with `git am --continue` or cancel it with `git am --abort`",
+                        unmerged: Vec::new(),
+                        rebase_onto: None,
+                    })
+                }
+                Some((&(marker, operation, finish), path)) => Some(PendingOperation {
+                    operation: Some(operation),
+                    finish,
+                    unmerged: Vec::new(),
+                    rebase_onto: marker
+                        .starts_with("rebase-")
+                        .then(|| rebase_onto(&path))
+                        .flatten(),
+                }),
+                None => None,
+            };
+            return Ok(pending);
+        }
     }
     let listed = run(dir, &["ls-files", "--unmerged", "-z"])?;
     if !listed.status.success() {
@@ -226,8 +354,59 @@ pub fn commit_if_configured(dir: &Path, message: &str) -> Result<bool, MusterErr
     Ok(true)
 }
 
+/// Pure-Rust fast check for `[remote "origin"]` with a `url =` entry in
+/// `.git/config`. Returns `None` if config includes or env overrides exist so
+/// the caller falls back to `git remote get-url origin`.
+#[cfg(feature = "native")]
+fn fast_has_remote_origin(dir: &Path) -> Option<bool> {
+    if std::env::var_os("GIT_CONFIG").is_some()
+        || std::env::var_os("GIT_CONFIG_GLOBAL").is_some()
+        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || std::env::var_os("GIT_CONFIG_COUNT").is_some()
+    {
+        return None;
+    }
+    let (_, common_dir) = fast_git_dirs(dir)?;
+    let text = std::fs::read_to_string(common_dir.join("config")).ok()?;
+    let mut in_origin = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("[include") {
+                return None;
+            }
+            in_origin = line == format!("[remote \"{REMOTE}\"]");
+            continue;
+        }
+        if in_origin {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") && !v.trim().is_empty() {
+                    return Some(true);
+                }
+            }
+        }
+    }
+    if common_dir.join("remotes").join(REMOTE).exists()
+        || common_dir.join("branches").join(REMOTE).exists()
+    {
+        return None;
+    }
+    Some(false)
+}
+
 pub fn has_remote(dir: &Path) -> bool {
-    is_repo(dir) && run(dir, &["remote", "get-url", REMOTE]).is_ok_and(|o| o.status.success())
+    if !is_repo(dir) {
+        return false;
+    }
+    #[cfg(feature = "native")]
+    if let Some(has) = fast_has_remote_origin(dir) {
+        return has;
+    }
+    run(dir, &["remote", "get-url", REMOTE]).is_ok_and(|o| o.status.success())
 }
 
 /// URL of the `origin` remote.
@@ -1188,5 +1367,66 @@ mod ssh_command_tests {
             ]),
             None
         );
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod fast_git_tests {
+    use super::*;
+
+    fn build_index_v2(entries: &[(&str, u16)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(name, stage) in entries {
+            let start = buf.len();
+            // 10 x u32 metadata + 20-byte sha1 = 60 bytes before flags.
+            buf.extend_from_slice(&[0u8; 60]);
+            let flags: u16 = ((stage & 0x3) << 12) | (name.len().min(0x0fff) as u16);
+            buf.extend_from_slice(&flags.to_be_bytes());
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(0);
+            while (buf.len() - start) % 8 != 0 {
+                buf.push(0);
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn fast_index_parser_detects_clean_vs_conflicted_and_falls_back_on_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = dir.path().join("index");
+        std::fs::write(&idx, build_index_v2(&[("a.txt", 0), ("sub/b.toml", 0)])).unwrap();
+        assert_eq!(fast_index_has_unmerged(dir.path()), Some(false));
+
+        std::fs::write(&idx, build_index_v2(&[("a.txt", 0), ("muster.toml", 2)])).unwrap();
+        assert_eq!(fast_index_has_unmerged(dir.path()), Some(true));
+
+        let mut raw = build_index_v2(&[("a.txt", 0)]);
+        raw[7] = 4;
+        std::fs::write(&idx, raw).unwrap();
+        assert_eq!(fast_index_has_unmerged(dir.path()), None);
+    }
+
+    #[test]
+    fn fast_remote_origin_checks_config_and_falls_back_on_include() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let cfg = git_dir.join("config");
+        std::fs::write(&cfg, "[core]\n\tbare = false\n").unwrap();
+        assert_eq!(fast_has_remote_origin(dir.path()), Some(false));
+
+        std::fs::write(
+            &cfg,
+            "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = git@example.com:a/b.git\n",
+        )
+        .unwrap();
+        assert_eq!(fast_has_remote_origin(dir.path()), Some(true));
+
+        std::fs::write(&cfg, "[include]\n\tpath = extra.cfg\n").unwrap();
+        assert_eq!(fast_has_remote_origin(dir.path()), None);
     }
 }

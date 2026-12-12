@@ -123,6 +123,11 @@ pub(super) fn plan(
     entries: &mut BTreeMap<PathBuf, Entry>,
 ) -> Result<BTreeSet<PathBuf>, MusterError> {
     let mut declared = BTreeSet::new();
+    let other_records: std::collections::HashSet<&Path> = records
+        .iter()
+        .filter(|(_, r)| r.target == key && r.agent != OWNER)
+        .map(|(owned, _)| Path::new(owned.as_str()))
+        .collect();
     for (target, spec) in &manifest.files {
         let at = format!("{}: files.\"{target}\"", manifest::FILE_NAME);
         let path = match locate_in(roots, &ctx.config_dir, &ctx.state_dir, target) {
@@ -131,9 +136,7 @@ pub(super) fn plan(
             Ok(path)
                 if !entries.contains_key(&path)
                     // Compare paths, not strings: `a//b` is the file `a/b`.
-                    && !records.iter().any(|(owned, r)| {
-                        r.target == key && r.agent != OWNER && Path::new(owned) == path
-                    }) =>
+                    && !other_records.contains(path.as_path()) =>
             {
                 path
             }
@@ -174,7 +177,7 @@ pub(super) fn plan(
             path.clone(),
             Entry {
                 created: record.map_or(before.is_none(), |r| r.created),
-                drift: record.is_some_and(|r| before.as_deref() != Some(r.contents.as_str())),
+                drift: record.is_some_and(|r| before.as_deref().is_none_or(|b| !r.matches_str(b))),
                 path,
                 agents: vec![OWNER],
                 format: FileFormat::Text,
@@ -195,7 +198,7 @@ pub(super) fn plan(
             continue;
         }
         let before = read_optional(&path)?;
-        let untouched = before.as_deref() == Some(record.contents.as_str());
+        let untouched = before.as_deref().is_some_and(|b| record.matches_str(b));
         let after = if record.created && untouched {
             None
         } else {
@@ -247,7 +250,7 @@ pub(super) fn approvals(
             |mode| mode.added_execute,
         );
         let approved_execute = ours(path)
-            .filter(|r| r.agent == OWNER && r.contents == after && content_approved)
+            .filter(|r| r.agent == OWNER && r.matches_str(after) && content_approved)
             .map_or(0, |r| execute_bits(r.private, r.executable));
         let needs_execute_approval = added_execute & !approved_execute != 0;
         if needs_execute_approval || (!content_approved && entry.before.as_deref() != Some(after)) {

@@ -23,10 +23,12 @@ use crate::errors::MusterError;
 pub(super) mod recovery;
 
 const DIR: &str = "generations";
+const BLOBS: &str = "generation-blobs";
 const META: &str = "generation.json";
 
-/// Ownership record of one managed file (in memory, with its contents).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Ownership record of one managed file (in memory; contents may be loaded
+/// lazily from `snapshot_path` when `sha256` is recorded in `generation.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub agent: String,
     /// `global` or the project path.
@@ -41,6 +43,110 @@ pub struct Record {
     /// Written executable (managed dotfiles).
     pub executable: bool,
     pub contents: String,
+    #[serde(skip)]
+    pub(crate) snapshot_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) sha256: Option<String>,
+    #[serde(skip)]
+    pub(crate) byte_len: Option<usize>,
+}
+
+impl PartialEq for Record {
+    fn eq(&self, other: &Self) -> bool {
+        if self.agent != other.agent
+            || self.target != other.target
+            || self.format != other.format
+            || self.owned != other.owned
+            || self.private != other.private
+            || self.created != other.created
+            || self.executable != other.executable
+        {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (&self.byte_len, &other.byte_len) {
+            if a != b {
+                return false;
+            }
+        }
+        if let (Some(a), Some(b)) = (&self.sha256, &other.sha256) {
+            return a == b;
+        }
+        match (self.snapshot_path.is_none(), other.snapshot_path.is_none()) {
+            (true, true) => self.contents == other.contents,
+            (true, false) => other.matches_str(&self.contents),
+            (false, true) => self.matches_str(&other.contents),
+            (false, false) => {
+                self.load_contents().ok().as_deref() == other.load_contents().ok().as_deref()
+            }
+        }
+    }
+}
+
+impl Eq for Record {}
+
+impl Record {
+    #[allow(clippy::too_many_arguments)]
+    pub fn eager(
+        agent: String,
+        target: String,
+        format: FileFormat,
+        owned: Vec<Vec<String>>,
+        private: bool,
+        created: bool,
+        executable: bool,
+        contents: String,
+    ) -> Self {
+        let byte_len = Some(contents.len());
+        Self {
+            agent,
+            target,
+            format,
+            owned,
+            private,
+            created,
+            executable,
+            contents,
+            snapshot_path: None,
+            sha256: None,
+            byte_len,
+        }
+    }
+
+    /// Fast equality check against `text` without opening the snapshot file
+    /// when `sha256` and `byte_len` are recorded in `generation.json`.
+    pub fn matches_str(&self, text: &str) -> bool {
+        if self.snapshot_path.is_none() {
+            return self.contents == text;
+        }
+        if let Some(len) = self.byte_len {
+            if text.len() != len {
+                return false;
+            }
+        }
+        if let Some(expected) = &self.sha256 {
+            return crate::hash::sha256_hex(text.as_bytes()) == *expected;
+        }
+        self.load_contents()
+            .map(|c| c.as_ref() == text)
+            .unwrap_or(false)
+    }
+
+    pub fn load_contents(&self) -> Result<std::borrow::Cow<'_, str>, MusterError> {
+        if let Some(path) = &self.snapshot_path {
+            let text = crate::platform::fs::read_to_string(path).map_err(|e| io_error(path, e))?;
+            Ok(std::borrow::Cow::Owned(text))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(&self.contents))
+        }
+    }
+
+    pub fn content_sha256_and_len(&self) -> Result<(String, usize), MusterError> {
+        if let (Some(h), Some(l)) = (&self.sha256, self.byte_len) {
+            return Ok((h.clone(), l));
+        }
+        let text = self.load_contents()?;
+        Ok((crate::hash::sha256_hex(text.as_bytes()), text.len()))
+    }
 }
 
 /// Hooks, MCP server definitions, project agent permissions and agent
@@ -85,6 +191,10 @@ struct DiskRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     executable: bool,
     snapshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    len: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -189,7 +299,7 @@ pub fn summaries(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
     Ok(out)
 }
 
-/// The most recent generation and its state.
+/// The most recent generation and its state (eager snapshot load).
 pub fn latest(state_dir: &Path) -> Result<Option<(u64, State)>, MusterError> {
     match numbers(state_dir)?.last() {
         Some(&n) => Ok(Some((n, load(state_dir, n)?))),
@@ -197,8 +307,21 @@ pub fn latest(state_dir: &Path) -> Result<Option<(u64, State)>, MusterError> {
     }
 }
 
+/// The most recent generation with lazy snapshot loading: reads only
+/// `generation.json` instead of thousands of snapshot files.
+pub fn latest_lazy(state_dir: &Path) -> Result<Option<(u64, State)>, MusterError> {
+    match numbers(state_dir)?.last() {
+        Some(&n) => Ok(Some((n, load_inner(state_dir, n, true)?))),
+        None => Ok(None),
+    }
+}
+
 /// State recorded by generation `n`. A missing generation is a usage error.
 pub fn load(state_dir: &Path, n: u64) -> Result<State, MusterError> {
+    load_inner(state_dir, n, false)
+}
+
+fn load_inner(state_dir: &Path, n: u64, lazy: bool) -> Result<State, MusterError> {
     let dir = root(state_dir).join(n.to_string());
     let meta_path = dir.join(META);
     let text = match crate::platform::fs::read_to_string(&meta_path) {
@@ -217,27 +340,62 @@ pub fn load(state_dir: &Path, n: u64) -> Result<State, MusterError> {
     }
     let mut files = BTreeMap::new();
     for (path, r) in disk.files {
-        let snap = dir.join(&r.snapshot);
-        let contents =
-            crate::platform::fs::read_to_string(&snap).map_err(|e| io_error(&snap, e))?;
-        files.insert(
-            path,
-            Record {
-                agent: r.agent,
-                target: r.target,
-                format: r.format,
-                owned: r.owned,
-                private: r.private,
-                created: r.created,
-                executable: r.executable,
-                contents,
-            },
-        );
+        let snap = resolve_snapshot_path(state_dir, &dir, &r.snapshot);
+        if lazy {
+            files.insert(
+                path,
+                Record {
+                    agent: r.agent,
+                    target: r.target,
+                    format: r.format,
+                    owned: r.owned,
+                    private: r.private,
+                    created: r.created,
+                    executable: r.executable,
+                    contents: String::new(),
+                    snapshot_path: Some(snap),
+                    sha256: r.sha256,
+                    byte_len: r.len,
+                },
+            );
+        } else {
+            let contents =
+                crate::platform::fs::read_to_string(&snap).map_err(|e| io_error(&snap, e))?;
+            let byte_len = Some(contents.len());
+            files.insert(
+                path,
+                Record {
+                    agent: r.agent,
+                    target: r.target,
+                    format: r.format,
+                    owned: r.owned,
+                    private: r.private,
+                    created: r.created,
+                    executable: r.executable,
+                    contents,
+                    snapshot_path: None,
+                    sha256: r.sha256,
+                    byte_len,
+                },
+            );
+        }
     }
     Ok(State {
         files,
         approved: disk.approved,
     })
+}
+
+fn resolve_snapshot_path(state_dir: &Path, gen_dir: &Path, snapshot: &str) -> PathBuf {
+    if let Some(hash) = snapshot
+        .strip_prefix("../../")
+        .and_then(|s| s.strip_prefix(BLOBS))
+        .and_then(|s| s.strip_prefix('/'))
+    {
+        state_dir.join(BLOBS).join(hash)
+    } else {
+        gen_dir.join(snapshot)
+    }
 }
 
 /// A generation being written.
@@ -287,17 +445,31 @@ impl Pending {
         Ok(())
     }
 
-    /// Write snapshots + metadata and publish the generation.
+    /// Write deduplicated content-addressed blobs + metadata and publish the generation.
     pub fn commit(
         self,
         kind: &str,
         rollback_of: Option<u64>,
         state: &State,
     ) -> Result<u64, MusterError> {
+        let blobs_dir = self.state_dir.join(BLOBS);
+        create_private_dir(&blobs_dir)?;
+        let mut seen_blobs = std::collections::HashSet::with_capacity(state.files.len());
         let mut files = BTreeMap::new();
-        for (i, (path, record)) in state.files.iter().enumerate() {
-            let snapshot = format!("files/{i}");
-            write_private(&self.dir.join(&snapshot), &record.contents)?;
+        for (path, record) in &state.files {
+            let (hash, len) = record.content_sha256_and_len()?;
+            let snapshot = format!("../../{BLOBS}/{hash}");
+            if seen_blobs.insert(hash.clone()) {
+                let blob_path = blobs_dir.join(&hash);
+                if !crate::platform::exists(&blob_path) {
+                    let contents = record.load_contents()?;
+                    let tmp =
+                        blobs_dir.join(format!(".{hash}.tmp-{}", crate::platform::process::id()));
+                    write_private(&tmp, &contents)?;
+                    crate::platform::fs::rename(&tmp, &blob_path)
+                        .map_err(|e| io_error(&blob_path, e))?;
+                }
+            }
             files.insert(
                 path.clone(),
                 DiskRecord {
@@ -309,6 +481,8 @@ impl Pending {
                     created: record.created,
                     executable: record.executable,
                     snapshot,
+                    sha256: Some(hash),
+                    len: Some(len),
                 },
             );
         }
@@ -325,7 +499,7 @@ impl Pending {
             approved: state.approved.clone(),
             backups: self.backups,
         };
-        let text = serde_json::to_string_pretty(&disk).expect("generation serializes");
+        let text = serde_json::to_string(&disk).expect("generation serializes");
         write_private(&self.dir.join(META), &text)?;
         let final_dir = root(&self.state_dir).join(self.number.to_string());
         crate::platform::fs::rename(&self.dir, &final_dir).map_err(|e| io_error(&final_dir, e))?;
@@ -454,7 +628,7 @@ pub fn add_preapproved(state_dir: &Path, approved: &Approved) -> Result<(), Must
 /// What this machine approved (latest user-scope generation and its
 /// pre-approvals), for `muster machine add` to hand to a new host.
 pub fn approvals_to_carry(state_dir: &Path) -> Result<Preapproved, MusterError> {
-    let mut carried = latest(state_dir)?
+    let mut carried = latest_lazy(state_dir)?
         .and_then(|(_, state)| state.approved.get("global").map(Preapproved::of))
         .unwrap_or_default();
     carried.extend(preapproved(state_dir));
@@ -556,5 +730,81 @@ mod preapproved_tests {
         let all = preapproved(dir.path());
         assert!(all.allows_mcp("docs", &new));
         assert!(!all.allows_mcp("docs", &old));
+    }
+
+    #[test]
+    fn cas_store_deduplicates_blobs_and_supports_lazy_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path();
+        let home = super::super::Roots::from_env().unwrap().home;
+        let path_a = home.join(".claude/skills/a/SKILL.md").display().to_string();
+        let path_b = home.join(".codex/skills/a/SKILL.md").display().to_string();
+        let mut state = State::default();
+        let shared = "identical skill body across generations\n";
+        state.files.insert(
+            path_a.clone(),
+            Record::eager(
+                "claude".into(),
+                "global".into(),
+                FileFormat::Text,
+                Vec::new(),
+                false,
+                true,
+                false,
+                shared.into(),
+            ),
+        );
+        state.files.insert(
+            path_b,
+            Record::eager(
+                "codex".into(),
+                "global".into(),
+                FileFormat::Text,
+                Vec::new(),
+                false,
+                true,
+                false,
+                shared.into(),
+            ),
+        );
+
+        let g1 = begin(state_dir)
+            .unwrap()
+            .commit("sync", None, &state)
+            .unwrap();
+        let g2 = begin(state_dir)
+            .unwrap()
+            .commit("sync", None, &state)
+            .unwrap();
+        assert_eq!(g1, 1);
+        assert_eq!(g2, 2);
+
+        // Both identical files across both generations share a single CAS blob,
+        // and the `generations/` directory only contains numeric generation dirs.
+        let blob_count = std::fs::read_dir(state_dir.join("generation-blobs"))
+            .unwrap()
+            .count();
+        assert_eq!(blob_count, 1);
+        let mut gen_names: Vec<String> = std::fs::read_dir(state_dir.join("generations"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        gen_names.sort();
+        assert_eq!(gen_names, vec!["1", "2"]);
+
+        let (num, lazy) = latest_lazy(state_dir).unwrap().unwrap();
+        assert_eq!(num, 2);
+        let rec = &lazy.files[&path_a];
+        assert!(
+            rec.contents.is_empty(),
+            "lazy load must not read blob bytes"
+        );
+        assert!(rec.matches_str(shared));
+        assert!(!rec.matches_str("identical skill body across generation!\n"));
+        assert!(!rec.matches_str("short"));
+        assert_eq!(rec.load_contents().unwrap(), shared);
+
+        let (_, eager) = latest(state_dir).unwrap().unwrap();
+        assert_eq!(eager.files[&path_a].contents, shared);
     }
 }

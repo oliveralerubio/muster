@@ -68,11 +68,22 @@ fn plan(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         target: target(params)?,
         agent: None,
     };
-    let plan = engine::plan(ctx, &options)?;
-    let mut result = plan.to_json(true, false, plan.base_generation());
-    if params.get_bool("explain") {
-        result["explain"] = plan.explain();
-    }
+    let explain = params.get_bool("explain");
+    let result = if !explain {
+        if let Some(cached) = engine::try_converged_fast_path(ctx, &options, true) {
+            cached
+        } else {
+            let plan = engine::plan(ctx, &options)?;
+            let out = plan.to_json(true, false, plan.base_generation());
+            plan.maybe_save_stat_cache(ctx, &out, false);
+            out
+        }
+    } else {
+        let plan = engine::plan(ctx, &options)?;
+        let mut out = plan.to_json(true, false, plan.base_generation());
+        out["explain"] = plan.explain();
+        out
+    };
     Ok(super::text::human(ctx, result, super::text::plan))
 }
 

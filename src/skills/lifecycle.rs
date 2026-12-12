@@ -150,6 +150,78 @@ impl<'a> Sources<'a> {
         self.remotes.iter().find(|r| r.name == origin)
     }
 
+    /// Pre-fetch a batch of origins in parallel (deduplicated by repository URL
+    /// and git ref so concurrent threads never race on the same shallow checkout
+    /// directory, and multiple origins pointing to the same repo fetch only once).
+    pub fn prefetch_parallel(&mut self, origins: &[&str], fetcher: &(dyn UpstreamFetcher + Sync)) {
+        let mut by_key: BTreeMap<(String, Option<String>), (SkillRemote, Vec<String>)> =
+            BTreeMap::new();
+        for &origin in origins {
+            if self.fetched.contains_key(origin) {
+                continue;
+            }
+            if let Some(remote) = self.remote(origin).cloned() {
+                let key = (remote.url.clone(), remote.git_ref.clone());
+                let entry = by_key.entry(key).or_insert_with(|| (remote, Vec::new()));
+                if !entry.1.iter().any(|n| n == origin) {
+                    entry.1.push(origin.to_string());
+                }
+            }
+        }
+        let work: Vec<(SkillRemote, Vec<String>)> = by_key.into_values().collect();
+        if work.is_empty() || (work.len() == 1 && work[0].1.len() <= 1) {
+            return;
+        }
+        #[cfg(feature = "native")]
+        let results: Vec<(Vec<String>, Result<Checkout, String>)> = {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(1)
+                .min(work.len());
+            if workers <= 1 || work.len() <= 1 {
+                work.into_iter()
+                    .map(|(remote, names)| {
+                        (names, fetcher.fetch(&remote).map_err(|e| e.to_string()))
+                    })
+                    .collect()
+            } else {
+                let chunk_size = work.len().div_ceil(workers);
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = work
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|(remote, names)| {
+                                        (
+                                            names.clone(),
+                                            fetcher.fetch(remote).map_err(|e| e.to_string()),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("skill fetch worker panicked"))
+                        .collect()
+                })
+            }
+        };
+        #[cfg(not(feature = "native"))]
+        let results: Vec<(Vec<String>, Result<Checkout, String>)> = work
+            .into_iter()
+            .map(|(remote, names)| (names, fetcher.fetch(&remote).map_err(|e| e.to_string())))
+            .collect();
+        for (names, res) in results {
+            for name in names {
+                self.fetched.insert(name, res.clone());
+            }
+        }
+    }
+
     /// The checkout of `origin`, or why it is unavailable. A failed fetch is
     /// cached too, so an unreachable source is tried once per run.
     pub fn checkout(&mut self, origin: &str) -> Result<(SkillRemote, Checkout), String> {
@@ -289,6 +361,17 @@ pub fn check(
     state_dir: &Path,
     checked_at: &str,
 ) -> Result<CheckReport, MusterError> {
+    let mut sources = Sources::new(manifest, fetcher);
+    check_with_sources(target, lock, &mut sources, state_dir, checked_at)
+}
+
+pub fn check_with_sources(
+    target: &CheckTarget,
+    lock: &SkillsLock,
+    sources: &mut Sources<'_>,
+    state_dir: &Path,
+    checked_at: &str,
+) -> Result<CheckReport, MusterError> {
     let only = match target {
         CheckTarget::All => None,
         CheckTarget::Named(name) => {
@@ -301,7 +384,6 @@ pub fn check(
             Some(name)
         }
     };
-    let mut sources = Sources::new(manifest, fetcher);
     let mut cache = StatusCache::load(state_dir);
     let mut reported_unreachable = BTreeSet::new();
     let mut skills = Vec::new();
@@ -517,6 +599,17 @@ pub fn plan_update(
     lock: &SkillsLock,
     fetcher: &dyn UpstreamFetcher,
 ) -> Result<UpdatePlan, MusterError> {
+    let mut sources = Sources::new(manifest, fetcher);
+    plan_update_with_sources(selection, force, skills_dir, lock, &mut sources)
+}
+
+pub fn plan_update_with_sources(
+    selection: &UpdateSelection,
+    force: bool,
+    skills_dir: &Path,
+    lock: &SkillsLock,
+    sources: &mut Sources<'_>,
+) -> Result<UpdatePlan, MusterError> {
     let named = matches!(selection, UpdateSelection::Named(_));
     let targets: Vec<LockEntry> = match selection {
         UpdateSelection::Named(name) => {
@@ -538,7 +631,6 @@ pub fn plan_update(
             .collect(),
     };
 
-    let mut sources = Sources::new(manifest, fetcher);
     let mut plan = UpdatePlan::default();
     for entry in targets {
         let skill_dir = contained(skills_dir, &entry.name, None)?;
@@ -704,5 +796,74 @@ mod tests {
         assert_eq!(diff.added, ["new.md"]);
         assert_eq!(diff.changed, ["SKILL.md"]);
         assert_eq!(diff.removed, ["gone.md"]);
+    }
+
+    #[test]
+    fn prefetch_parallel_deduplicates_shared_url_and_ref() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingFetcher(AtomicUsize);
+        impl UpstreamFetcher for CountingFetcher {
+            fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Checkout {
+                    dir: PathBuf::from("/tmp/fake"),
+                    commit: format!("commit-for-{}", remote.url),
+                })
+            }
+        }
+
+        let manifest = Manifest {
+            agents: Some(crate::adapters::config::AgentsConfig {
+                skills: Some(crate::adapters::config::SkillsConfig {
+                    source: "skills".into(),
+                    auto_update: false,
+                    customize: BTreeMap::new(),
+                    remote: vec![
+                        SkillRemote {
+                            name: "repo-a-sub1".into(),
+                            url: "https://example.com/mono.git".into(),
+                            git_ref: Some("main".into()),
+                            path: Some("skills/a".into()),
+                            include: Vec::new(),
+                        },
+                        SkillRemote {
+                            name: "repo-a-sub2".into(),
+                            url: "https://example.com/mono.git".into(),
+                            git_ref: Some("main".into()),
+                            path: Some("skills/b".into()),
+                            include: Vec::new(),
+                        },
+                        SkillRemote {
+                            name: "repo-b".into(),
+                            url: "https://example.com/other.git".into(),
+                            git_ref: None,
+                            path: None,
+                            include: Vec::new(),
+                        },
+                    ],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let fetcher = CountingFetcher(AtomicUsize::new(0));
+        let mut sources = Sources::new(&manifest, &fetcher);
+        sources.prefetch_parallel(&["repo-a-sub1", "repo-a-sub2", "repo-b"], &fetcher);
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sources.checkout("repo-a-sub1").unwrap().1.commit,
+            "commit-for-https://example.com/mono.git"
+        );
+        assert_eq!(
+            sources.checkout("repo-a-sub2").unwrap().1.commit,
+            "commit-for-https://example.com/mono.git"
+        );
+        assert_eq!(
+            sources.checkout("repo-b").unwrap().1.commit,
+            "commit-for-https://example.com/other.git"
+        );
+        // Subsequent checkouts hit the cache and do not re-fetch.
+        assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
     }
 }

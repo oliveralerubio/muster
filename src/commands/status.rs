@@ -488,14 +488,19 @@ fn format_text(result: &Value) -> String {
 
 /// One convergence report shared by the CLI, web status and MCP status.
 fn convergence(ctx: &mut Context) -> Result<Value, MusterError> {
-    let plan = crate::engine::plan(
-        ctx,
-        &crate::engine::Options {
-            target: crate::engine::Target::Global,
-            agent: None,
-        },
-    )?;
-    let planned = plan.to_json(true, false, plan.base_generation());
+    let options = crate::engine::Options {
+        target: crate::engine::Target::Global,
+        agent: None,
+    };
+    let planned = if let Some(cached) = crate::engine::try_converged_fast_path(ctx, &options, true)
+    {
+        cached
+    } else {
+        let plan = crate::engine::plan(ctx, &options)?;
+        let out = plan.to_json(true, false, plan.base_generation());
+        plan.maybe_save_stat_cache(ctx, &out, false);
+        out
+    };
     let lock = crate::installer::Lock::load_or_default(&ctx.config_dir)?;
     let bin_dir = crate::installer::bin_dir()?;
     let platform = machine::platform();

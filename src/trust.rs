@@ -422,9 +422,12 @@ pub(crate) fn verify_anchored(
     // Publication is the last step and the ONLY disk mutation: `save` is
     // atomic (write + rename), so the pin on disk always holds either the
     // previous boundary or the accepted replacement — never nothing.
+    // Skip rewriting when the pin on disk is already identical.
     if persist {
         if let Some(pin) = adopt {
-            pin.save(&ctx.state_dir)?;
+            if anchor != Some(&pin) {
+                pin.save(&ctx.state_dir)?;
+            }
         }
     }
     ctx.governance_pending = false;

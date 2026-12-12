@@ -313,21 +313,31 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         target,
         agent: None,
     };
-    let plan = engine::plan(ctx, &options)?;
-    // A hub that admitted this machine vouched for the code it approved
-    // itself: checked on this exact plan, after the pull above.
-    let vouched = ctx
-        .vouched
-        .take()
-        .map(|approved| plan.covered_by(&approved));
-    let asked_yes = ctx.yes;
-    ctx.yes = asked_yes || vouched == Some(true);
-    let applied = engine::apply_following_layouts(ctx, plan, &options);
-    ctx.yes = asked_yes;
-    let mut result = applied?;
-    if let Some(vouched) = vouched {
-        result["vouched"] = Value::Bool(vouched);
-    }
+    let mut result = if ctx.vouched.is_none() {
+        if let Some(cached) = engine::try_converged_fast_path(ctx, &options, ctx.dry_run) {
+            cached
+        } else {
+            let plan = engine::plan(ctx, &options)?;
+            engine::apply_following_layouts(ctx, plan, &options)?
+        }
+    } else {
+        let plan = engine::plan(ctx, &options)?;
+        // A hub that admitted this machine vouched for the code it approved
+        // itself: checked on this exact plan, after the pull above.
+        let vouched = ctx
+            .vouched
+            .take()
+            .map(|approved| plan.covered_by(&approved));
+        let asked_yes = ctx.yes;
+        ctx.yes = asked_yes || vouched == Some(true);
+        let applied = engine::apply_following_layouts(ctx, plan, &options);
+        ctx.yes = asked_yes;
+        let mut result = applied?;
+        if let Some(vouched) = vouched {
+            result["vouched"] = Value::Bool(vouched);
+        }
+        result
+    };
     if global {
         // Freeze the signed receipt BEFORE `team::record_applied` commits
         // bookkeeping: the receipt attests the applied accepted revision,

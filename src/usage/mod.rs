@@ -1,14 +1,164 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader, Read};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
 use crate::errors::MusterError;
 
+const USAGE_CACHE_FILE: &str = "usage-cache-v1.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct UsageFileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CachedEvent {
+    pub ts_ns: i128,
+    pub session: String,
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CachedFileSummary {
+    pub stamp: UsageFileStamp,
+    pub max_limit: u64,
+    pub malformed: u64,
+    pub session_max_ts: Vec<(String, i128)>,
+    pub events: Vec<CachedEvent>,
+}
+
+pub(super) type FileSummaryCache = HashMap<String, CachedFileSummary>;
+
+#[cfg(all(feature = "native", unix))]
+pub(super) fn file_stamp(meta: &crate::platform::fs::Metadata) -> Option<UsageFileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    Some(UsageFileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec() as u32,
+        size: meta.size(),
+    })
+}
+
+#[cfg(not(all(feature = "native", unix)))]
+pub(super) fn file_stamp(_meta: &crate::platform::fs::Metadata) -> Option<UsageFileStamp> {
+    None
+}
+
+pub(super) fn path_cache_key(agent: &str, path: &Path) -> String {
+    let mut h = Sha256::new();
+    h.update(agent.as_bytes());
+    h.update(b"\0");
+    h.update(path.as_os_str().as_encoded_bytes());
+    format!("{:x}", h.finalize())
+}
+
+pub(super) fn apply_cached_summary(
+    entry: &CachedFileSummary,
+    agent: &str,
+    cutoff: OffsetDateTime,
+    counts: &mut BTreeMap<(String, String), Count>,
+    malformed: &mut u64,
+    sessions: &mut BTreeSet<String>,
+) {
+    let cutoff_ns = cutoff.unix_timestamp_nanos();
+    *malformed += entry.malformed;
+    for (sess, max_ts) in &entry.session_max_ts {
+        if *max_ts >= cutoff_ns {
+            sessions.insert(sess.clone());
+        }
+    }
+    for ev in &entry.events {
+        if ev.ts_ns < cutoff_ns {
+            continue;
+        }
+        let Ok(ts) = OffsetDateTime::from_unix_timestamp_nanos(ev.ts_ns) else {
+            continue;
+        };
+        let count = counts
+            .entry((ev.kind.clone(), ev.name.clone()))
+            .or_default();
+        count.uses += 1;
+        let breakdown = count.agents.entry(agent.into()).or_default();
+        breakdown.0 += 1;
+        breakdown.1.insert(ev.session.clone());
+        count.sessions.insert(ev.session.clone());
+        count.last = Some(count.last.map_or(ts, |t| t.max(ts)));
+    }
+}
+
+pub(super) fn merge_counts(
+    dst: &mut BTreeMap<(String, String), Count>,
+    src: BTreeMap<(String, String), Count>,
+) {
+    for (k, v) in src {
+        let entry = dst.entry(k).or_default();
+        entry.uses += v.uses;
+        entry.sessions.extend(v.sessions);
+        if let Some(last) = v.last {
+            entry.last = Some(entry.last.map_or(last, |t| t.max(last)));
+        }
+        for (agent, (uses, sess)) in v.agents {
+            let b = entry.agents.entry(agent).or_default();
+            b.0 += uses;
+            b.1.extend(sess);
+        }
+    }
+}
+
+fn load_usage_cache(state: &Path) -> FileSummaryCache {
+    if crate::platform::env::var_os("MUSTER_USAGE_NO_CACHE").is_some() {
+        return HashMap::new();
+    }
+    let path = state.join(USAGE_CACHE_FILE);
+    let Ok(bytes) = crate::platform::fs::read(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_usage_cache(state: &Path, cache: &FileSummaryCache) {
+    if crate::platform::env::var_os("MUSTER_USAGE_NO_CACHE").is_some() {
+        return;
+    }
+    // Never create `state_dir` on a read-only `usage` run if Muster has not
+    // initialized state on this machine yet.
+    if !crate::platform::fs::metadata(state).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let dst = state.join(USAGE_CACHE_FILE);
+    let tmp = state.join(format!(
+        "{USAGE_CACHE_FILE}.tmp-{}",
+        crate::platform::process::id()
+    ));
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let mut opts = crate::platform::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(all(feature = "native", unix))]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    if let Ok(mut f) = opts.open(&tmp) {
+        if f.write_all(&bytes).is_ok() {
+            let _ = crate::platform::fs::rename(&tmp, &dst);
+        } else {
+            let _ = crate::platform::fs::remove_file(&tmp);
+        }
+    }
+}
+
 #[derive(Default)]
-struct Count {
+pub(super) struct Count {
     uses: u64,
     sessions: BTreeSet<String>,
     last: Option<OffsetDateTime>,
@@ -38,6 +188,12 @@ impl Skipped {
             SkipReason::TooLarge => self.too_large += 1,
             SkipReason::Unreadable => self.unreadable += 1,
         }
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.older_than_window += other.older_than_window;
+        self.too_large += other.too_large;
+        self.unreadable += other.unreadable;
     }
 
     fn into_json(self) -> Value {
@@ -211,34 +367,57 @@ pub fn report(
     let mut stats: BTreeMap<&'static str, (u64, Value)> = BTreeMap::new();
     let mut session_counts: BTreeMap<&'static str, usize> =
         considered.iter().map(|a| (a.id, 0usize)).collect();
+    let use_cache = options.project.is_none()
+        && crate::platform::env::var_os("MUSTER_USAGE_NO_CACHE").is_none();
+    let mut cache = if use_cache {
+        load_usage_cache(state)
+    } else {
+        HashMap::new()
+    };
+    let mut cache_updates: Vec<(String, CachedFileSummary)> = Vec::new();
     if let Some(home) = crate::platform::env::var_os("HOME") {
         let home = Path::new(&home);
         for adapter in &considered {
             let mut malformed = 0;
             let mut skipped = Skipped::default();
             let mut sessions = BTreeSet::new();
+            let cache_ref = use_cache.then_some(&cache);
             match adapter.id {
-                "claude" => claude::scan(
-                    &home.join(".claude/projects"),
-                    &options,
-                    &mut counts,
-                    &mut malformed,
-                    &mut skipped,
-                    &mut sessions,
-                ),
-                "codex" => codex::scan_codex(
-                    &home.join(".codex/sessions"),
-                    &options,
-                    &mut counts,
-                    &mut malformed,
-                    &mut skipped,
-                    &mut sessions,
-                ),
+                "claude" => {
+                    let updates = claude::scan(
+                        &home.join(".claude/projects"),
+                        &options,
+                        cache_ref,
+                        &mut counts,
+                        &mut malformed,
+                        &mut skipped,
+                        &mut sessions,
+                    );
+                    cache_updates.extend(updates);
+                }
+                "codex" => {
+                    let updates = codex::scan_codex(
+                        &home.join(".codex/sessions"),
+                        &options,
+                        cache_ref,
+                        &mut counts,
+                        &mut malformed,
+                        &mut skipped,
+                        &mut sessions,
+                    );
+                    cache_updates.extend(updates);
+                }
                 _ => {}
             }
             session_counts.insert(adapter.id, sessions.len());
             stats.insert(adapter.id, (malformed, skipped.into_json()));
         }
+    }
+    if use_cache && !cache_updates.is_empty() {
+        for (k, v) in cache_updates {
+            cache.insert(k, v);
+        }
+        save_usage_cache(state, &cache);
     }
 
     // Managed items come from the effective merged configuration.
@@ -336,4 +515,85 @@ pub fn report(
         "sessions_scanned": session_counts,
         "sources": sources,
     }))
+}
+
+#[cfg(all(test, feature = "native"))]
+mod streaming_tests {
+    use super::*;
+
+    #[test]
+    fn claude_streaming_parser_matches_malformed_and_invalidates_cache_on_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let transcript = proj.join("session.jsonl");
+        let now_str = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
+        let line1 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{now_str}\",\"sessionId\":\"s1\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Skill\",\"input\":{{\"skill\":\"my-skill\"}}}},{{\"type\":\"tool_use\",\"name\":\"mcp__linear__list_issues\",\"input\":{{}}}}]}}}}"
+        );
+        let content = format!("{line1}\n123\n[\"non-object\"]\n{{bad json\n");
+        std::fs::write(&transcript, &content).unwrap();
+
+        let opts = Options {
+            cutoff: OffsetDateTime::now_utc() - Duration::days(7),
+            max: 1024 * 1024,
+            project: None,
+        };
+        let mut counts = BTreeMap::new();
+        let mut malformed = 0;
+        let mut skipped = Skipped::default();
+        let mut sessions = BTreeSet::new();
+        let empty_cache = HashMap::new();
+        let updates = claude::scan(
+            dir.path(),
+            &opts,
+            Some(&empty_cache),
+            &mut counts,
+            &mut malformed,
+            &mut skipped,
+            &mut sessions,
+        );
+        assert_eq!(malformed, 1);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(counts[&("skill".into(), "my-skill".into())].uses, 1);
+        assert_eq!(counts[&("mcp".into(), "linear".into())].uses, 1);
+        assert_eq!(updates.len(), 1);
+
+        // Cache hit replays identical counts.
+        let cache: FileSummaryCache = updates.into_iter().collect();
+        let mut counts2 = BTreeMap::new();
+        let mut malformed2 = 0;
+        let mut skipped2 = Skipped::default();
+        let mut sessions2 = BTreeSet::new();
+        let updates2 = claude::scan(
+            dir.path(),
+            &opts,
+            Some(&cache),
+            &mut counts2,
+            &mut malformed2,
+            &mut skipped2,
+            &mut sessions2,
+        );
+        assert!(updates2.is_empty(), "unchanged file must hit cache");
+        assert_eq!(malformed2, 1);
+        assert_eq!(counts2[&("skill".into(), "my-skill".into())].uses, 1);
+
+        // Appending a second use invalidates the cached entry via size/mtime change.
+        std::fs::write(&transcript, format!("{content}{line1}\n")).unwrap();
+        let mut counts3 = BTreeMap::new();
+        let mut malformed3 = 0;
+        let mut skipped3 = Skipped::default();
+        let mut sessions3 = BTreeSet::new();
+        let updates3 = claude::scan(
+            dir.path(),
+            &opts,
+            Some(&cache),
+            &mut counts3,
+            &mut malformed3,
+            &mut skipped3,
+            &mut sessions3,
+        );
+        assert_eq!(updates3.len(), 1);
+        assert_eq!(counts3[&("skill".into(), "my-skill".into())].uses, 2);
+    }
 }
