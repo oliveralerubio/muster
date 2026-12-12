@@ -2,7 +2,7 @@
 
 Read-only provenance views. `muster effective` shows the merged configuration that would be written
 to each adapter, with per-item sources (layer ids). `muster why <text>` searches the instruction
-files and per-agent overlays (`AGENTS.<id>.md`, CLAUDE.md, ...) plus native context files and
+files and per-agent overlays (`AGENTS.<id>.md`, CLAUDE.md, ...) plus skills, subagents and native context files and
 reports which file, which layer and which agents contain the text; `--regex` treats the text as a
 regular expression (case-insensitive).
 
@@ -28,16 +28,16 @@ instruction file pulls a rule in, or why an item appears in the output.
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
+$H launch $RUN && $H doctor $RUN
 # Seed realistic sandbox content: a canonical instructions file and an MCP
 # server entry in the sandbox config repo, so effective/why report real items.
 printf '# Team instructions\n\nAlways run the muster verify pass.\n' \
-  > /tmp/muster-verify/$RUN/home/.config/muster/AGENTS.md
+  > $MUSTER_VERIFY_ROOT/$RUN/home/.config/muster/AGENTS.md
 # Seed a GLOBAL `docs` MCP server first (real CLI), then a project layer with a
 # same-named entry, so `overridden_layers` is non-empty:
 $H cli $RUN -- --yes mcp-server add docs --command docs-server
-mkdir -p /tmp/muster-verify/$RUN/proj/.muster
-cat > /tmp/muster-verify/$RUN/proj/.muster/muster.toml <<'EOF'
+mkdir -p $MUSTER_VERIFY_ROOT/$RUN/proj/.muster
+cat > $MUSTER_VERIFY_ROOT/$RUN/proj/.muster/muster.toml <<'EOF'
 version = 1
 
 [agents]
@@ -51,7 +51,7 @@ $H api $RUN GET effective
 $H api $RUN GET 'why?text=verify'         # query params, no confirm needed
 $H cli $RUN -- --format json effective --agent claude
 $H cli $RUN -- --format json why 'verify pass' --regex
-$H cli $RUN -- --format json effective --project /tmp/muster-verify/$RUN/proj   # project layer view
+$H cli $RUN -- --format json effective --project $MUSTER_VERIFY_ROOT/$RUN/proj   # project layer view
 $H mcp $RUN tools-call effective
 $H screenshot $RUN effective effective-view.png
 ```

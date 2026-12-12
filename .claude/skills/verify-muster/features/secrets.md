@@ -1,7 +1,7 @@
 # Secrets
 
 Store API keys and similar values encrypted in the config repo's vault, see who may read them, change them,
-and reveal one on purpose. The value never appears in lists, history or responses.
+and reveal one on purpose. Lists and history omit the value. An explicit reveal returns it.
 
 ## Sub-features
 
@@ -20,7 +20,7 @@ checkbox, Save). Each row has "Reveal..." and "Change value". CLI users run `mus
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
+$H launch $RUN && $H doctor $RUN
 $H tree $RUN before
 $H api $RUN POST secret/add '{"path":"verify/api","value":"verify-dummy-123"}'        # expect 400 (no confirm)
 $H api $RUN POST secret/add '{"path":"verify/api","value":"verify-dummy-123","confirm":true}'
@@ -30,9 +30,9 @@ $H tree $RUN after-rotate
 $H api $RUN GET secrets
 $H leakcheck $RUN verify-dummy-123 ; $H leakcheck $RUN verify-dummy-456
 $H cli $RUN --stdin 'cli-dummy-789' -- --yes secret add verify/cli --value-stdin
-echo '{"name":"verify/api","confirm":true}' | $H api $RUN POST secret/reveal -
+echo '{"name":"verify/api","confirm":true}' | $H api $RUN POST secret/reveal - >/dev/null
 $H screenshot $RUN secrets secrets-view.png
-tail -n 5 /tmp/muster-verify/$RUN/home/.local/state/muster/history.jsonl
+tail -n 5 $MUSTER_VERIFY_ROOT/$RUN/home/.local/state/muster/history.jsonl
 ```
 
 Observable end state that proves it: `vault/verify.age` is created by add and its sha256 differs after rotate

@@ -14,11 +14,11 @@ providers" tab listing providers and which agents use them.
 - `provider list`: providers with kind, base URL, key reference and the agents using them (never
   key values); API `GET /api/providers`.
 - `provider add <id> --kind K [--base-url U] [--default-model M] [--key REF | --value-stdin
-  [--allow AGENT]]`: replace-or-add with diff preview (`--dry-run` prints the manifest diff).
-- `provider rm <id>`: removes the provider and its agent selections.
+  [--allow AGENT]]`: preview the result with `--dry-run` before adding or replacing.
+- `provider rm <id>`: removes the provider and its global agent selections.
 - `provider use <id> --agent claude` / `--clear`: per-agent selection.
 - `provider login <id-or-agent>`: runs the agent's native login command in this terminal.
-- Panel: "AI providers" tab (read-only list); add/remove go through `POST /api/provider/add` and
+- Panel: "AI providers" tab includes local subscription status; add/remove go through `POST /api/provider/add` and
   `POST /api/provider/rm`, selection via `POST /api/provider/use` (all need `confirm: true`;
   `--value-stdin`/`--allow` are hidden from the panel — keys enter via the CLI).
 
@@ -34,10 +34,10 @@ the provider definition; the agent logs in locally with `muster provider login c
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
+$H launch $RUN && $H doctor $RUN
 $H tree $RUN before
 $H api $RUN GET providers
-$H cli $RUN -- --format json provider add verify-anthropic --kind anthropic --dry-run   # diff, nothing written
+$H cli $RUN -- --format json provider add verify-anthropic --kind anthropic --dry-run   # preview result
 $H tree $RUN after-dry-run                  # unchanged
 $H cli $RUN --stdin 'verify-dummy-key' -- --yes provider add verify-anthropic --kind anthropic --key native://verify/key --value-stdin --allow claude
 $H tree $RUN after-add                      # muster.toml has [providers.verify-anthropic] with key = "native://verify/key"; vault/verify.age created
@@ -49,16 +49,16 @@ $H screenshot $RUN providers providers-view.png
 ```
 
 Observable end state that proves it: `tree` before/after shows `muster.toml` and a vault `.age` file
-change on add; `provider rm` removes the manifest entry and its agent selections but does NOT touch
+change on add; `provider rm` removes the manifest entry and its global agent selections but does NOT touch
 the vault — the `.age` file (and its `.meta.json`) created by `secret add` is retained, and `secret
 list` still shows the reference afterwards; `GET /api/providers` and `provider list` show the key as
 a `native://...` reference, never the plaintext; `provider use` flips the `selected_agents` column;
 `--dry-run` changed nothing (tree identical); leakcheck CLEAN. Providers write NO audit events: the
 only `history.jsonl` lines are the `secret.add` from storing the value (check with `tail
-/tmp/muster-verify/$RUN/home/.local/state/muster/history.jsonl`). The manifest change is proven by
+$MUSTER_VERIFY_ROOT/$RUN/home/.local/state/muster/history.jsonl`). The manifest change is proven by
 the config repo's git commit instead (`feat(provider): set <id>` / `feat(provider): remove <id>`,
 written when the config repo has changes to commit): `git -C
-/tmp/muster-verify/$RUN/home/.config/muster log --oneline`.
+$MUSTER_VERIFY_ROOT/$RUN/home/.config/muster log --oneline`.
 
 ## Gotchas
 

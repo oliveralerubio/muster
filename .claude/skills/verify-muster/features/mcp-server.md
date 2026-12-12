@@ -1,10 +1,9 @@
-# MCP server (read-only harness tools over stdio)
+# MCP server (agent tools over stdio)
 
-`muster mcp` runs a JSON-RPC 2.0 server over stdio (one message per line) that exposes read-only
+`muster mcp` runs a JSON-RPC 2.0 server over stdio (one message per line) that exposes
 tools to coding agents: `status`, `doctor` (`--fix` hidden), `plan`, `effective` and `why` and
-`usage` (`--project` hidden), `provider_list`, `secret_list_meta`, `propose_change` (records a
-proposal and returns its plan, never applies it) and `secret_reveal` (the only writing-ish tool:
-`reveal` forced true, audited as the calling agent). Responses are the same JSON envelopes as
+`usage` (`--project` hidden), `provider_list`, `secret_list_meta`, `skill_list`, `mcp_server_list`, `proposal_list`, `propose_change` (records a
+proposal and returns its plan, never applies it) and `secret_reveal` (audited as the calling agent). Responses are the same JSON envelopes as
 `muster --format json <command>`.
 
 ## Sub-features
@@ -29,9 +28,9 @@ never interact with it directly except to accept proposals the agent made.
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
+$H launch $RUN && $H doctor $RUN
 $H mcp $RUN initialize                        # protocolVersion, serverInfo muster, instructions
-$H mcp $RUN tools-list                        # 10 tools incl. effective, why, usage, secret_reveal
+$H mcp $RUN tools-list                        # 13 default tools incl. effective, why, usage, secret_reveal
 $H mcp $RUN tools-call status
 $H mcp $RUN tools-call effective '{}'
 $H mcp $RUN tools-call why '{"text":"instructions"}'
@@ -41,16 +40,17 @@ $H cli $RUN -- --format json proposal list    # the proposal exists; nothing app
 ```
 
 Observable end state that proves it: `initialize` returns `serverInfo.name == "muster"`;
-`tools/list` contains exactly the ten read-only tool names; `tools/call status` returns the same
+`tools/list` contains the 13 default tools listed above in this fresh fixture; `tools/call status` returns the same
 `result` as `$H cli $RUN -- --format json status`; `propose_change` creates a proposal (visible in
 `proposal list`, and the target file is untouched until a human accepts and syncs); each call leaves
-an evidence file with the exact request and response.
+an evidence file with the request and response. Reveal evidence keeps only failure diagnostics.
 
 ## Gotchas
 
 - The harness `mcp` subcommand sends `initialize` (identifying as a claude-code client, so reveals
   are audited to agent `claude`) followed by your one request, in a single `muster mcp` process;
   tool calls work without the explicit `initialize` action.
+- The fixture uses stdio without HTTP tools. Use `muster mcp --agent <id>` to pin an agent in a real integration. Client names alone are advisory.
 - MCP reveal gate: `secret_reveal` first requires the reference in `[mcp_server] reveal` in
   muster.toml, then an identified client, then the `[secrets...] allow` grant — each gate has its
   own `security` error message.

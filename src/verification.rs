@@ -49,3 +49,13 @@ fn validate_bws_project_blocks_flag_injection() {
         }
     }
 }
+
+/// Even at the threshold or at usize::MAX, there must be no missing votes.
+#[kani::proof]
+fn quorum_requires_all_votes() {
+    let received: usize = kani::any();
+    let required: usize = kani::any();
+    kani::assume(required > 0);
+    let quorum = crate::team::Quorum { received, required };
+    assert_eq!(quorum.reached(), required.saturating_sub(received) == 0);
+}

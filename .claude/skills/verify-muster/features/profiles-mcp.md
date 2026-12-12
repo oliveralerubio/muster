@@ -23,7 +23,7 @@ require clicking "Preview diff" to verify changes before the "Save" button is en
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
+$H launch $RUN && $H doctor $RUN
 # 1. Profile edit with diff preview
 $H api $RUN POST profile/set '{"name":"dev","toml":"[agents]\nenabled = [\"claude\"]\n","dry_run":true}'
 # response contains "diff"
@@ -41,7 +41,7 @@ $H screenshot $RUN profiles profiles.png
 ```
 
 Observable end state: `GET /api/profiles` includes `dev`; `GET /api/mcp-servers` includes `gh`;
-`GET /api/plan` shows planned changes for target agents.
+`GET /api/plan` shows the writes for the selected configuration. An unassigned profile alone need not change the plan.
 
 ## Gotchas
 

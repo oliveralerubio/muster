@@ -12,8 +12,7 @@ report, and the history of actions.
 
 ## How to get to it (user POV)
 
-`muster ui` opens the browser; tabs Dashboard, Machines, Members & groups, Secrets, Skills, Profiles & diff,
-History, Doctor.
+`muster ui` opens the browser; use Dashboard, Doctor and History for this check. GET reads the doctor report. POST can apply fixes.
 
 ## Driving it with muster-harness
 

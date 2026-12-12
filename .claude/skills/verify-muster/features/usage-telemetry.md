@@ -1,6 +1,6 @@
 # Usage telemetry
 
-`muster usage` reads local agent session transcripts on this machine (read-only, never leaves it)
+`muster usage` reads local agent session transcripts on this machine (read-only transcripts, local state cache)
 and reports which managed items — skills, MCP servers, subagents — were actually used, and which are
 dead weight. Data sources: `~/.claude/projects` (claude), `~/.codex/sessions` (codex); other
 adapters are reported `unsupported`. In the panel the Skills tab also embeds a usage section from
@@ -28,14 +28,14 @@ them.
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
+$H launch $RUN && $H doctor $RUN
 # Seed representative claude transcripts in the sandbox HOME so the scanner has
 # real data (one session using a skill, a subagent and an MCP tool, one unused
 # managed item to exercise `unused`):
 TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-PROJ=/tmp/muster-verify/$RUN/work/demo
-mkdir -p /tmp/muster-verify/$RUN/home/.claude/projects/-tmp-muster-verify-$RUN-work-demo
-cat > /tmp/muster-verify/$RUN/home/.claude/projects/-tmp-muster-verify-$RUN-work-demo/s1.jsonl <<EOF
+PROJ=$MUSTER_VERIFY_ROOT/$RUN/work/demo
+mkdir -p $MUSTER_VERIFY_ROOT/$RUN/home/.claude/projects/-tmp-muster-verify-$RUN-work-demo
+cat > $MUSTER_VERIFY_ROOT/$RUN/home/.claude/projects/-tmp-muster-verify-$RUN-work-demo/s1.jsonl <<EOF
 {"type":"assistant","sessionId":"s1","cwd":"$PROJ","timestamp":"$TS","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"verify-skill"}}]}}
 {"type":"assistant","sessionId":"s1","cwd":"$PROJ","timestamp":"$TS","message":{"content":[{"type":"tool_use","name":"Agent","input":{"subagent_type":"verify-agent"}}]}}
 {"type":"assistant","sessionId":"s1","cwd":"$PROJ","timestamp":"$TS","message":{"content":[{"type":"tool_use","name":"mcp__docs__lookup","input":{}}]}}
@@ -52,7 +52,7 @@ $H screenshot $RUN skills skills-usage.png
 Observable end state that proves it: the JSON result contains `items`, `unused`, `coverage`,
 `sessions_scanned` and `sources`; the seeded transcript produces nonzero counts (`items[]` has the
 `skill:verify-skill`, `subagent:verify-agent` and `mcp:docs` entries with `uses >= 1` and
-`sessions_scanned.claude = 1`, `coverage` at least `partial` because codex is `partial`), and
+`sessions_scanned.claude = 1`, `coverage` depends on the selected adapters), and
 `sources` lists `~/.claude/projects` as `supported` with `malformed_lines` and `skipped` counts;
 `--agent claude` narrows `sessions_scanned` to claude only; without seeded transcripts a fresh
 sandbox reports `coverage: "none"` and zero sessions; the panel Skills tab shows the usage table.

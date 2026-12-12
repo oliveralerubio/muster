@@ -73,6 +73,12 @@ jobs:
       - name: Tests
         run: cargo test --all-targets
 
+      - name: Check signed enrollment and revocation
+        run: formal/check
+
+      - name: Check local secret approvals and audit
+        run: timeout -k 30s 600s .claude/skills/verify-muster/harness/verify-access
+
   install-script:
     name: scripts
     runs-on: ubuntu-latest

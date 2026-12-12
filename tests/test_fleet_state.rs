@@ -1777,3 +1777,81 @@ fn a_lone_checkpoint_proposal_stays_pending_for_peers() {
         "{pulled}"
     );
 }
+
+#[test]
+fn signed_quorum_counts_distinct_current_admins() {
+    use muster::fleet::{ApprovalEntry, EnrollmentRequest};
+    use muster::manifest::{
+        Manifest, Member,
+        MemberStatus::{Active, Pending},
+        Role::{Admin, Member as Regular},
+    };
+    use muster::signing::Signer;
+    use muster::team::Quorum;
+    use std::collections::BTreeSet;
+
+    let mut manifest = Manifest::default();
+    let mut request: EnrollmentRequest = serde_json::from_value(serde_json::json!({
+        "name": "new", "recipient": "new-recipient", "nonce": "request-1",
+        "platform": "linux", "muster_version": "test", "created_at": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    // One admin has two machines. Each row says who should count, independently
+    // of the order in which these signed entries appear in the request.
+    let mut entries = vec![(ApprovalEntry::Legacy("alice".into()), None)];
+    for (person, machine, seed, role, status, state, voter) in [
+        ("alice", "a1", 1, Admin, Active, "now", Some("alice")),
+        ("alice", "a2", 2, Admin, Active, "now", Some("alice")),
+        ("bob", "b", 3, Admin, Active, "now", Some("bob")),
+        ("bob", "b", 3, Admin, Active, "old", None),
+        ("carol", "c", 4, Admin, Pending, "now", None),
+        ("dan", "d", 5, Regular, Active, "now", None),
+    ] {
+        let signer = Signer::from_seed(&[seed; 32]);
+        let member = manifest
+            .members
+            .entry(person.into())
+            .or_insert_with(|| Member {
+                role,
+                status,
+                ..Member::default()
+            });
+        if !manifest.machines.contains_key(machine) {
+            member.machines.push(machine.into());
+            manifest.machines.insert(
+                machine.into(),
+                serde_json::from_value(serde_json::json!({
+                    "recipient": machine, "signing_key": signer.public(),
+                    "platform": "linux", "muster_version": "test"
+                }))
+                .unwrap(),
+            );
+        }
+        request
+            .sign_approval(person, machine, &signer, Some(state))
+            .unwrap();
+        entries.push((request.approvals.pop().unwrap(), voter));
+    }
+
+    // All ordered lists of length 0..=3, including repeated entries.
+    for len in 0..=3 {
+        for mut code in 0..entries.len().pow(len) {
+            let mut expected = BTreeSet::new();
+            request.approvals.clear();
+            for _ in 0..len {
+                let (entry, voter) = &entries[code % entries.len()];
+                code /= entries.len();
+                request.approvals.push(entry.clone());
+                expected.extend(*voter);
+            }
+            let result = request.check_approvals(&manifest, Some("now"));
+            let voters: Vec<_> = result.valid.iter().map(|a| a.member.as_str()).collect();
+            assert_eq!(voters, expected.iter().copied().collect::<Vec<_>>());
+            let quorum = Quorum {
+                received: voters.len(),
+                required: 2,
+            };
+            assert_eq!(quorum.reached(), expected.len() == 2);
+        }
+    }
+}

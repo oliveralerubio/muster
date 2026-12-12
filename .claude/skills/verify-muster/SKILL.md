@@ -13,24 +13,38 @@ All commands use the helper `H` (python3 stdlib only). Set it once per shell, fr
 
 ```bash
 H="$(git rev-parse --show-toplevel)/.claude/skills/verify-muster/harness/muster-harness"
-RUN=v-$(date +%s)        # pick a unique run id; reuse it for every command of one verification
+export MUSTER_VERIFY_ROOT="${MUSTER_VERIFY_ROOT:-$HOME/.cache/agent-scratch/muster-verify}"
+export MUSTER_VERIFY_EVIDENCE_ROOT="${MUSTER_VERIFY_EVIDENCE_ROOT:-$HOME/.cache/agent-scratch/muster-verify-evidence}"
+RUN=v-$(date +%s)-$$        # pick a unique run id; reuse it for every command of one verification
 ```
 
-Layout: scratch `/tmp/muster-verify/$RUN/` (deleted by cleanup), evidence `/tmp/muster-verify-evidence/$RUN/`
+Layout: scratch `$MUSTER_VERIFY_ROOT/$RUN/` (deleted by cleanup), evidence `$MUSTER_VERIFY_EVIDENCE_ROOT/$RUN/`
 (never deleted by the harness; do not delete it either). Override roots with `MUSTER_VERIFY_ROOT` /
 `MUSTER_VERIFY_EVIDENCE_ROOT`; use a prebuilt binary with `MUSTER_BIN=/path/to/muster`. Different run ids
 are fully independent (UI uses port 0), so parallel runs are safe.
 
 ## Launch
 
+On a Linux test host with Bash, Python 3, Git, Rust, jq and lsof or ss, run the whole
+approval and revocation check from the repository root with one command. It owns its
+session, checks health, saves evidence and cleans up even on failure.
+
 ```bash
-$H launch $RUN
-# READY run=<id> pid=<pid> port=<port> muster 0.1.0 scratch=... evidence=...
+timeout -k 30s 600s .claude/skills/verify-muster/harness/verify-access
 ```
 
-`launch` does: `cargo build` (needs cargo; `source ~/.cargo/env`) unless `MUSTER_BIN` is set, makes an empty
-sandbox (`HOME` and `XDG_{CONFIG,STATE,DATA,CACHE}_HOME` under scratch, `PATH=<scratch>/bin:$PATH`, every
-`MUSTER_*` var unset, stdin not a TTY), runs `muster --yes init`, starts `muster ui --no-open --port 0` in its
+For a manual journey, launch once per fresh run id. Use `doctor` before the first
+action and after a failed action. Never run builds or tests on a VPS marked
+`/etc/pruebas-solo-en-omarchy`.
+
+```bash
+$H launch $RUN
+# READY run=<id> pid=<pid> port=<port> muster 0.2.0 scratch=... evidence=...
+```
+
+`launch` does: `cargo build --locked --bin muster` (needs cargo; `source ~/.cargo/env`) unless `MUSTER_BIN` is set, makes an empty
+sandbox (`HOME` and `XDG_{CONFIG,STATE,DATA,CACHE}_HOME` under scratch, `PATH=<scratch>/bin:$PATH`, inherited
+`MUSTER_*` variables cleared, adapter definition downloads disabled, stdin not a TTY), runs `muster --yes init`, starts `muster ui --no-open --port 0` in its
 own session, records `ui.pid`/`ui.port` and a `meta.json`, exchanges the one-time token for the session cookie
 (`cookie` file), and only prints READY after `GET /api/status` returns `ok:true`. Port-open alone is not
 readiness. Nothing needs a git identity or age key.
@@ -74,22 +88,15 @@ $H api $RUN GET secrets
 $H api $RUN POST secret/add '{"path":"verify/api","value":"verify-dummy-123","confirm":true}'
 $H api $RUN POST secret/rotate '{"path":"verify/api","value":"verify-dummy-456","confirm":true}'
 $H api $RUN POST skills/check '{}'
-echo '{"name":"verify/api","confirm":true}' | $H api $RUN POST secret/reveal -   # body from stdin or @file
+echo '{"name":"verify/api","confirm":true}' | $H api $RUN POST secret/reveal - >/dev/null   # body from stdin or @file
 ```
 
 Exit 0 on 2xx. The helper handles the session cookie and `Host` header. Rules: POST bodies are JSON, at most
 64KB; `confirm:true` stands for `--yes` and mutating routes without it answer 400; `dry_run:true` stands for
 `--dry-run`. Every response carries `cli`, the equivalent CLI command, which is a good cross-check.
-Routes (prefix `/api/`): GET `status why effective machines members groups profiles providers profile
-secrets secret/requests secret/leases plan proposals mcp-servers schedule doctor skills usage`;
-POST `doctor sync rollback approve revoke machine/assign machine/rm member/{add,approve,reject,role,profile,rm}
-group/{create,grant,revoke} secret/{add,rotate,rm,reveal,approve,deny,revoke} proposal/{create,accept}
-skills/{check,add,update,rm} schedule/{enable,disable} provider/{add,rm,use} mcp-server/{add,rm}
-profile/{set,rm} enable disable`. Secret add/rotate bodies: `{path|(group,name), value, confirm}`; reveal:
-`{name, confirm}`. Mutating routes need `confirm:true`; `enable`/`disable` take `{item:"kind:name[@adapter]"}`.
-Authoritative list: `ROUTES` in `src/web/mod.rs`; reference client: `tests/test_ui.rs`.
-Raw curl, if you must: `GET /?token=<T>` once, read `Set-Cookie: muster_session=...`, then send
-`Cookie:` and `Host: 127.0.0.1:<port>` on every call.
+Use paths relative to `/api/`. The current routes are in `src/web/mod.rs::ROUTES`.
+The feature files give the bodies and selectors. Use `tests/test_ui.rs` for other routes.
+Only exercise synthetic data. Do not issue real credentials or capture login responses.
 
 ### Browser (headless Chrome, real panel)
 
@@ -112,12 +119,12 @@ actually look at it. Handles for `--eval`: `#nav` tabs, `#title`, `#actions`, `#
 ```bash
 $H tree $RUN before          # sha256/size of every config+state file, saved as evidence (.git excluded)
 $H tree $RUN after           # diff the two to prove which files changed
-$H leakcheck $RUN verify-dummy-123    # exit 1 if the string appears in any sandbox file
+$H leakcheck $RUN verify-dummy-123    # exit 1 if the string appears in a config, state or evidence file
 ```
 
-Sandbox paths: config `/tmp/muster-verify/$RUN/home/.config/muster` (muster.toml, vault/<group>.age +
+Sandbox paths: config `$MUSTER_VERIFY_ROOT/$RUN/home/.config/muster` (muster.toml, vault/<group>.age +
 .meta.json, skills.lock, skills/, proposals/); state `.../home/.local/state/muster` (identity.txt,
-history.jsonl, generations/, sync.lock, sync-status.json); cache `.../home/.cache/muster/skills-status.json`.
+history.jsonl, generations/, sync.lock, sync-status.json); skill status `.../home/.local/state/muster/skills-status.json`.
 
 ## Evidence
 
@@ -129,7 +136,7 @@ A claim counts only with all of these:
 3. Side effects observed, not assumed: e.g. `vault/<group>.age` bytes changed, a `history.jsonl` line with the
    right `action` and `subject`, `sync-status.json` written.
 4. Plaintext never leaks: `$H leakcheck` clean for any secret value used (history, responses, vault, evidence).
-   Only `secret/reveal` may return a value, and it must leave a `secret.reveal` history line.
+   Only explicit reveal operations may return a value, and it must leave a `secret.reveal` history line.
 5. Dry-run claims verified by observation: run `$H tree` before and after a `--dry-run` and show nothing
    changed; do not trust the flag name (e.g. `schedule enable --dry-run` still writes nothing but prints files).
 6. Negative case when cheap (missing `confirm` gives 400; bad input gives exit 2).
@@ -143,10 +150,10 @@ skipped or that failed is reported as such, never softened.
 ```bash
 $H cleanup $RUN               # stops ONLY pids recorded in our pidfiles, checks port closed, removes scratch
 $H cleanup $RUN --keep-scratch   # when you still need to inspect files
-ls /tmp/muster-verify-evidence/$RUN                # evidence must still be there
+ls "$MUSTER_VERIFY_EVIDENCE_ROOT/$RUN"                # evidence must still be there
 ```
 
-It refuses to signal a pid that is no longer our `muster ui` (pid reuse), sends SIGINT, then SIGKILL, and never
+It refuses to signal a pid that is no longer our `muster ui` (pid reuse), sends SIGINT, then SIGTERM, and never
 touches evidence or any process it did not start. Run cleanup after every attempt, including failed ones.
 Also remove any extra scratch you made yourself (e.g. a local upstream git repo).
 
@@ -154,13 +161,14 @@ Also remove any extra scratch you made yourself (e.g. a local upstream git repo)
 
 | Invocation | Purpose |
 |---|---|
+| `"$(dirname "$H")/verify-access"` | exercise signed policy, human approval, MCP reveal, revoke and deny |
 | `$H launch RUN` | build, sandbox, init, start UI, log in, print READY |
 | `$H doctor RUN` | read-only health check |
 | `$H cli RUN [--stdin TXT\|-] -- ARGS` | run the CLI in the sandbox |
 | `$H api RUN GET\|POST PATH [JSON\|@file\|-]` | call the web API |
 | `$H screenshot RUN VIEW OUT.png [--eval JS]` | headless Chrome screenshot of a panel view |
 | `$H tree RUN [label]` | hash sandbox files into evidence |
-| `$H leakcheck RUN NEEDLE` | assert a string is absent from sandbox files |
+| `$H leakcheck RUN NEEDLE` | assert a string is absent from config, state and evidence files, excluding Git metadata |
 | `$H mcp RUN initialize\|tools-list\|tools-call NAME [JSON]` | one JSON-RPC 2.0 message to `muster mcp` over stdio (tool envelope; exit 1 on JSON-RPC error). stdout prints the REAL reply — a successful `secret_reveal` shows the value; the evidence file gets the redacted form and never holds plaintext (failed reveals keep their diagnostics in evidence) |
 | `$H cleanup RUN [--keep-scratch]` | stop our processes, remove scratch, keep evidence |
 

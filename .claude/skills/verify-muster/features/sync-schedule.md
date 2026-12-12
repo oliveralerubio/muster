@@ -16,12 +16,12 @@ Dashboard shows last sync and drift; CLI `muster sync`, `muster schedule enable 
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
+$H launch $RUN && $H doctor $RUN
 $H tree $RUN before
 $H cli $RUN -- --format json sync --dry-run 2>/dev/null | jq -c '.result|{dry_run,applied,changes}'
 $H tree $RUN after-dry                      # identical to before => dry-run really wrote nothing
 $H cli $RUN -- --yes sync
-cat /tmp/muster-verify/$RUN/home/.local/state/muster/sync-status.json
+cat $MUSTER_VERIFY_ROOT/$RUN/home/.local/state/muster/sync-status.json
 $H api $RUN GET status                      # result.sync.result == "ok"
 $H cli $RUN -- schedule status
 $H cli $RUN -- --dry-run schedule enable --interval 30 --backend systemd   # prints the unit paths it WOULD write
@@ -29,7 +29,7 @@ $H cli $RUN -- --yes schedule enable --interval 30 --backend manual        # wri
 $H tree $RUN after-schedule
 ```
 
-Observable end state: `sync-status.json` = `{"ts":...,"result":"ok","applied":...}`, `sync.lock` exists,
+Observable end state: `sync-status.json` = `{"ts":...,"result":"ok","applied":...}`,
 `GET /api/status` `result.sync` matches it, `generations/` gained an entry on the first applying sync;
 `--dry-run` leaves the file tree byte-identical; schedule paths printed are under the sandbox
 `home/.config/systemd/user/`.

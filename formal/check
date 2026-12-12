@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Quick gate for signed enrollment. --all also checks Rust bounds and the wasm trace.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case ${1:-} in
+    ""|--all) ;;
+    *) echo "usage: formal/check [--all]" >&2; exit 2 ;;
+esac
+cache=${XDG_CACHE_HOME:-$HOME/.cache}
+mkdir -p "$cache/agent-scratch" "$cache/muster-tla"
+work=$(mktemp -d "$cache/agent-scratch/muster-formal.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+export TLA_JAR=${TLA_JAR:-$cache/muster-tla/tla2tools-1.8.0.jar}
+sha=60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f
+verify_jar() {
+    printf '%s  %s\n' "$sha" "$1" | sha256sum -c -
+}
+if [[ ! -f $TLA_JAR ]]; then
+    curl -fsSL --retry 3 -o "$work/tlc.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+    verify_jar "$work/tlc.jar"
+    mv "$work/tlc.jar" "$TLA_JAR"
+fi
+verify_jar "$TLA_JAR"
+TLA_JAR=$(realpath "$TLA_JAR")
+cp formal/team_revocation.{tla,cfg} "$work/"
+(
+    cd "$work"
+    timeout -k 30s 90s "${JAVA:-java}" -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
+        -workers 1 -config team_revocation.cfg team_revocation.tla
+)
+timeout -k 30s 600s cargo test --locked --test integration \
+    test_fleet_state::signed_quorum_counts_distinct_current_admins -- --exact | tee "$work/test.log"
+grep -q "1 passed" "$work/test.log"
+if [[ ${1:-} == --all ]]; then
+    cargo kani --version | grep -F '0.68.0' || { echo 'Use kani-verifier 0.68.0' >&2; exit 1; }
+    RUSTFLAGS=${RUSTFLAGS:--Cdebuginfo=0} timeout -k 30s 900s cargo kani --lib
+    TMPDIR="$work" MUSTER_WASM_WORK="$work/wasm" timeout -k 30s 900s bash tests/wasm/run.sh
+fi

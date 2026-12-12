@@ -1,15 +1,21 @@
 # Security verification
 
-Layered checks for the hardening done in commit 302c590. Each layer catches a
-different class of bug.
+Run `formal/check` to explore signed enrollment and revocation with TLC and check
+400 ordered approval lists against the Rust implementation. CI also runs
+`.claude/skills/verify-muster/harness/verify-access` against a disposable local
+fleet. It verifies the signed policy, human approval, audited use and revocation.
+
+For setup, coverage and counterexamples see the
+[formal verification skill](../../.claude/skills/verify-fleet-security/SKILL.md)
+and the [live journeys](../../.claude/skills/verify-muster/features/README.md).
 
 | Layer | Tool | Where | What it covers |
 | --- | --- | --- | --- |
 | Property tests | `proptest` | `tests/test_security_properties.rs` | `is_valid_name`, `validate_bws_project`, `client_agent`, `approval_identity`, `write_atomic` (manifest + vault), recorded approvers; engine symlink checks live in `src/engine/mod.rs` tests |
 | Fuzzing | `cargo-fuzz` (libFuzzer) | `fuzz/` | skill names, bws project IDs, `Manifest` and `SkillsLock` TOML parsing |
-| Bounded model checking | Kani | `src/verification.rs` | no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
+| Bounded model checking | Kani | `src/verification.rs` | quorum threshold for all native counts and positive requirements, no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
 | Signed fleet state | integration tests | `tests/test_fleet_state.rs`, `src/fleet_state.rs` tests | canonical JSON stability, signature and epoch chain, anti-rollback, deleted state, forged ciphertext, TOFU pin and `--expect-signer`, legacy migration, hand-edit refusal, signed approvals ([ADR 0005](../adr/0005-signed-fleet-state.md)) |
-| Protocol model | TLA+ / TLC | `formal/` | revoked machines never read the vault nor approve; quorum counts active admins only |
+| Protocol model | TLA+ / TLC | `formal/` | revoked recipients leave the shared group, pending votes expire on signed changes and admission needs two distinct active admins |
 | WebAssembly fidelity | Node + TLC | `tests/wasm/` | the wasm build (`crates/muster-wasm`) writes the same adapter files byte for byte as the native CLI; vaults encrypted by one decrypt in the other; the demo's revocation states are a trace of `formal/team_revocation.tla` (`formal/team_revocation_trace.tla`) |
 
 ## Run
@@ -23,11 +29,8 @@ cargo +nightly fuzz list
 cargo +nightly fuzz run fuzz_skill_name
 scripts/fuzz_smoke.sh 200      # quick compile-and-run check of every target
 
-# Kani (`cargo install --locked kani-verifier && cargo kani setup`)
-cargo kani
-
-# TLA+ (tla2tools.jar)
-cd formal && tlc team_revocation.tla -config team_revocation.cfg
+# TLC 1.8.0, signatures, Kani 0.68.0 and the WebAssembly trace
+formal/check --all
 
 # WebAssembly vs native (wasm-pack, node, Java; downloads tla2tools.jar once)
 tests/wasm/run.sh
@@ -38,8 +41,8 @@ tests/wasm/size.sh             # .wasm size per build profile (needs wasm-opt, b
 
 - `validate_bws_project` rejects a leading `-`, whitespace, control characters
   and IDs longer than 64 bytes.
-- `client_agent` is exact-match but case-insensitive (`Claude` == `claude`);
-  prefixes, suffixes and substrings never match.
+- `client_agent` normalizes case, spaces and underscores before matching known
+  adapters and aliases. Pi also uses per-server `pi-mcp-<server>` names.
 - `approval_identity` lowercases the SHA-256, so hex case does not change the
   approval; agent, version, URL and digest each do.
 - The TLA+ model abstracts crypto: re-encryption is the atomic update of

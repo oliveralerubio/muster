@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# An isolated human approval, audited use and revocation of a synthetic secret.
+set -euo pipefail
+umask 077
+H="$(dirname "$0")/muster-harness"
+run="access-$(date +%s)-$$"
+scratch="${MUSTER_VERIFY_ROOT:-$HOME/.cache/agent-scratch/muster-verify}/$run"
+evidence="${MUSTER_VERIFY_EVIDENCE_ROOT:-$HOME/.cache/agent-scratch/muster-verify-evidence}/$run"
+ref=native://verify/api
+marker=verify-dummy-$run
+
+api() {
+    "$H" api "$run" "$@" | tail -n +2 | jq -e 'select(.ok == true) | .result'
+}
+
+reveal() {
+    "$H" mcp "$run" tools-call secret_reveal "{\"reference\":\"$ref\"}"
+}
+
+require_approval() {
+    local reply
+    if reply=$(reveal); then
+        echo 'Expected reveal to require human approval' >&2
+        exit 1
+    fi
+    jq -e '.result.content[0].text | fromjson |
+        .ok == false and any(.diagnostics[]; .code == "secret_approval_required")' <<<"$reply" >/dev/null
+    "$H" doctor "$run"
+}
+
+test ! -e "$scratch" && test ! -e "$evidence" || exit 1
+trap '"$H" cleanup "$run" || exit 1' EXIT
+"$H" launch "$run"
+"$H" doctor "$run"
+printf %s "$marker" | "$H" cli "$run" --stdin - -- --yes secret add verify/api --value-stdin --allow claude
+manifest="$scratch/home/.config/muster/muster.toml"
+python3 - "$manifest" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+for old, new in [('approval = "none"', 'approval = "each"'),
+                 ('[mcp_server]', '[mcp_server]\nreveal = ["native://verify/api"]')]:
+    if text.count(old) != 1:
+        sys.exit("Expected a fresh manifest with one secret and one MCP section")
+    text = text.replace(old, new)
+path.write_text(text)
+PY
+"$H" cli "$run" -- --yes trust resign
+"$H" cli "$run" -- --format json trust show | jq -e '.result |
+    .status == "verified" and .fleet_state.signature_valid and .fleet_state.governance_match
+    and .trust_pin.epoch == .fleet_state.epoch' >/dev/null
+
+request_id() {
+    api GET secret/requests | jq -er --arg ref "$ref" 'select(length == 1) | .[0] |
+        select(.reference == $ref and .agent == "claude" and .source == "mcp") | .id'
+}
+
+require_approval
+request=$(request_id)
+api POST secret/approve "{\"id\":\"$request\",\"ttl\":\"15m\",\"confirm\":true}" >/dev/null
+lease=$(api GET secret/leases | jq -er --arg ref "$ref" 'select(length == 1) | .[0] |
+    select(.reference == $ref and .agent == "claude" and .expires_at > .granted_at) | .id')
+reveal | jq -e --arg marker "$marker" '.result.content[0].text | fromjson |
+    .ok == true and .result == $marker' >/dev/null
+api POST secret/revoke "{\"id\":\"$lease\",\"confirm\":true}" >/dev/null
+api GET secret/leases | jq -e 'length == 0' >/dev/null
+require_approval
+next=$(request_id)
+test "$next" != "$request"
+api POST secret/deny "{\"id\":\"$next\",\"confirm\":true}" >/dev/null
+api GET secret/requests | jq -e 'length == 0' >/dev/null
+jq -es '[.[].action | select(startswith("secret."))] ==
+    ["secret.add","secret.request","secret.approve","secret.reveal","secret.revoke","secret.request","secret.deny"]' \
+    "$scratch/home/.local/state/muster/history.jsonl" >/dev/null
+api GET history >/dev/null
+"$H" leakcheck "$run" "$marker" | tee "$evidence/leakcheck.txt"
+"$H" cleanup "$run"
+trap - EXIT
+test ! -e "$scratch" && test -s "$evidence/leakcheck.txt" || exit 1
+echo "PASS approval, reveal, revocation and audit. Evidence in $evidence"

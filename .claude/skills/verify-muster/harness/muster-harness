@@ -12,8 +12,8 @@ Python 3 standard library only. Subcommands (run `muster-harness -h`):
   screenshot <run-id> VIEW OUT.png [--eval JS]   headless Chrome shot of a panel view
   cleanup <run-id> [--keep-scratch]       stop ONLY our UI process, remove scratch (never evidence)
 
-Layout: scratch /tmp/muster-verify/<id>/ (deleted by cleanup),
-        evidence /tmp/muster-verify-evidence/<id>/ (never deleted by this tool).
+Layout: scratch ~/.cache/agent-scratch/muster-verify/<id>/ (deleted by cleanup),
+        evidence ~/.cache/agent-scratch/muster-verify-evidence/<id>/ (never deleted by this tool).
 Override roots with MUSTER_VERIFY_ROOT / MUSTER_VERIFY_EVIDENCE_ROOT, binary with MUSTER_BIN.
 """
 import base64
@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -32,8 +33,8 @@ import urllib.parse
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-SCRATCH_ROOT = Path(os.environ.get("MUSTER_VERIFY_ROOT", "/tmp/muster-verify"))
-EVIDENCE_ROOT = Path(os.environ.get("MUSTER_VERIFY_EVIDENCE_ROOT", "/tmp/muster-verify-evidence"))
+SCRATCH_ROOT = Path(os.environ.get("MUSTER_VERIFY_ROOT", "~/.cache/agent-scratch/muster-verify")).expanduser()
+EVIDENCE_ROOT = Path(os.environ.get("MUSTER_VERIFY_EVIDENCE_ROOT", "~/.cache/agent-scratch/muster-verify-evidence")).expanduser()
 REDACT_KEYS = {"value", "plaintext", "secret", "password"}
 
 
@@ -84,6 +85,7 @@ class Run:
     def env(self):
         e = {k: v for k, v in os.environ.items() if not k.startswith("MUSTER_")}
         e.update({
+            "MUSTER_ADAPTER_DEFINITIONS_UPDATE": "off",
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_STATE_HOME": str(self.home / ".local/state"),
@@ -133,7 +135,7 @@ def build(root):
         if not shutil.which("cargo", path=env["PATH"]):
             die("cargo not found (try: source ~/.cargo/env)")
     print("building (cargo build)...", flush=True)
-    r = subprocess.run(["cargo", "build", "--quiet"], cwd=root, env=env)
+    r = subprocess.run(["cargo", "build", "--locked", "--quiet", "--bin", "muster"], cwd=root, env=env)
     if r.returncode != 0:
         die("cargo build failed")
 
@@ -175,31 +177,28 @@ def api_status_ok(port, cookie):
         return False
 
 
-def start_ui(run, muster_bin, logname):
-    """Start `muster ui` in its own session; return (pid, port, token)."""
-    log = run.scratch / logname
-    with open(log, "wb") as out:
-        proc = subprocess.Popen(
-            [str(muster_bin), "--format", "json", "ui", "--no-open", "--port", "0"],
-            env=run.env(), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-            start_new_session=True)
-    deadline = time.time() + 20
-    info = None
-    while time.time() < deadline:
-        line = log.read_text().splitlines()[:1]
-        if line:
-            try:
-                info = json.loads(line[0])
-                break
-            except ValueError:
-                pass
-        if proc.poll() is not None:
-            die(f"muster ui exited early: {log.read_text()[:500]}")
-        time.sleep(0.1)
-    if not info:
-        proc.kill()
-        die("muster ui printed no URL within 20s")
-    return proc.pid, info["port"], info["token"]
+def start_ui(run, muster_bin):
+    proc = subprocess.Popen(
+        [str(muster_bin), "--format", "json", "ui", "--no-open", "--port", "0"],
+        env=run.env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        with proc.stdout as stream:
+            if not select.select([stream], [], [], 20)[0]:
+                die("muster ui printed no URL within 20s")
+            line = stream.readline()
+            if not line:
+                die("muster ui exited before announcing its URL")
+            envelope = json.loads(line)
+            info = envelope.get("result")
+            if not envelope.get("ok") or not isinstance(info, dict) or not (
+                    info.get("port") and info.get("token") and not info.get("handoff")):
+                die("expected a new UI with a port and a one-time login")
+            return proc.pid, info["port"], info["token"]
+    except BaseException:
+        proc.terminate()
+        proc.wait(timeout=10)
+        raise
 
 
 def port_open(port):
@@ -268,7 +267,7 @@ def read_pid_file(path):
 
 
 def stop_pid(pid, muster_bin, expected_start=None):
-    """SIGINT then SIGKILL, but ONLY if the pid is verifiably the process we
+    """SIGINT then SIGTERM, but ONLY if the pid is verifiably the process we
     launched: the exact executable must be MUSTER_BIN and, when known, the
     recorded start time must match (so a recycled pid is never killed)."""
     if not pid_alive(pid):
@@ -290,9 +289,14 @@ def stop_pid(pid, muster_bin, expected_start=None):
         if not pid_alive(pid) or "<defunct>" in ps_command(pid):
             return "stopped"
         time.sleep(0.1)
-    os.kill(pid, signal.SIGKILL)
-    time.sleep(0.3)
-    return "killed"
+    if pid_exe(pid) != bin_path or (expected_start is not None and pid_start_time(pid) != expected_start):
+        return "refused (process identity changed)"
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        if not pid_alive(pid) or "<defunct>" in ps_command(pid):
+            return "stopped"
+        time.sleep(0.1)
+    return "still running"
 
 
 # ---------------------------------------------------------------- commands
@@ -307,34 +311,38 @@ def cmd_launch(a):
         build(root)
     if not muster_bin.exists():
         die(f"binary not found: {muster_bin}")
+    run.scratch.mkdir(mode=0o700, parents=True)
     for sub in (".config", ".local/state", ".local/share", ".cache"):
         (run.home / sub).mkdir(parents=True, exist_ok=True)
     run.bin_dir.mkdir(parents=True, exist_ok=True)
-    run.evidence.mkdir(parents=True, exist_ok=True)
+    run.evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
     r = subprocess.run([str(muster_bin), "--yes", "init"], env=run.env(),
                        stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if r.returncode != 0:
         shutil.rmtree(run.scratch, ignore_errors=True)
         die(f"muster init failed ({r.returncode}): {r.stderr.strip()[:500]}")
-    pid, port, token = start_ui(run, muster_bin, "ui.log")
-    meta = {"run_id": run.id, "pid": pid, "port": port, "bin": str(muster_bin),
-            "pid_start": pid_start_time(pid),
-            # Per-process identity so cleanup never mixes the main UI's start
-            # time with the screenshot UI's pid (they are different processes).
-            "processes": {"ui": process_identity(pid, muster_bin)},
-            "repo_root": str(root), "head": git_head(root), "started": time.time()}
-    (run.scratch / "ui.pid").write_text(str(pid))
-    (run.scratch / "ui.port").write_text(str(port))
-    run.meta_file.write_text(json.dumps(meta))
-    cookie = exchange_token(port, token)
-    (run.scratch / "cookie").write_text(cookie)
-    os.chmod(run.scratch / "cookie", 0o600)
-    if not api_status_ok(port, cookie):
+    pid, port, token = start_ui(run, muster_bin)
+    try:
+        meta = {"run_id": run.id, "pid": pid, "port": port, "bin": str(muster_bin),
+                "pid_start": pid_start_time(pid),
+                # Per-process identity so cleanup never mixes the main UI's start
+                # time with the screenshot UI's pid (they are different processes).
+                "processes": {"ui": process_identity(pid, muster_bin)},
+                "repo_root": str(root), "head": git_head(root), "started": time.time()}
+        (run.scratch / "ui.pid").write_text(str(pid))
+        (run.scratch / "ui.port").write_text(str(port))
+        run.meta_file.write_text(json.dumps(meta))
+        cookie = exchange_token(port, token)
+        (run.scratch / "cookie").write_text(cookie)
+        os.chmod(run.scratch / "cookie", 0o600)
+        if not api_status_ok(port, cookie):
+            die("UI is listening but GET /api/status did not return ok:true")
+        ver = subprocess.run([str(muster_bin), "--version"], capture_output=True, text=True).stdout.strip()
+        (run.evidence / "launch.json").write_text(json.dumps({**meta, "version": ver}, indent=2))
+        print(f"READY run={run.id} pid={pid} port={port} {ver} scratch={run.scratch} evidence={run.evidence}")
+    except BaseException:
         stop_pid(pid, muster_bin)
-        die("UI is listening but GET /api/status did not return ok:true")
-    ver = subprocess.run([str(muster_bin), "--version"], capture_output=True, text=True).stdout.strip()
-    (run.evidence / "launch.json").write_text(json.dumps({**meta, "version": ver}, indent=2))
-    print(f"READY run={run.id} pid={pid} port={port} {ver} scratch={run.scratch} evidence={run.evidence}")
+        raise
 
 
 def load_live(run):
@@ -476,10 +484,12 @@ def cmd_leakcheck(a):
     for p in sandbox_files(run):
         if needle in p.read_bytes():
             hits.append(str(p.relative_to(run.home)))
-    ev_dir = run.evidence
-    ev_dir.mkdir(parents=True, exist_ok=True)
+    files = [p for p in run.evidence.rglob("*") if p.is_file()]
+    for p in files:
+        if needle in p.read_bytes():
+            hits.append(f"evidence/{p.relative_to(run.evidence)}")
     print("LEAK in: " + ", ".join(hits) if hits else
-          f"CLEAN: needle absent from {sum(1 for _ in sandbox_files(run))} config/state files")
+          f"CLEAN: needle absent from {sum(1 for _ in sandbox_files(run))} config/state files and {len(files)} evidence files")
     sys.exit(1 if hits else 0)
 
 
@@ -577,10 +587,10 @@ def cmd_screenshot(a):
     meta = run.meta()
     out = Path(a.out)
     if not out.is_absolute():
-        run.evidence.mkdir(parents=True, exist_ok=True)
+        run.evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
         out = run.evidence / out
     out.parent.mkdir(parents=True, exist_ok=True)
-    pid, port, token = start_ui(run, Path(meta["bin"]), f"ui-shot-{int(time.time())}.log")
+    pid, port, token = start_ui(run, Path(meta["bin"]))
     (run.scratch / "ui-shot.pid").write_text(json.dumps(
         process_identity(pid, Path(meta["bin"]))))
     profile = run.scratch / f"chrome-{int(time.time())}"
@@ -633,13 +643,10 @@ def cmd_screenshot(a):
         out.with_suffix(".txt").write_text(f"view={a.view}\ntitle={title}\n--- #view innerText\n{text}\n")
         print(f"SHOT {out} ({out.stat().st_size} bytes) title={title!r} text={out.with_suffix('.txt')}")
     finally:
+        stop_pid(pid, Path(meta["bin"]))
         if chrome:
             chrome.terminate()
-            try:
-                chrome.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                chrome.kill()
-        stop_pid(pid, Path(meta["bin"]))
+            chrome.wait(timeout=10)
         shutil.rmtree(profile, ignore_errors=True)
         try:
             (run.scratch / "ui-shot.pid").unlink()
@@ -654,12 +661,12 @@ def cmd_mcp(a):
     meta = run.meta()
     init = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize",
                        "params": {"protocolVersion": "2025-06-18",
-                                  "clientInfo": {"name": "claude-code (muster-harness)"}}})
+                                  "clientInfo": {"name": "claude-code"}}})
     msg_id = 1
     if a.action == "initialize":
         body = {"method": "initialize",
                 "params": {"protocolVersion": "2025-06-18",
-                           "clientInfo": {"name": "claude-code (muster-harness)"}}}
+                           "clientInfo": {"name": "claude-code"}}}
     elif a.action == "tools-list":
         body = {"method": "tools/list", "params": {}}
     elif a.action == "tools-call":
@@ -701,29 +708,16 @@ def cmd_mcp(a):
               or "error" in reply
               or (isinstance(result, dict) and result.get("isError") is True)
               or (isinstance(envelope, dict) and envelope.get("ok") is False))
-    # stdout always shows the real reply (so the calling agent can see the
-    # revealed dummy value and secret_approval_required diagnostics); the
-    # evidence file gets the redacted form. In redaction only the secret VALUE
-    # payload of a SUCCESSFUL secret_reveal is withheld: error diagnostics
-    # (code, message, hint, request id) stay in evidence so the lease flow can
-    # be followed. Evidence NEVER holds reveal plaintext.
+    shown = json.dumps(reply, indent=2) if reply else "<no structured reply>"
+    ev_shown = shown
+    env_summary = json.dumps(envelope, indent=2) if envelope is not None else None
     if a.action == "tools-call" and a.name == "secret_reveal":
-        revealed_ok = envelope is not None and envelope.get("ok") is True
-        if revealed_ok:
-            ev_shown = json.dumps({**redact(reply),
-                                   "result": "<withheld: secret_reveal value>"},
-                                  indent=2) if reply else r.stdout
-        else:
-            # A failed reveal carries only diagnostics (code, message, hint,
-            # request id) — keep them whole in evidence.
-            ev_shown = json.dumps(reply, indent=2) if reply else r.stdout
-        ev_envelope = ("<withheld: secret_reveal value>" if revealed_ok else
-                       (json.dumps(envelope, indent=2) if envelope is not None else None))
-    else:
-        ev_shown = json.dumps(reply, indent=2) if reply else r.stdout
-        ev_envelope = json.dumps(envelope, indent=2) if envelope is not None else None
-    shown = json.dumps(reply, indent=2) if reply else r.stdout
-    env_summary = ev_envelope
+        # Retain only the diagnostics of a rejected request. An unknown reply
+        # format must never cause the raw response to reach the evidence.
+        ev_shown = "<withheld: secret_reveal response>"
+        env_summary = None
+        if isinstance(envelope, dict) and envelope.get("ok") is False:
+            env_summary = json.dumps(redact(envelope.get("diagnostics", [])), indent=2)
     ev = (f"stdin: {msg}\nexit={r.returncode}\n--- response\n{ev_shown}\n"
           + (f"--- tool envelope\n{env_summary}\n" if env_summary is not None else "")
           + f"--- outcome\n{'FAIL' if failed else 'PASS'}\n"
@@ -765,7 +759,7 @@ def cmd_cleanup(a):
     for pid, start, bin_path, name in pids:
         outcome = stop_pid(pid, bin_path, start)
         print(f"pid {pid} ({name}): {outcome}")
-        if pid_alive(pid) and outcome not in ("stopped", "killed", "already-gone"):
+        if pid_alive(pid) and outcome not in ("stopped", "already-gone"):
             stuck.append((pid, outcome))
     port = meta.get("port")
     if port:

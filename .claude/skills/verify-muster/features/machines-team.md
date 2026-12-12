@@ -22,23 +22,22 @@ and action buttons for pending members) and groups. CLI equivalents: `muster mac
 ## Driving it with muster-harness
 
 ```bash
-$H launch $RUN
-# 1. Pending machine enrollment
-M_KEY=$(HOME=$(mktemp -d) ./target/debug/muster --yes init 2>/dev/null | jq -r .machine.recipient)
-mkdir -p /tmp/muster-verify/$RUN/home/.config/muster/enroll
-cat << TOML > /tmp/muster-verify/$RUN/home/.config/muster/enroll/box-a.toml
-name = "box-a"
-recipient = "$M_KEY"
-platform = "linux-x86_64"
-muster_version = "0.1.0"
-agents = ["claude"]
-created_at = "2026-10-15T12:00:00Z"
-TOML
+$H launch $RUN && $H doctor $RUN
+# Use a separate machine identity and the same disposable local fleet repo.
+S="$MUSTER_VERIFY_ROOT/$RUN"
+mkdir "$S/box-a"
+BIN=$(jq -er .bin "$S/meta.json")
+fp=$($H cli $RUN -- --format json trust show | jq -er .result.fleet_state.signer_fingerprint)
+env -i HOME="$S/box-a" PATH="$PATH" "$BIN" --config "$S/home/.config/muster" \
+  --format json --yes --expect-signer "$fp" enroll --name box-a | jq -e .ok
 
 $H api $RUN GET machines                               # shows box-a in result.pending
 $H screenshot $RUN machines machines-pending.png
 $H api $RUN POST approve '{"name":"box-a","confirm":true}'
 $H api $RUN GET machines                               # box-a is now in result.machines (status active)
+
+$H api $RUN POST revoke '{"name":"box-a","confirm":true}'
+$H api $RUN GET machines                               # box-a has left the fleet
 
 # 2. Team members: add, approve, reject
 $H api $RUN POST member/add '{"name":"alice","confirm":true}'
@@ -50,7 +49,7 @@ $H api $RUN POST member/reject '{"name":"bob","confirm":true}'
 $H api $RUN GET members                                # alice is active; bob is removed
 ```
 
-Observable end state: `GET /api/machines` shows the approved machine under `machines` and pending is empty;
+Observable end state: `GET /api/machines` shows box-a after approval, then no box-a after revocation. Both leave the pending list empty.
 `GET /api/members` shows `alice` as `active` and `bob` is absent.
 
 ## Gotchas
