@@ -29,6 +29,7 @@ Index of documentation, references, guides, security notes, and architectural de
 ## Security
 
 - [Security verification](security/verification.md). Property tests, fuzzing, Kani proofs, and the TLA+ team-revocation model.
+- [Server isolation](security/server-isolation.md). Restrict a server, monitor access changes and respond to a lost machine.
 - [Network use and API key checks](security/network.md). Outbound network inventory, zero-telemetry guarantees, and opt-in `doctor --check-keys`.
 - [Session usage privacy](security/session-usage.md). Local transcript fields read and omitted by `muster usage`.
 

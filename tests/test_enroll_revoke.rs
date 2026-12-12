@@ -1051,3 +1051,178 @@ fn sync_pulls_again_when_another_machine_pushes_between_its_pull_and_push() {
         "{subjects}"
     );
 }
+
+#[test]
+fn isolate_migrates_roles_and_ciphertexts_together() {
+    let (alice, bob, _) = alice_and_bob();
+    add_secret(&alice, "private/key", "synthetic-private");
+    add_secret(&alice, "deploy/key", "synthetic-deploy");
+    let config = alice.config_dir();
+    let before = vault_digest(&config);
+    let mut args = vec![
+        "--format",
+        "json",
+        "machine",
+        "isolate",
+        "--allow",
+        "bob=deploy",
+        "--dry-run",
+    ];
+    let preview = assert_cli_success(&alice, &args);
+    assert_eq!(
+        preview["reencrypted_groups"],
+        serde_json::json!(["private"])
+    );
+    assert_eq!(before, vault_digest(&config));
+    assert!(bob_reads(&bob, &alice, "native://private/key"));
+    args.pop();
+    args.push("--yes");
+    let applied = assert_cli_success(&alice, &args);
+    assert_eq!(applied["explicit_readers"], true);
+    assert_eq!(applied["admin"], "alice");
+    assert!(bob_reads(&bob, &alice, "native://deploy/key"));
+    assert!(!bob_reads(&bob, &alice, "native://private/key"));
+    add_secret(&alice, "later/key", "synthetic-new");
+    assert!(!bob_reads(&bob, &alice, "native://later/key"));
+    let policy = std::fs::read(config.join("muster.toml")).unwrap();
+    for change in [
+        &["group", "grant", "private", "--reader", "bob"][..],
+        &["member", "role", "bob", "--role", "admin"][..],
+    ] {
+        let mut command = vec![
+            "--config",
+            config.to_str().unwrap(),
+            "--format",
+            "json",
+            "--yes",
+        ];
+        command.extend_from_slice(change);
+        let (out, envelope) = support::json(bob.run_isolated(&command));
+        assert!(!out.status.success());
+        assert!(
+            envelope.raw.to_string().contains("only team admins"),
+            "{}",
+            envelope.raw
+        );
+        assert_eq!(std::fs::read(config.join("muster.toml")).unwrap(), policy);
+    }
+}
+
+#[test]
+fn isolate_requires_unambiguous_access_and_supports_older_clients() {
+    let (alice, bob, _) = alice_and_bob();
+    add_secret(&alice, "private/key", "synthetic-private");
+    let before = vault_digest(&alice.config_dir());
+    for invalid in ["alice=private", "bob=missing", "unknown=private"] {
+        let out = alice
+            .run_isolated(&["machine", "isolate", "--allow", invalid, "--yes"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(before, vault_digest(&alice.config_dir()));
+    }
+    assert_cli_success(
+        &alice,
+        &[
+            "--format",
+            "json",
+            "machine",
+            "isolate",
+            "--allow",
+            "bob=-",
+            "--current-groups-only",
+            "--yes",
+        ],
+    );
+    assert!(!bob_reads(&bob, &alice, "native://private/key"));
+    let policy = std::fs::read_to_string(alice.config_dir().join("muster.toml")).unwrap();
+    assert!(!policy.contains("explicit_readers"));
+}
+
+#[test]
+fn revoked_machine_rotation_waits_for_publication_and_retries_on_sync() {
+    use std::os::unix::fs::PermissionsExt;
+    let (alice, bob, _) = alice_and_bob();
+    add_secret(&alice, "deploy/key", "synthetic-old");
+    let state = alice.path().join(".local/state/muster");
+    let policy = state.join("rotation.toml");
+    alice.fake_exe("fake-aws", r#"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        configure) echo disabled; exit 0 ;;
+        secretsmanager) shift; action=$1 ;;
+        --secret-id) shift; arn=$1 ;;
+        --client-request-token) shift; token=$1 ;;
+    esac
+    shift
+done
+echo "$action" >> aws.calls
+case "$action" in
+    describe-secret)
+        versions='{}'
+        if [ -f version ]; then
+            read -r current < version
+            versions="{\"$current\":[\"AWSCURRENT\"]}"
+        fi
+        printf '{"ARN":"%s","RotationEnabled":true,"VersionIdsToStages":%s}' "$arn" "$versions" ;;
+    rotate-secret)
+        echo "$token" > version
+        printf '{"ARN":"%s","VersionId":"%s"}' "$arn" "$token" ;;
+    get-secret-value)
+        read -r current < version
+        printf '{"ARN":"%s","VersionId":"%s","VersionStages":["AWSCURRENT"],"SecretString":"synthetic-new"}' "$arn" "$current" ;;
+    *) exit 2 ;;
+esac
+"#);
+    fs::write(&policy,format!("config_dir = {:?}\n[aws]\nexecutable = {:?}\n[secrets]\n\"native://deploy/key\" = \"arn:aws:secretsmanager:us-east-1:000000000000:secret:test-AbCd12\"\n",alice.config_dir(),alice.bin.join("fake-aws"))).unwrap();
+    fs::set_permissions(&policy, fs::Permissions::from_mode(0o600)).unwrap();
+    let calls = state.join("aws.calls");
+    let (remote_dir, remote) = bare_remote();
+    let config = alice.config_dir();
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .current_dir(&config)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success())
+    };
+    git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&["push", "-u", "origin", "HEAD"]);
+    assert_cli_success(
+        &alice,
+        &["--format", "json", "revoke", "bob", "--dry-run", "--yes"],
+    );
+    assert!(!calls.exists());
+    git(&[
+        "remote",
+        "set-url",
+        "origin",
+        remote_dir.path().join("absent").to_str().unwrap(),
+    ]);
+    let (out, env) = revoke(&alice, "bob");
+    assert!(out.status.success());
+    assert!(env.raw.to_string().contains("push_failed"));
+    assert!(!calls.exists());
+    assert!(!bob_reads(&bob, &alice, "native://deploy/key"));
+    git(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
+    let (out, env) = alice.run_json(&["--format", "json", "sync", "--push", "--yes"]);
+    assert!(
+        out.status.success() && env.raw.to_string().contains("rotation_status"),
+        "{}",
+        env.raw["diagnostics"]
+    );
+    assert!(!env.raw.to_string().contains("synthetic-new"));
+    let id = muster::identity::Identity::load(&state).unwrap();
+    let vault = muster::vault::Vault::open(&config).unwrap();
+    assert!(vault.get("deploy", "key", &id).unwrap().expose() == "synthetic-new");
+    assert_cli_success(&alice, &["--format", "json", "sync", "--push", "--yes"]);
+    assert_eq!(
+        fs::read_to_string(calls)
+            .unwrap()
+            .matches("rotate-secret")
+            .count(),
+        1
+    );
+}

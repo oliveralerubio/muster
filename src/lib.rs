@@ -60,8 +60,12 @@ pub mod receipts;
 pub mod registry;
 pub mod remedy;
 pub mod revocation_tx;
+#[cfg(feature = "native")]
+mod rotation;
 pub mod secret_leases;
 pub mod secrets;
+#[cfg(feature = "native")]
+mod security_alerts;
 pub mod signing;
 pub mod skills;
 pub mod team;

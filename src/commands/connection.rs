@@ -91,6 +91,13 @@ pub const ADD: CommandSpec = CommandSpec {
             positional: false,
         },
         ParamSpec {
+            name: "temporary",
+            about: "Require a provider lifetime of at most one hour and discard the refresh token",
+            kind: ParamKind::Bool,
+            required: false,
+            positional: false,
+        },
+        ParamSpec {
             name: "no-browser",
             about: "Print the authorization URL instead of opening the browser",
             kind: ParamKind::Bool,
@@ -304,6 +311,7 @@ pub(crate) struct Attempt {
     scopes: Vec<String>,
     allow: Vec<String>,
     approval: Option<SecretApproval>,
+    temporary: bool,
     timeout: Duration,
     retry: String,
 }
@@ -343,6 +351,9 @@ pub(crate) fn start(ctx: &Context, params: &Params) -> Result<Attempt, MusterErr
         .collect();
     if scopes.is_empty() {
         scopes = spec.default_scopes.clone();
+    }
+    if params.get_bool("temporary") {
+        scopes.retain(|scope| scope != "offline_access");
     }
     let timeout = params.get_int("timeout").unwrap_or(DEFAULT_TIMEOUT_SECS);
     if !(1..=3600).contains(&timeout) {
@@ -424,6 +435,7 @@ pub(crate) fn start(ctx: &Context, params: &Params) -> Result<Attempt, MusterErr
         scopes,
         allow,
         approval,
+        temporary: params.get_bool("temporary"),
         timeout: Duration::from_secs(timeout as u64),
         retry,
     })
@@ -451,13 +463,25 @@ impl Attempt {
             ))
             .with_diagnostic("oauth_exchange_failed", Some(self.retry.clone()))
         })?;
-        let record = TokenRecord::from_response(
+        let mut record = TokenRecord::from_response(
             &self.id,
             &self.service,
             tokens,
             &self.scopes,
             connections::now(),
         );
+        if self.temporary {
+            let lifetime = record
+                .expires_at
+                .map(|end| end.saturating_sub(record.issued_at));
+            if !matches!(lifetime, Some(1..=3600)) {
+                let _ = oauth::revoke(&self.spec, &self.app, &record);
+                return Err(MusterError::Security(
+                    "temporary connections require a provider-issued lifetime between 1 and 3600 seconds. No token was stored".into(),
+                ));
+            }
+            record.refresh_token = None;
+        }
         finish(
             ctx,
             &self.spec,
@@ -473,7 +497,9 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     if ctx.dry_run {
         let service = required(params, "service")?;
         connections::Catalog::load(&ctx.state_dir)?.require(service)?;
-        return Ok(json!({ "dry_run": true, "service": service }));
+        return Ok(
+            json!({ "dry_run": true, "service": service, "temporary": params.get_bool("temporary") }),
+        );
     }
     let attempt = start(ctx, params)?;
     let no_browser = params.get_bool("no-browser");

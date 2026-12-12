@@ -197,6 +197,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     crate::commands::machine::LIST,
     crate::commands::machine::ADD,
     crate::commands::machine::ASSIGN,
+    crate::commands::isolate::SPEC,
     crate::commands::machine::SYNC,
     crate::commands::machine::RM,
     crate::commands::secret::ADD,

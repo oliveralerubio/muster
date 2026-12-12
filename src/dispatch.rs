@@ -105,6 +105,8 @@ pub(crate) fn execute_with(
             } else {
                 Ok(None)
             };
+            #[cfg(feature = "native")]
+            let mut observer = None;
             let result = match lock {
                 // A scheduled sync yields to a running command instead of failing.
                 Err(err)
@@ -120,6 +122,13 @@ pub(crate) fn execute_with(
                 }
                 Err(e) => Err(e),
                 Ok(_held) => {
+                    #[cfg(feature = "native")]
+                    if _held.is_some()
+                        && spec.scope() == registry::CommandScope::Fleet
+                        && spec.name != "uninstall"
+                    {
+                        observer = crate::security_alerts::Observer::start(&mut ctx);
+                    }
                     let guard = if read_only_override {
                         Ok(())
                     } else {
@@ -133,12 +142,21 @@ pub(crate) fn execute_with(
                     let result = guard.and_then(|()| handler(&mut ctx));
                     // Unsigned leftovers of a failed change are undone
                     // before the lock is released.
-                    match crate::trust::settle(&mut ctx) {
+                    let result = match crate::trust::settle(&mut ctx) {
                         Ok(()) => result,
                         Err(e) => result.and(Err(e)),
+                    };
+                    #[cfg(feature = "native")]
+                    if let Some(observer) = &observer {
+                        observer.record(&mut ctx);
                     }
+                    result
                 }
             };
+            #[cfg(feature = "native")]
+            if let Some(observer) = observer {
+                observer.deliver(&mut ctx);
+            }
             (result, ctx.take_diagnostics(), ctx.failed())
         }
         Err(err) => (Err(err), Vec::new(), false),

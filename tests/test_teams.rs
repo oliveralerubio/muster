@@ -334,6 +334,66 @@ fn group_readers_control_decryption_with_real_age_identities() {
 }
 
 #[test]
+fn explicit_readers_grants_an_enrolled_server_only_its_declared_group() {
+    let owner = MusterEnv::new();
+    let server = MusterEnv::new();
+    init(&owner);
+    let config = owner.config_dir();
+    add_member(&owner, "runtime", "member");
+    let mut manifest = muster::manifest::Manifest::load(&config).unwrap();
+    manifest.explicit_readers = true;
+    manifest.save(&config).unwrap();
+    ok(&owner, &config, &["trust", "resign", "--yes"]);
+    ok(
+        &owner,
+        &config,
+        &["group", "create", "runtime", "--reader", "owner"],
+    );
+    ok(
+        &owner,
+        &config,
+        &["group", "grant", "runtime", "--reader", "runtime", "--yes"],
+    );
+    add_secret(&owner, &config, "runtime/token", "server-test-value");
+    add_secret(&owner, &config, "private/token", "private-test-value");
+    let private_ciphertext = std::fs::read(config.join("vault/private.age")).unwrap();
+
+    join(&owner, &server, "server", "runtime");
+
+    assert_eq!(
+        std::fs::read(config.join("vault/private.age")).unwrap(),
+        private_ciphertext
+    );
+    ok(
+        &server,
+        &config,
+        &["secret", "get", "native://runtime/token"],
+    );
+    denied(
+        &server,
+        &config,
+        &["secret", "get", "native://private/token"],
+    );
+    add_secret(&server, &config, "runtime/extra", "allowed-test-value");
+
+    let mut cmd = server.run(&[
+        "--format",
+        "json",
+        "--config",
+        config.to_str().unwrap(),
+        "secret",
+        "add",
+        "new-private/token",
+        "--value-stdin",
+    ]);
+    cmd.write_stdin("denied-test-value");
+    let (out, envelope) = support::json(cmd);
+    assert_eq!(out.status.code(), Some(5), "{}", envelope.raw);
+    assert!(envelope.raw.to_string().contains("undeclared secret group"));
+    assert!(!config.join("vault/new-private.age").exists());
+}
+
+#[test]
 fn revoking_member_revokes_all_associated_machines_and_lists_secrets_to_rotate() {
     let owner = MusterEnv::new();
     let laptop = MusterEnv::new();

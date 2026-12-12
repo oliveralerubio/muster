@@ -16,6 +16,7 @@ pub mod hub;
 pub mod import;
 pub mod init;
 pub mod invite;
+pub mod isolate;
 pub mod join;
 pub mod machine;
 pub mod mcp_server;

@@ -1179,3 +1179,23 @@ mod in_memory {
         );
     }
 }
+
+#[test]
+fn temporary_connection_never_renews_and_requires_provider_expiry() {
+    let s = Setup::new(true);
+    for expiry in [None, Some(3601)] {
+        s.fake.state().expires_in = expiry;
+        let connected = s.connect(&["--temporary"]);
+        assert!(!connected.ok());
+        assert!(connected.error().1.contains("3600"));
+        assert!(s.token_files().is_empty());
+    }
+    s.fake.state().expires_in = Some(1);
+    let connected = s.connect(&["--temporary"]);
+    assert!(connected.ok());
+    assert_eq!(connected.envelope["result"]["refreshable"], false);
+    std::thread::sleep(PAST_EXPIRY);
+    let (_, result) = s.json(&["secret", "check", "oauth://fake"]);
+    assert!(!result["ok"].as_bool().unwrap());
+    assert_eq!(s.fake.state().refresh_requests, 0);
+}

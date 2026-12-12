@@ -430,6 +430,7 @@ fn without_bookkeeping(m: &Manifest) -> Manifest {
 /// differing are the other edits.
 fn with_governance_of(m: &Manifest, from: &Manifest) -> Manifest {
     let mut m = m.clone();
+    m.explicit_readers = from.explicit_readers;
     m.revoked_recipients = from.revoked_recipients.clone();
     m.revoked_signing_keys = from.revoked_signing_keys.clone();
     m.recovery = from.recovery.clone();

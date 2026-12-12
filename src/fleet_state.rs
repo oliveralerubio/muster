@@ -291,9 +291,9 @@ fn sorted(items: &[String]) -> Vec<String> {
 
 /// The security-relevant content of `muster.toml`, as a canonical JSON value:
 /// machines (recipient, signing key), members, roles, statuses and recorded
-/// approvals, `[team]`, group readers, recovery, revoked recipients and
-/// per-secret agent policies. Everything else (profiles, MCP, agents, last
-/// sync times...) is deliberately outside the signature.
+/// approvals, `[team]`, the reader policy, group readers, recovery, revoked
+/// recipients and per-secret agent policies. Everything else (profiles, MCP,
+/// agents, last sync times...) is deliberately outside the signature.
 pub fn governance_content(manifest: &Manifest) -> Value {
     let machines: BTreeMap<_, _> = manifest
         .machines
@@ -414,6 +414,10 @@ pub fn governance_content(manifest: &Manifest) -> Value {
     if !manifest.revoked_signing_keys.is_empty() {
         content["revoked_signing_keys"] = json!(sorted(&manifest.revoked_signing_keys));
     }
+    // Older states signed the implicit reader policy without this field.
+    if manifest.explicit_readers {
+        content["explicit_readers"] = json!(true);
+    }
     // Omitted when absent, for the same reason.
     if let Some(cloud) = &manifest.cloud {
         content["cloud"] = json!({
@@ -487,7 +491,7 @@ pub fn signer_sets(manifest: &Manifest) -> (Vec<String>, Vec<String>) {
     };
     let mut admins = Vec::new();
     let mut writers = Vec::new();
-    if manifest.members.is_empty() {
+    if manifest.members.is_empty() && !manifest.explicit_readers {
         admins.extend(manifest.machines.keys().filter_map(|m| key(m)));
         writers = admins.clone();
     } else {
@@ -979,7 +983,7 @@ fn verify_chain(
 /// admin or signer set is ever derived from an unauthenticated manifest.
 /// Versions of one payload are merged: every co-signature that verifies is
 /// kept (only co-signers the predecessor authorized ever count).
-fn history_chain(
+pub(crate) fn history_chain(
     config_dir: &Path,
     min: u64,
     head: &FleetState,
@@ -1204,6 +1208,19 @@ fn checkpoint_vouched(prior: &Prior, checkpoint: &FleetState) -> bool {
     }
 }
 
+pub(crate) fn authorized_transition(
+    same_governance: bool,
+    checkpoint: bool,
+    prior_admin: bool,
+    prior_writer: bool,
+) -> bool {
+    if same_governance && !checkpoint {
+        prior_writer
+    } else {
+        prior_admin
+    }
+}
+
 /// One transition `prior` -> `state`: signer authorization (admin for
 /// governance changes, a reader of every touched group for vault-only ones),
 /// the predecessor link, and the signed quorum for added machines/members.
@@ -1227,12 +1244,12 @@ fn check_transition(
                 .into(),
         ));
     }
-    let allowed = if vault_only {
-        &prior.writers
-    } else {
-        &prior.admins
-    };
-    if !allowed.contains(signer) {
+    if !authorized_transition(
+        state.payload.governance == prior.governance,
+        checkpoint,
+        prior.admins.contains(signer),
+        prior.writers.contains(signer),
+    ) {
         return Err(MusterError::Security(format!(
             "fleet state signed by {} which is not authorized {} under the last \
              accepted state",
@@ -2299,9 +2316,9 @@ pub fn verify_against(
     }
     if state.payload.governance != governance_digest(manifest)? {
         return Err(MusterError::Security(
-            "security fields of muster.toml (machines, members, groups, recovery, revoked \
-             recipients or secret policies) do not match the signed fleet state; if you edited \
-             them on purpose run `muster trust resign`, otherwise do not trust this repo"
+            "security fields of muster.toml (machines, members, reader policies, groups, recovery, \
+             revoked recipients or secret policies) do not match the signed fleet state; if you \
+             edited them on purpose run `muster trust resign`, otherwise do not trust this repo"
                 .into(),
         )
         .with_diagnostic(
@@ -2998,6 +3015,24 @@ mod tests {
         fs::write(f.config.join("vault/dev.age"), b"v2").unwrap();
         f.seal_as(&bob, scratch.path(), vec![]);
         f.verify().unwrap();
+    }
+
+    #[test]
+    fn explicit_readers_is_signed_and_blocks_member_writes_to_undeclared_groups() {
+        let (mut f, _k, bob) = team_fixture();
+        assert!(governance_content(&f.manifest)
+            .get("explicit_readers")
+            .is_none());
+        f.manifest.explicit_readers = true;
+        let msg = message(f.verify().unwrap_err());
+        assert!(msg.contains("security fields of muster.toml"), "{msg}");
+
+        f.seal_adopted(vec![]);
+        f.verify().unwrap();
+        fs::write(f.config.join("vault/private.age"), b"new").unwrap();
+        f.seal_as(&bob, tempdir().unwrap().path(), vec![]);
+        let msg = message(f.verify().unwrap_err());
+        assert!(msg.contains("'private'") && msg.contains("reader"), "{msg}");
     }
 
     fn quorum_fixture() -> (Fixture, Signer, Signer) {

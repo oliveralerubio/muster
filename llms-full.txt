@@ -379,6 +379,7 @@ Changes state: yes.
 | `--scope` | `list` | no | Scope to request (repeatable) [default: the provider's default scopes] |
 | `--allow` | `list` | no | Agent allowed to use the connection (repeatable): &lt;agent&gt; or &lt;agent&gt;@&lt;project&gt; |
 | `--approval` | `string` | no | `each` to require a human approval (lease) before an agent uses it |
+| `--temporary` | `bool` | no | Require a provider lifetime of at most one hour and discard the refresh token |
 | `--no-browser` | `bool` | no | Print the authorization URL instead of opening the browser |
 | `--port` | `int` | no | Loopback port for the callback [default: any free port, or the provider's fixed port] |
 | `--redirect-uri` | `string` | no | Redirect URI to send instead of http://127.0.0.1:&lt;port&gt;/callback (an HTTPS forwarder to that port, for providers that refuse http) |
@@ -701,6 +702,17 @@ Changes state: yes.
 | `--host` | `string` | no | SSH host alias or user@host of the machine (empty to clear) |
 | `--recovery-key` | `string` | no | Rejected: use --recovery-key-stdin or MUSTER_RECOVERY_KEY instead |
 | `--recovery-key-stdin` | `bool` | no | Read offline recovery key from standard input |
+
+### `muster machine isolate`
+
+Make this machine the sole fleet admin and limit each peer to named vault groups.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--allow` | `list` | yes | Repeat peer=group for each grant, or peer=- for no groups. Account for every peer |
+| `--current-groups-only` | `bool` | no | Keep legacy defaults for future groups until every client supports explicit_readers |
 
 ### `muster machine list`
 
@@ -3267,6 +3279,15 @@ and outcome. No value is ever written there (`muster history`).
 
 # Security verification
 
+See [Server isolation](docs/security/server-isolation.md) for migration, short-lived OAuth
+connections, notifications and emergency rotation. Run the isolated integration
+scenarios with synthetic providers and machine identities.
+
+```sh
+cargo test --locked --test integration -- isolate_ explicit_readers temporary_connection revoked_machine_rotation
+cargo test --locked --lib -- rotation:: security_alerts:: explicit_readers
+```
+
 Run `formal/check` to explore signed enrollment and revocation with TLC and check
 400 ordered approval lists against the Rust implementation. CI also runs
 `.claude/skills/verify-muster/harness/verify-access` against a disposable local
@@ -3280,7 +3301,7 @@ and the [live journeys](.claude/skills/verify-muster/features/README.md).
 | --- | --- | --- | --- |
 | Property tests | `proptest` | `tests/test_security_properties.rs` | `is_valid_name`, `validate_bws_project`, `client_agent`, `approval_identity`, `write_atomic` (manifest + vault), recorded approvers; engine symlink checks live in `src/engine/mod.rs` tests |
 | Fuzzing | `cargo-fuzz` (libFuzzer) | `fuzz/` | skill names, bws project IDs, `Manifest` and `SkillsLock` TOML parsing |
-| Bounded model checking | Kani | `src/verification.rs` | quorum threshold for all native counts and positive requirements, no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
+| Bounded model checking | Kani | `src/verification.rs` | prior-admin authorization for governance changes and checkpoints, quorum threshold for all native counts and positive requirements, no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
 | Signed fleet state | integration tests | `tests/test_fleet_state.rs`, `src/fleet_state.rs` tests | canonical JSON stability, signature and epoch chain, anti-rollback, deleted state, forged ciphertext, TOFU pin and `--expect-signer`, legacy migration, hand-edit refusal, signed approvals ([ADR 0005](docs/adr/0005-signed-fleet-state.md)) |
 | Protocol model | TLA+ / TLC | `formal/` | revoked recipients leave the shared group, pending votes expire on signed changes and admission needs two distinct active admins |
 | WebAssembly fidelity | Node + TLC | `tests/wasm/` | the wasm build (`crates/muster-wasm`) writes the same adapter files byte for byte as the native CLI; vaults encrypted by one decrypt in the other; the demo's revocation states are a trace of `formal/team_revocation.tla` (`formal/team_revocation_trace.tla`) |
@@ -3347,6 +3368,129 @@ muster trust resign    # after an intentional hand edit of muster.toml
 
 ---
 
+# docs/security/server-isolation.md
+
+# Isolate a server
+
+Treat a lost server as a copy of everything it could read, including old Git
+revisions and application caches. A local approval timer cannot protect a
+machine from its own administrator. Keep the only administrative signing
+machine and the offline recovery key separate from the servers. Store the
+recovery key on independent offline media when initializing a fleet. Muster
+can check its public recipient but cannot verify custody of the private key.
+
+## Migrate a single-owner fleet
+
+Upgrade all clients and any Cloud verifier first. From the trusted workstation,
+review the roles and the groups each service actually needs. Split unrelated
+credentials into separate groups before granting access. The unit of encryption
+is a whole group. Each machine needs distinct encryption and signing identities.
+
+```sh
+muster trust show
+muster machine isolate --allow worker=deploy --allow worker=metrics --allow tablet=- --dry-run
+muster machine isolate --allow worker=deploy --allow worker=metrics --allow tablet=- --yes
+muster member list
+muster group list
+```
+
+The migration requires an assignment for every peer. It creates one active
+member per machine, leaves the local machine as the only administrative machine,
+declares the existing groups and encrypts them for the selected readers in a
+single recoverable change. It refuses to expand access. The recovery key remains
+a reader. Explicit Cloud grants still apply. If publication fails, run
+`muster sync --push` before relying on the change elsewhere.
+
+The signed top-level field `explicit_readers = true` restricts undeclared
+groups to active administrators, recovery and explicit Cloud grants. Without
+this field every enrolled machine is a default reader. Older clients refuse
+the new field, including when checking history. With mixed versions use
+`--current-groups-only` for the initial migration and explicitly declare
+each group **before** adding secrets until all clients are upgraded.
+
+For an existing team, assign a dedicated non-admin member to each server.
+After upgrading, set the field at the top of `muster.toml` and run
+`muster trust resign`. Review `muster group rekey GROUP --dry-run` and
+apply the rekey for each existing group whose recipients differ. Changing a
+policy alone leaves previously encrypted data readable. Review every
+`reader_drift` warning. Use `muster group grant` for later grants.
+
+## Time-limited use
+
+For interactive work, `muster connection add SERVICE --temporary` accepts an
+OAuth access token only if the provider declares a lifetime of 1–3600 seconds.
+Muster omits the offline_access scope and discards any refresh token before
+storing the encrypted connection locally. After expiry a new authorization is
+required. The option applies to that authorization only. An earlier grant
+remains subject to the provider's revocation rules. Keep long-running workloads
+on provider-managed workload identities when available. Agent leases control
+Muster operations and cannot shorten a provider credential's lifetime.
+
+## Notice access changes
+
+On an independent trusted Linux desktop, place the following in
+`$XDG_STATE_HOME/muster/security-alerts.toml` (default state directory
+`~/.local/state/muster`, file mode 0600).
+
+```toml
+destination = "desktop"
+```
+
+Run a sync to establish the baseline and schedule regular syncs on that machine.
+Desktop delivery uses /usr/bin/notify-send and the user's notification session.
+Alternatively use `destination = "webhook"` for JSON or `"ntfy"` for text,
+plus `url = "https://notify.example.org/muster"` and optionally
+`bearer_token_env = "MUSTER_ALERT_AUTH"`. Provide that environment variable
+through the local service manager. Keep credentials out of URLs and Git.
+
+The observer compares accepted pins during locked fleet commands. It reports
+the final epoch and net governance changes, without secret values, member
+names or vault references. Offline intervals can hide intermediate changes.
+Delivery retries on later commands after a minute. A stolen host can silence
+its own alerts, so use a separate observer. This cannot detect a theft by itself.
+
+## Revoke a lost server
+
+On a trusted admin machine, preview `muster revoke worker --dry-run --yes`
+and confirm with `muster revoke worker --yes`. Check the accepted state and
+publication. Revoke the server's external sessions and repository access too.
+Replace every exposed value at its issuer, including values removed from the
+current vault that the server could previously read. Update the vault and
+redeploy affected consumers. A new ciphertext cannot invalidate an old API key.
+
+### Optional managed rotation
+
+Configure this **before** revocation on the admin machine that will run it.
+Use a private state directory (0700) outside Git and a local `rotation.toml`
+(0600). Use a trusted AWS CLI v2, profile and credential source outside the
+fleet's managed files, with CLI history disabled. Grant only DescribeSecret,
+RotateSecret and GetSecretValue for the listed Secrets Manager resources,
+plus kms:Decrypt if required. The example uses synthetic identifiers.
+
+```toml
+config_dir = "/home/operator/.config/muster"
+
+[aws]
+executable = "/usr/local/bin/aws"
+profile = "incident-response"
+
+[secrets]
+"native://deploy/service" = "arn:aws:secretsmanager:us-east-1:000000000000:secret:service-AbCd12"
+```
+
+Each full ARN maps to one native reference. AWS must already manage rotation.
+A machine revocation queues only mapped, exposed values. The admin machine
+checks the accepted signed chain, publication when a remote exists, current
+readers and its authority before contacting AWS. A normal sync or push retries
+pending jobs. Pull-only sync and dry runs never start a rotation. The request
+identifier survives retries. Muster copies the entire SecretString, including
+JSON, only for the requested version marked AWSCURRENT. A superseded version,
+binary secret, changed mapping or unavailable provider requires investigation.
+Monitor rotation_pending, rotation_unavailable and rotation_not_queued.
+Unmapped credentials and other providers still require issuer-side replacement.
+
+---
+
 # docs/security/network.md
 
 # Network use and API key checks
@@ -3409,6 +3553,8 @@ paths and related local operations:
 
 | Source | Purpose and trigger | Destination/data |
 | --- | --- | --- |
+| `src/security_alerts/delivery.rs` | Optional local configuration enables delivery on locked fleet commands after a verified governance change or a previous delivery failure. | Linux desktop or a user-selected HTTPS webhook or ntfy endpoint, redirects and proxies disabled. Sends an event ID, epoch and change categories/counts. Optional bearer authentication comes from a named environment variable. |
+| `src/rotation/aws.rs` | A configured machine revocation or sync retry can call AWS CLI v2 after acceptance and publication. | AWS Secrets Manager in the configured ARN's region. Sends that ARN and an idempotency identifier. Retrieves the exact current version for encryption in the vault. |
 | `src/git.rs` (`push`, `pull`, `shallow_fetch`) | Config transport on `sync`; enrollment/approval/rejection/revocation and team changes can push to a configured remote. Skill add by URL, check and update shallow-clone/fetch explicitly configured sources through `src/skills/upstream.rs`. An enabled schedule runs sync. | User-selected Git remotes, via Git's configured transport (including HTTPS/SSH). Config repository and encrypted vault; skills use their selected upstreams. |
 | `src/installer.rs` (`fetch`) | `agents install` downloads missing/changed artifacts pinned in `muster.lock` and checks SHA-256 before installing. Dry-run may download for verification. | User-pinned HTTPS URLs via curl, including redirects. `file://` is read locally. |
 | `src/providers/cli.rs` (`Cli::run`, `bws_list`) | Optional `op`, `bws`, `doppler` and `infisical` commands resolve explicitly configured secret references; `import bws` imports secrets. Resolution can occur during plan, apply, sync, doctor or explicit secret reads. | Vendor CLIs control their own endpoints, authentication, caching and network behavior. Native and environment providers are local. |
@@ -3426,9 +3572,7 @@ paths and related local operations:
 opt in to the registered doctor key check. Agent MCP URLs/hooks and the
 OpenCode schema URL are written into agent configuration; Muster does not
 fetch them or execute hooks. The launchd DTD URL is a format declaration.
-There is no separate DNS lookup, socket client, Rust HTTP client or
-telemetry SDK in the audited source/dependency set; name resolution for
-outbound requests belongs to Git, curl or the vendor CLI.
+Native HTTPS clients use Rust networking for broker, OAuth, Cloud and optional notification requests. External tools handle their own DNS and transport.
 
 Outside the installed binary, `install.sh` uses curl or wget to resolve the
 latest release and download `SHA256SUMS` and then the platform tarball from

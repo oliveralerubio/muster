@@ -58,6 +58,8 @@ paths and related local operations:
 
 | Source | Purpose and trigger | Destination/data |
 | --- | --- | --- |
+| `src/security_alerts/delivery.rs` | Optional local configuration enables delivery on locked fleet commands after a verified governance change or a previous delivery failure. | Linux desktop or a user-selected HTTPS webhook or ntfy endpoint, redirects and proxies disabled. Sends an event ID, epoch and change categories/counts. Optional bearer authentication comes from a named environment variable. |
+| `src/rotation/aws.rs` | A configured machine revocation or sync retry can call AWS CLI v2 after acceptance and publication. | AWS Secrets Manager in the configured ARN's region. Sends that ARN and an idempotency identifier. Retrieves the exact current version for encryption in the vault. |
 | `src/git.rs` (`push`, `pull`, `shallow_fetch`) | Config transport on `sync`; enrollment/approval/rejection/revocation and team changes can push to a configured remote. Skill add by URL, check and update shallow-clone/fetch explicitly configured sources through `src/skills/upstream.rs`. An enabled schedule runs sync. | User-selected Git remotes, via Git's configured transport (including HTTPS/SSH). Config repository and encrypted vault; skills use their selected upstreams. |
 | `src/installer.rs` (`fetch`) | `agents install` downloads missing/changed artifacts pinned in `muster.lock` and checks SHA-256 before installing. Dry-run may download for verification. | User-pinned HTTPS URLs via curl, including redirects. `file://` is read locally. |
 | `src/providers/cli.rs` (`Cli::run`, `bws_list`) | Optional `op`, `bws`, `doppler` and `infisical` commands resolve explicitly configured secret references; `import bws` imports secrets. Resolution can occur during plan, apply, sync, doctor or explicit secret reads. | Vendor CLIs control their own endpoints, authentication, caching and network behavior. Native and environment providers are local. |
@@ -75,9 +77,7 @@ paths and related local operations:
 opt in to the registered doctor key check. Agent MCP URLs/hooks and the
 OpenCode schema URL are written into agent configuration; Muster does not
 fetch them or execute hooks. The launchd DTD URL is a format declaration.
-There is no separate DNS lookup, socket client, Rust HTTP client or
-telemetry SDK in the audited source/dependency set; name resolution for
-outbound requests belongs to Git, curl or the vendor CLI.
+Native HTTPS clients use Rust networking for broker, OAuth, Cloud and optional notification requests. External tools handle their own DNS and transport.
 
 Outside the installed binary, `install.sh` uses curl or wget to resolve the
 latest release and download `SHA256SUMS` and then the platform tarball from

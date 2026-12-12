@@ -196,6 +196,7 @@ Changes state: yes.
 | `--scope` | `list` | no | Scope to request (repeatable) [default: the provider's default scopes] |
 | `--allow` | `list` | no | Agent allowed to use the connection (repeatable): &lt;agent&gt; or &lt;agent&gt;@&lt;project&gt; |
 | `--approval` | `string` | no | `each` to require a human approval (lease) before an agent uses it |
+| `--temporary` | `bool` | no | Require a provider lifetime of at most one hour and discard the refresh token |
 | `--no-browser` | `bool` | no | Print the authorization URL instead of opening the browser |
 | `--port` | `int` | no | Loopback port for the callback [default: any free port, or the provider's fixed port] |
 | `--redirect-uri` | `string` | no | Redirect URI to send instead of http://127.0.0.1:&lt;port&gt;/callback (an HTTPS forwarder to that port, for providers that refuse http) |
@@ -518,6 +519,17 @@ Changes state: yes.
 | `--host` | `string` | no | SSH host alias or user@host of the machine (empty to clear) |
 | `--recovery-key` | `string` | no | Rejected: use --recovery-key-stdin or MUSTER_RECOVERY_KEY instead |
 | `--recovery-key-stdin` | `bool` | no | Read offline recovery key from standard input |
+
+### `muster machine isolate`
+
+Make this machine the sole fleet admin and limit each peer to named vault groups.
+
+Changes state: yes.
+
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--allow` | `list` | yes | Repeat peer=group for each grant, or peer=- for no groups. Account for every peer |
+| `--current-groups-only` | `bool` | no | Keep legacy defaults for future groups until every client supports explicit_readers |
 
 ### `muster machine list`
 

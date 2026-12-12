@@ -7,7 +7,8 @@
 //! Group readers (members, groups, machines, raw recipients) resolve to age
 //! recipients, always plus the recovery key; [`rekey`] applies only the planned
 //! recipient changes introduced by the command. Vault groups not declared under
-//! `[groups]` keep the single-person rule: every fleet machine reads them.
+//! `[groups]` default to every fleet machine. With `explicit_readers`, they
+//! default to the enrolled machines of explicit active admins.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -50,7 +51,8 @@ pub const RECOVERY_KEY_STDIN_PARAM: ParamSpec = ParamSpec {
     positional: false,
 };
 
-pub const ROTATION_ADVICE: &str = "Rotate every exposed secret (e.g. `muster secret rotate \
+pub const ROTATION_ADVICE: &str =
+    "Rotate every exposed secret at its provider, then update the vault (`muster secret rotate \
     <group>/<name>`). Revocation only protects future secrets: it cannot recover or erase values \
     already downloaded or decrypted.";
 
@@ -76,7 +78,7 @@ impl Actor {
 
 /// Members, with the implicit single member when none are declared.
 pub fn members(manifest: &Manifest) -> Vec<(String, Member)> {
-    if manifest.members.is_empty() {
+    if manifest.members.is_empty() && !manifest.explicit_readers {
         return vec![(IMPLICIT_MEMBER.to_string(), implicit_member(manifest))];
     }
     manifest
@@ -171,14 +173,24 @@ pub fn member_recipients(manifest: &Manifest, member: &str) -> Vec<String> {
 }
 
 /// Recipients of vault group `group`: its declared readers (resolved
-/// recursively) or, for an undeclared group, every fleet machine; plus the
-/// Cloud workspace key when `[cloud] groups` lists it; always plus the
-/// recovery key.
+/// recursively) or, for an undeclared group, the fleet machines allowed by
+/// `explicit_readers`. The Cloud key reads groups listed in `[cloud].groups`,
+/// and the recovery key reads every group.
 pub fn group_recipients(manifest: &Manifest, group: &str) -> Vec<String> {
     let mut out = Vec::new();
     if manifest.groups.contains_key(group) {
         let mut seen = BTreeSet::new();
         collect_readers(manifest, group, &mut seen, &mut out);
+    } else if manifest.explicit_readers {
+        out.extend(
+            manifest
+                .members
+                .values()
+                .filter(|m| m.role == Role::Admin && m.status == MemberStatus::Active)
+                .flat_map(|m| &m.machines)
+                .filter_map(|name| manifest.machines.get(name))
+                .map(|m| m.recipient.clone()),
+        );
     } else {
         out.extend(manifest.machines.values().map(|m| m.recipient.clone()));
     }
@@ -680,7 +692,7 @@ impl Quorum {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{CloudReader, Group, Machine};
+    use crate::manifest::{CloudReader, Group, Machine, Readers, Recovery};
 
     fn machine(recipient: &str) -> Machine {
         Machine {
@@ -720,5 +732,83 @@ mod tests {
         // A revoked Cloud key is dropped like any revoked recipient.
         m.revoked_recipients.push("age1cloud".into());
         assert!(!group_recipients(&m, "declared").contains(&"age1cloud".to_string()));
+    }
+
+    #[test]
+    fn explicit_readers_preserves_declared_grants() {
+        let mut manifest = Manifest::new();
+        manifest.explicit_readers = true;
+        manifest.recovery = Some(Recovery {
+            recipient: "age1recovery".into(),
+            signing_key: None,
+        });
+        for (name, recipient) in [
+            ("laptop", "age1laptop"),
+            ("server", "age1server"),
+            ("pending", "age1pending"),
+            ("orphan", "age1orphan"),
+            ("revoked", "age1revoked"),
+        ] {
+            manifest.machines.insert(name.into(), machine(recipient));
+        }
+        assert_eq!(group_recipients(&manifest, "private"), ["age1recovery"]);
+        for (name, role, status, machines) in [
+            (
+                "owner",
+                Role::Admin,
+                MemberStatus::Active,
+                vec!["laptop", "revoked"],
+            ),
+            (
+                "runtime",
+                Role::Member,
+                MemberStatus::Active,
+                vec!["server"],
+            ),
+            (
+                "new-admin",
+                Role::Admin,
+                MemberStatus::Pending,
+                vec!["pending"],
+            ),
+        ] {
+            manifest.members.insert(
+                name.into(),
+                Member {
+                    role,
+                    status,
+                    machines: machines.into_iter().map(str::to_owned).collect(),
+                    ..Member::default()
+                },
+            );
+        }
+        manifest.revoked_recipients.push("age1revoked".into());
+        manifest.groups.insert(
+            "runtime".into(),
+            Group {
+                readers: Readers {
+                    members: vec!["runtime".into()],
+                    ..Readers::default()
+                },
+                ..Group::default()
+            },
+        );
+        manifest.cloud = Some(CloudReader {
+            workspace: "6f1c2a52-8d0e-4b8a-9a43-2f1e8d5c7b10".into(),
+            recipient: "age1cloud".into(),
+            groups: vec!["hosted".into()],
+        });
+        assert_eq!(
+            group_recipients(&manifest, "private"),
+            ["age1laptop", "age1recovery"]
+        );
+        assert_eq!(
+            group_recipients(&manifest, "runtime"),
+            ["age1server", "age1recovery"]
+        );
+        assert_eq!(
+            group_recipients(&manifest, "hosted"),
+            ["age1laptop", "age1cloud", "age1recovery"]
+        );
     }
 }

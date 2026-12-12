@@ -27,6 +27,9 @@ const EXTENSION_PREFIX: &str = "x-";
 pub struct Manifest {
     /// Manifest format version.
     pub version: u32,
+    /// Limit undeclared vault groups to active admins, recovery and explicit Cloud grants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_readers: bool,
     /// age recipients removed by `muster revoke`. Vault encryption and
     /// enrollment refuse them, so a stale reader list cannot re-grant access.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -507,6 +510,7 @@ impl Manifest {
     pub fn new() -> Self {
         Self {
             version: 1,
+            explicit_readers: false,
             revoked_recipients: Vec::new(),
             revoked_signing_keys: Vec::new(),
             recovery: None,
@@ -611,6 +615,7 @@ impl Manifest {
     /// Write `<config_dir>/muster.toml`.
     pub fn save(&self, config_dir: &Path) -> Result<(), MusterError> {
         let path = config_dir.join(FILE_NAME);
+        self.validate_explicit_readers(&path.display().to_string())?;
         let text = toml::to_string_pretty(self)
             .map_err(|e| MusterError::Operational(format!("cannot serialize manifest: {e}")))?;
         write_atomic(&path, text.as_bytes())
@@ -820,7 +825,24 @@ impl Manifest {
                 "`team.required_approvals` must be at least 1".to_string(),
             ));
         }
+        manifest.validate_explicit_readers(path)?;
         Ok(manifest)
+    }
+
+    fn validate_explicit_readers(&self, path: &str) -> Result<(), MusterError> {
+        if self.explicit_readers
+            && !self
+                .members
+                .values()
+                .any(|m| m.role == Role::Admin && m.status == MemberStatus::Active)
+        {
+            return Err(MusterError::InvalidConfig {
+                message: "`explicit_readers` requires an explicit active admin in `[members]`"
+                    .into(),
+                path: Some(path.to_string()),
+            });
+        }
+        Ok(())
     }
 
     /// Whether Muster Cloud is a declared reader of vault group `group`.
@@ -914,6 +936,38 @@ mod tests {
         for body in bad {
             assert!(cloud_manifest(&body).is_err(), "accepted: {body}");
         }
+    }
+
+    #[test]
+    fn explicit_readers_requires_an_active_admin() {
+        let legacy = Manifest::parse("version = 1\n", FILE_NAME).unwrap();
+        let off = Manifest::parse("version = 1\nexplicit_readers = false\n", FILE_NAME).unwrap();
+        assert_eq!(legacy, off);
+        assert!(!toml::to_string_pretty(&off)
+            .unwrap()
+            .contains("explicit_readers"));
+
+        for members in [
+            "",
+            "[members.owner]\nrole = 'admin'\nstatus = 'pending'\n",
+            "[members.owner]\nrole = 'member'\nstatus = 'active'\n",
+        ] {
+            let err = Manifest::parse(
+                &format!("version = 1\nexplicit_readers = true\n{members}"),
+                FILE_NAME,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("explicit active admin"));
+        }
+        let on = Manifest::parse(
+            "version = 1\nexplicit_readers = true\n[members.owner]\nrole = 'admin'\nstatus = 'active'\n",
+            FILE_NAME,
+        )
+        .unwrap();
+        assert!(on.explicit_readers);
+        let text = toml::to_string_pretty(&on).unwrap();
+        assert_eq!(Manifest::parse(&text, FILE_NAME).unwrap(), on);
+        assert!(Manifest::parse(&text.replace("= true", "= 'true'"), FILE_NAME).is_err());
     }
 
     #[test]

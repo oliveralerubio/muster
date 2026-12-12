@@ -191,13 +191,16 @@ fn import_bws(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> 
         return Ok(result(ctx.dry_run));
     }
 
-    // New group: this machine plus the recovery key; an existing group keeps
-    // its readers.
     let identity = Identity::load(&ctx.state_dir)?;
-    let mut readers = vec![identity.recipient()];
-    if let Some(recovery) = &manifest.recovery {
-        readers.push(recovery.recipient.clone());
-    }
+    let readers = if manifest.explicit_readers {
+        let readers = crate::commands::secret::resolve_recipients(ctx, &vault, &group, &identity)?;
+        crate::trust::ensure_can_sign(ctx, None, std::slice::from_ref(&group))?;
+        readers
+    } else {
+        let mut readers = vec![identity.recipient()];
+        readers.extend(manifest.recovery.map(|recovery| recovery.recipient));
+        readers
+    };
     let mut vault = vault.with_actor(machine::load_name(&ctx.state_dir));
     for (name, value) in accepted {
         vault.add(&group, &name, value, &readers, &identity)?;

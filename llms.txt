@@ -67,6 +67,7 @@ This recipe is complete: run it from this file without fetching other pages. Som
 ## Security and architecture
 
 - [Security verification](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/security/verification.md): Cryptographic fleet state verification, signed quorums, property tests, fuzzing, and Kani proofs.
+- [Server isolation](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/security/server-isolation.md) — Limit server access, request temporary connections, receive alerts and rotate exposed credentials.
 - [Network use and API key checks](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/security/network.md): Outbound network inventory, zero-telemetry guarantees, and opt-in `doctor --check-keys`.
 - [Session usage privacy](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/security/session-usage.md): Local transcript fields read and omitted by `muster usage`.
 - [ADR 0001: Single command registry](https://raw.githubusercontent.com/oliveralerubio/muster/main/docs/adr/0001-single-command-registry.md): Shared command registry across CLI, MCP, and web UI.

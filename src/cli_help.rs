@@ -529,6 +529,10 @@ Examples:
 Examples:
   # Update a machine's profile or SSH host
   muster machine assign workstation --profile backend --host oliver@10.0.0.5",
+        "machine.isolate" => "\
+Examples:
+  # Preview a single-owner migration from the trusted admin workstation
+  muster machine isolate --allow server=deploy --allow tablet=- --dry-run",
         "machine.sync" => "\
 Examples:
   # Trigger `muster sync` on one or all remote machines over SSH

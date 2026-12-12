@@ -28,6 +28,7 @@ const SECURITY_CONSUMING: &[&str] = &[
     "machine.add",
     "machine.rm",
     "machine.assign",
+    "machine.isolate",
     "agents.apply",
     "plan",
     "effective",

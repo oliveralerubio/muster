@@ -2743,10 +2743,15 @@ pub(crate) fn resolve_recipients(
     }
     let manifest = Manifest::load(&ctx.config_dir)?;
     let mut recipients = crate::team::group_recipients(&manifest, group);
-    // When the group is not declared, the creating machine also reads it.
     if !manifest.groups.contains_key(group) {
         let mine = identity.recipient();
         if !recipients.contains(&mine) {
+            if manifest.explicit_readers {
+                return Err(MusterError::Security(format!(
+                    "this machine is not a reader of undeclared secret group '{group}'; \
+                     ask an admin to declare its readers in muster.toml"
+                )));
+            }
             recipients.push(mine);
         }
     }

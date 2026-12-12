@@ -174,7 +174,7 @@ impl Vault {
             data
         } else {
             self.verify_recipients(group, recipients)?;
-            self.verify_group_membership(group, recipients)?;
+            self.verify_group_membership(group, recipients, true)?;
             GroupData {
                 group: group.to_owned(),
                 recipients: recipients.to_vec(),
@@ -306,6 +306,7 @@ impl Vault {
         &self,
         group: &str,
         recipients: &[String],
+        new_group: bool,
     ) -> Result<(), MusterError> {
         let config_dir = self.dir.parent().unwrap_or(&self.dir);
         if !crate::platform::exists(&config_dir.join(crate::manifest::FILE_NAME)) {
@@ -320,6 +321,11 @@ impl Vault {
                 )));
             }
         }
+        if new_group && manifest.explicit_readers && !Self::same_readers(&allowed, recipients) {
+            return Err(MusterError::Security(format!(
+                "a new secret group '{group}' must include every reader assigned in muster.toml"
+            )));
+        }
         Ok(())
     }
 
@@ -332,11 +338,8 @@ impl Vault {
             return Ok(());
         }
         let manifest = Manifest::load(config_dir)?;
-        let expected: BTreeSet<String> = crate::team::group_recipients(&manifest, group)
-            .into_iter()
-            .collect();
-        let carried: BTreeSet<String> = carried.iter().cloned().collect();
-        if expected != carried {
+        let expected = crate::team::group_recipients(&manifest, group);
+        if !Self::same_readers(&expected, carried) {
             return Err(MusterError::Security(format!(
                 "the recipients of secret group '{group}' differ from the readers muster.toml \
                  assigns to it; nothing was written. Run `muster group rekey {group}` to \
@@ -344,6 +347,10 @@ impl Vault {
             )));
         }
         Ok(())
+    }
+
+    fn same_readers(expected: &[String], actual: &[String]) -> bool {
+        expected.iter().collect::<BTreeSet<_>>() == actual.iter().collect::<BTreeSet<_>>()
     }
 
     /// Metadata for every secret in `group`, sorted by name. Needs no identity.
@@ -401,7 +408,7 @@ impl Vault {
         id: &Identity,
     ) -> Result<(), MusterError> {
         self.verify_recipients(group, new_recipients)?;
-        self.verify_group_membership(group, new_recipients)?;
+        self.verify_group_membership(group, new_recipients, false)?;
         let mut data = self.read_verified_readers(group, id)?;
         data.recipients = new_recipients.to_vec();
         self.write(group, &data)

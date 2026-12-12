@@ -1,5 +1,14 @@
 # Security verification
 
+See [Server isolation](server-isolation.md) for migration, short-lived OAuth
+connections, notifications and emergency rotation. Run the isolated integration
+scenarios with synthetic providers and machine identities.
+
+```sh
+cargo test --locked --test integration -- isolate_ explicit_readers temporary_connection revoked_machine_rotation
+cargo test --locked --lib -- rotation:: security_alerts:: explicit_readers
+```
+
 Run `formal/check` to explore signed enrollment and revocation with TLC and check
 400 ordered approval lists against the Rust implementation. CI also runs
 `.claude/skills/verify-muster/harness/verify-access` against a disposable local
@@ -13,7 +22,7 @@ and the [live journeys](../../.claude/skills/verify-muster/features/README.md).
 | --- | --- | --- | --- |
 | Property tests | `proptest` | `tests/test_security_properties.rs` | `is_valid_name`, `validate_bws_project`, `client_agent`, `approval_identity`, `write_atomic` (manifest + vault), recorded approvers; engine symlink checks live in `src/engine/mod.rs` tests |
 | Fuzzing | `cargo-fuzz` (libFuzzer) | `fuzz/` | skill names, bws project IDs, `Manifest` and `SkillsLock` TOML parsing |
-| Bounded model checking | Kani | `src/verification.rs` | quorum threshold for all native counts and positive requirements, no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
+| Bounded model checking | Kani | `src/verification.rs` | prior-admin authorization for governance changes and checkpoints, quorum threshold for all native counts and positive requirements, no `..`, `/`, `\`, NUL in accepted names; no leading `-`/whitespace/control in bws IDs (inputs up to 6 bytes) |
 | Signed fleet state | integration tests | `tests/test_fleet_state.rs`, `src/fleet_state.rs` tests | canonical JSON stability, signature and epoch chain, anti-rollback, deleted state, forged ciphertext, TOFU pin and `--expect-signer`, legacy migration, hand-edit refusal, signed approvals ([ADR 0005](../adr/0005-signed-fleet-state.md)) |
 | Protocol model | TLA+ / TLC | `formal/` | revoked recipients leave the shared group, pending votes expire on signed changes and admission needs two distinct active admins |
 | WebAssembly fidelity | Node + TLC | `tests/wasm/` | the wasm build (`crates/muster-wasm`) writes the same adapter files byte for byte as the native CLI; vaults encrypted by one decrypt in the other; the demo's revocation states are a trace of `formal/team_revocation.tla` (`formal/team_revocation_trace.tla`) |

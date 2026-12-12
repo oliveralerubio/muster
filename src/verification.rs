@@ -59,3 +59,19 @@ fn quorum_requires_all_votes() {
     let quorum = crate::team::Quorum { received, required };
     assert_eq!(quorum.reached(), required.saturating_sub(received) == 0);
 }
+
+/// A new role in the proposed manifest cannot authorize its own signature.
+/// Cover every combination of the old signer's privileges and change kind.
+#[kani::proof]
+fn changing_governance_requires_a_prior_admin() {
+    let unchanged: bool = kani::any();
+    let checkpoint: bool = kani::any();
+    let admin: bool = kani::any();
+    let writer: bool = kani::any();
+    let accepted = crate::fleet_state::authorized_transition(unchanged, checkpoint, admin, writer);
+    if !unchanged || checkpoint {
+        assert_eq!(accepted, admin);
+    } else {
+        assert_eq!(accepted, writer);
+    }
+}

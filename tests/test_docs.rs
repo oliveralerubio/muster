@@ -38,6 +38,7 @@ const LLMS_FULL_SOURCES: &[&str] = &[
     "docs/guides/cloud.md",
     "docs/guides/remote-agents.md",
     "docs/security/verification.md",
+    "docs/security/server-isolation.md",
     "docs/security/network.md",
     "docs/security/session-usage.md",
 ];

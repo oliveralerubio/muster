@@ -120,6 +120,15 @@ impl Txn {
 
     /// Seals and validates the shadow, journals it, and publishes it.
     pub fn commit(self, ctx: &mut Context, message: &str) -> Result<(), MusterError> {
+        self.commit_revocation(ctx, message, None)
+    }
+
+    pub(crate) fn commit_revocation(
+        self,
+        ctx: &mut Context,
+        message: &str,
+        rotation: Option<(&str, &[serde_json::Value])>,
+    ) -> Result<(), MusterError> {
         let manifest = Manifest::load(&self.shadow)?;
         let state = match crate::trust::seal_in(ctx, &self.shadow, false)? {
             Some(state) => state,
@@ -181,6 +190,24 @@ impl Txn {
         // The commit point: from here a crash is rolled forward on the next run.
         let bytes = serde_json::to_vec_pretty(&journal)
             .map_err(|e| MusterError::Operational(format!("cannot serialize journal: {e}")))?;
+        // Persist intent before publication. No provider call is permitted until
+        // this exact payload is in the accepted, published chain.
+        #[cfg(feature = "native")]
+        if let Some((recipient, exposed)) = rotation {
+            let refs = exposed.iter().filter_map(|s| s["reference"].as_str());
+            if crate::rotation::enqueue(
+                &ctx.state_dir,
+                &ctx.config_dir,
+                &journal.pin.payload_hash,
+                recipient,
+                refs,
+            )
+            .is_err()
+            {
+                ctx.diag(crate::output::Diagnostic::new(crate::output::Severity::Warning,
+                    "rotation_not_queued", "Could not queue automatic rotation. Rotate the exposed credentials at their providers."));
+            }
+        }
         write_atomic(&self.root.join(JOURNAL), &bytes)?;
         apply(&ctx.config_dir, &ctx.state_dir, &self.root, &journal)
     }

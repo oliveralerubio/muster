@@ -141,7 +141,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         }
     }
 
-    let advice = "Rotate every exposed secret (e.g. `muster secret rotate <group>/<name>`).         Revocation only protects future secrets: it cannot recover or erase values         the machine already downloaded or decrypted.";
+    let advice = crate::team::ROTATION_ADVICE;
 
     if ctx.dry_run {
         return Ok(json!({
@@ -224,7 +224,11 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
 
     let _ = EnrollmentRequest::remove(&shadow, name);
 
-    txn.commit(ctx, &format!("feat(fleet): revoke machine {name}"))?;
+    txn.commit_revocation(
+        ctx,
+        &format!("feat(fleet): revoke machine {name}"),
+        (!shared_key).then_some((target_recipient.as_str(), exposed_secrets.as_slice())),
+    )?;
     if git::has_remote(&ctx.config_dir) {
         if let Err(e) = git::push(&ctx.config_dir) {
             ctx.diag(Diagnostic::new(
@@ -234,12 +238,16 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             ));
         }
     }
+    #[cfg(feature = "native")]
+    if !shared_key && !ctx.diagnostics().iter().any(|d| d.code == "push_failed") {
+        process_rotations(ctx);
+    }
     if !exposed_secrets.is_empty() {
         ctx.diag(Diagnostic::new(
             Severity::Warning,
             "rotate_exposed_secrets",
             format!(
-                "{} secret(s) were readable by '{name}'; rotate them",
+                "{} secret(s) were readable by '{name}'; confirm provider rotation for every exposed credential",
                 exposed_secrets.len()
             ),
         ));
@@ -252,4 +260,116 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         "exposed_secrets": exposed_secrets,
         "rotation_advice": advice,
     }))
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn process_rotations(ctx: &mut Context) {
+    use crate::rotation::{process_pending, RotationAction};
+    let report = process_pending(&ctx.state_dir.clone(), &ctx.config_dir.clone(), |action| {
+        let (reference, hash, revoked, value) = match action {
+            RotationAction::Check {
+                reference,
+                accepted_payload_hash,
+                revoked_recipient,
+            } => (reference, accepted_payload_hash, revoked_recipient, None),
+            RotationAction::Store {
+                reference,
+                accepted_payload_hash,
+                revoked_recipient,
+                value,
+            } => (
+                reference,
+                accepted_payload_hash,
+                revoked_recipient,
+                Some(value),
+            ),
+        };
+        rotation_preflight(ctx, reference, hash, revoked)?;
+        if let Some(value) = value {
+            let current = Vault::open(&ctx.config_dir)?
+                .resolve(reference, &Identity::load(&ctx.state_dir)?)?;
+            if current.expose() == value.expose() {
+                return Ok(());
+            }
+            let mut params = Params::default();
+            params.set("path", json!(reference));
+            crate::commands::secret::rotate_with_value(ctx, &params, value)?;
+            if git::has_remote(&ctx.config_dir) {
+                git::push(&ctx.config_dir)?;
+            }
+        }
+        Ok(())
+    });
+    match report {
+        Ok(report) => {
+            for issue in report.issues {
+                ctx.diag(Diagnostic::new(Severity::Warning, "rotation_pending",
+                    format!("{}: {}", issue.reference, issue.reason)));
+            }
+            if report.completed + report.pending > 0 {
+                ctx.diag(Diagnostic::new(Severity::Info, "rotation_status",
+                    format!("Provider rotations completed: {}. Pending: {}.", report.completed, report.pending)));
+            }
+        }
+        Err(_) => ctx.diag(Diagnostic::new(Severity::Warning, "rotation_unavailable",
+            "Check the local rotation policy, provider and queue. Verify exposed credentials at the provider.")),
+    }
+}
+
+#[cfg(feature = "native")]
+fn rotation_preflight(
+    ctx: &Context,
+    reference: &str,
+    event: &str,
+    revoked: &str,
+) -> Result<(), MusterError> {
+    use crate::fleet_state::{self, FleetState, TrustAnchor};
+    let refuse = || {
+        MusterError::Security(
+            "rotation requires an accepted, published revocation and an authorized local admin"
+                .into(),
+        )
+    };
+    let dir = &ctx.config_dir;
+    let manifest = Manifest::load(dir)?;
+    crate::team::admin(&manifest, &ctx.state_dir)?;
+    let pin = TrustAnchor::load(&ctx.state_dir)?.ok_or_else(refuse)?;
+    let state = FleetState::load(dir)?.ok_or_else(refuse)?;
+    if ctx.dry_run
+        || pin.payload_hash != state.payload_hash()?
+        || !fleet_state::is_current(dir, &manifest, &state)?
+        || !manifest.revoked_recipients.iter().any(|r| r == revoked)
+        || manifest.machines.values().any(|m| m.recipient == revoked)
+        || git::status(dir)?.changed != 0
+        || (git::has_remote(dir)
+            && git::differs_from_upstream(dir, fleet_state::STATE_FILE)? != Some(false))
+    {
+        return Err(refuse());
+    }
+    // Follow content hashes, never just a matching commit on a merged branch.
+    if pin.payload_hash != event
+        && !fleet_state::history_chain(dir, 1, &state, &manifest)?
+            .values()
+            .any(|(past, _)| past.payload_hash().is_ok_and(|hash| hash == event))
+    {
+        return Err(refuse());
+    }
+    let (group, name) = reference
+        .strip_prefix("native://")
+        .and_then(|s| s.split_once('/'))
+        .ok_or_else(refuse)?;
+    let vault = Vault::open(dir)?;
+    let identity = Identity::load(&ctx.state_dir)?;
+    let view = vault.group_view(group, &identity)?;
+    let allowed = crate::team::group_recipients(&manifest, group);
+    if !view.secrets.iter().any(|s| s == name)
+        || view
+            .readers
+            .iter()
+            .any(|r| r == revoked || !allowed.contains(r))
+    {
+        return Err(refuse());
+    }
+    vault.verify_readers(group, &identity)?;
+    crate::trust::ensure_can_sign(ctx, None, &[group.to_owned()])
 }
