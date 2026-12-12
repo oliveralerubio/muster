@@ -2072,6 +2072,10 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
     let mut actions: Vec<(PathBuf, Option<String>, Option<&Record>, Action)> = Vec::new();
     for (path, record) in &wanted.files {
         let path = PathBuf::from(path);
+        check_symlinks(
+            &path,
+            (record.target != "global").then(|| Path::new(&record.target)),
+        )?;
         let before = read_optional(&path)?;
         let action = match &before {
             None => Action::Add,
@@ -2085,6 +2089,10 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
             continue;
         }
         let path = PathBuf::from(path);
+        check_symlinks(
+            &path,
+            (record.target != "global").then(|| Path::new(&record.target)),
+        )?;
         let before = read_optional(&path)?;
         if record.created && before.is_some() {
             actions.push((path, before, None, Action::Remove));
@@ -2207,6 +2215,7 @@ fn single_adapter(id: &str) -> Result<&'static Adapter, MusterError> {
 }
 
 /// Filesystem roots managed paths are relative to.
+#[derive(PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct Roots {
     home: PathBuf,
     xdg_config: PathBuf,

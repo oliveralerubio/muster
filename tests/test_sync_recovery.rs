@@ -311,3 +311,134 @@ fn project_sync_discards_its_interrupted_write_and_retries() {
     let config: Value = serde_json::from_slice(&fs::read(destination).unwrap()).unwrap();
     assert_eq!(config["mcpServers"]["example"]["command"], "example");
 }
+
+/// A benchmark or a restore can copy an entire state tree, including the
+/// absolute destinations of the machine it was taken from.
+fn copy_generations(from: &MusterEnv, to: &MusterEnv) {
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let dest = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &dest);
+            } else {
+                fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+    let generations = ".local/state/muster/generations";
+    copy_dir(&from.path().join(generations), &to.path().join(generations));
+}
+
+fn remove_roots(env: &MusterEnv, relative: &str) {
+    let path = env
+        .path()
+        .join(".local/state/muster/generations")
+        .join(relative);
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data.as_object_mut().unwrap().remove("roots");
+    fs::write(path, serde_json::to_vec(&data).unwrap()).unwrap();
+}
+
+#[test]
+fn copied_state_cannot_prune_or_roll_back_the_original_home() {
+    let original = fixture();
+    manifest(&original, &["created"]);
+    sync(&original);
+    remove_roots(&original, "1/generation.json");
+    sync(&original); // Older generations are still usable in their own home.
+    for command in [&["--yes", "sync"][..], &["--yes", "rollback", "1"]] {
+        let sandbox = fixture();
+        manifest(&sandbox, &["created"]);
+        copy_generations(&original, &sandbox);
+        if command.contains(&"rollback") {
+            fs::write(original.path().join("sample/created"), EDITED).unwrap();
+        }
+        let before = files(&original);
+        let result = sandbox.run_isolated(command).assert();
+        assert_eq!(files(&original), before);
+        result.failure().stderr(predicates::str::contains("HOME"));
+        assert_eq!(generations(&sandbox), ["1"]);
+    }
+}
+
+#[test]
+fn copied_state_cannot_cancel_a_prepared_file_in_the_original_home() {
+    let original = fixture();
+    manifest(&original, &["created"]);
+    interrupt(&original, "before-file-rename");
+    remove_roots(&original, "1.applying/approvals.json");
+    let before = files(&original);
+    let sandbox = fixture();
+    manifest(&sandbox, &[]);
+    copy_generations(&original, &sandbox);
+    let result = sandbox.run_isolated(&["--yes", "sync"]).assert();
+    assert_eq!(files(&original), before);
+    result.failure().stderr(predicates::str::contains("HOME"));
+    assert_eq!(generations(&sandbox), ["1.applying"]);
+    sync(&original);
+    assert_eq!(generations(&original), ["1"]);
+}
+
+#[test]
+fn copied_state_protects_projects_outside_both_homes() {
+    let original = fixture();
+    manifest(&original, &[]);
+    let project = tempfile::tempdir().unwrap();
+    let layer = project.path().join(".muster");
+    fs::create_dir(&layer).unwrap();
+    fs::write(
+        layer.join("muster.toml"),
+        "version = 1\n[agents]\nenabled = ['claude']\n[mcp.example]\ncommand = 'example'\n",
+    )
+    .unwrap();
+    let args = [
+        "--yes",
+        "sync",
+        "--project",
+        project.path().to_str().unwrap(),
+    ];
+    original.run_isolated(&args).assert().success();
+    original.run_isolated(&args).assert().success();
+    let sandbox = fixture();
+    manifest(&sandbox, &[]);
+    copy_generations(&original, &sandbox);
+    let path = project.path().join(".mcp.json");
+    fs::write(&path, EDITED).unwrap();
+    sandbox
+        .run_isolated(&["--yes", "rollback", "1"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("HOME"));
+    assert_eq!(fs::read_to_string(path).unwrap(), EDITED);
+}
+
+#[test]
+fn external_xdg_config_remains_valid_but_cannot_be_pruned_from_another_home() {
+    let original = fixture();
+    let xdg = tempfile::tempdir().unwrap();
+    let config = original.config_dir();
+    fs::write(config.join("muster.toml"), "version = 1\n[agents]\nenabled = ['opencode']\n[agents.instructions]\nsource = 'source.txt'\n").unwrap();
+    let run = || {
+        original
+            .run_isolated(&["--config", config.to_str().unwrap(), "--yes", "sync"])
+            .env("XDG_CONFIG_HOME", xdg.path())
+            .assert()
+            .success();
+    };
+    run();
+    remove_roots(&original, "1/generation.json");
+    run();
+    let path = xdg.path().join("opencode/AGENTS.md");
+    let before = fs::read_to_string(&path).unwrap();
+    let sandbox = fixture();
+    manifest(&sandbox, &[]);
+    copy_generations(&original, &sandbox);
+    sandbox
+        .run_isolated(&["--yes", "sync"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("HOME"));
+    assert_eq!(fs::read_to_string(path).unwrap(), before);
+}

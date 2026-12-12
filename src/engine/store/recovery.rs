@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::{create_private_dir, io_error, numbers, root, write_private};
 use super::{Approved, DiskBackup, Pending, Record, State};
-use crate::engine::check_symlinks;
+use crate::engine::{check_symlinks, Roots};
 use crate::errors::MusterError;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -44,6 +44,8 @@ impl FileId {
 
 #[derive(Serialize, Deserialize)]
 struct ApprovalUpdate {
+    #[serde(default)]
+    roots: Option<Roots>,
     target: String,
     approved: Approved,
 }
@@ -146,6 +148,7 @@ impl Applying {
         write_json(
             &dir.join("approvals.json"),
             &ApprovalUpdate {
+                roots: Some(Roots::from_env()?),
                 target: target.to_string(),
                 approved: approved.clone(),
             },
@@ -299,17 +302,51 @@ fn recover_generation(
     if entries.is_empty() {
         return discard(&dir);
     }
-    let ApprovalUpdate { target, approved } = read_json(&dir.join("approvals.json"))?;
+    let ApprovalUpdate {
+        roots,
+        target,
+        approved,
+    } = read_json(&dir.join("approvals.json"))?;
+    let roots = Roots::for_state(roots.as_ref())?;
     let confine = (target != "global").then(|| Path::new(&target));
     let mut state = if latest == 0 {
         State::default()
     } else {
         super::load(state_dir, latest)?
     };
-    let mut generation = Pending::new(state_dir, number, dir.join("generation"))?;
-    let mut applied = false;
+    // Validate the entire journal before cancelling even one staged file.
+    let mut changes = Vec::with_capacity(entries.len());
     for path in entries {
         let change: Change = read_json(&path)?;
+        let dest = Path::new(&change.path);
+        roots.check_destination(&target, dest)?;
+        if change.record.as_ref().is_some_and(|r| r.target != target) {
+            return Err(super::wrong_roots());
+        }
+        match &change.effect {
+            Effect::RecordOnly => {}
+            Effect::Replace { destination, .. } | Effect::Remove { destination } => {
+                if Path::new(destination) != dest {
+                    return Err(super::wrong_roots());
+                }
+            }
+        }
+        if let Some(tmp) = change.effect.temporary() {
+            if tmp.parent() != dest.parent()
+                || !tmp
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix(".muster-tmp-"))
+                    .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(super::wrong_roots());
+            }
+        }
+        changes.push((path, change));
+    }
+    let mut generation = Pending::new(state_dir, number, dir.join("generation"))?;
+    let mut applied = false;
+    for (path, change) in changes {
         let staged = Staged {
             slot: path.with_extension(""),
             effect: change.effect,

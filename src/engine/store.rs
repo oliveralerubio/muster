@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::Roots;
 use crate::adapters::FileFormat;
 use crate::errors::MusterError;
 
@@ -94,6 +95,8 @@ struct DiskBackup {
 
 #[derive(Serialize, Deserialize)]
 struct DiskGeneration {
+    #[serde(default)]
+    roots: Option<Roots>,
     number: u64,
     created_at: String,
     kind: String,
@@ -102,6 +105,46 @@ struct DiskGeneration {
     files: BTreeMap<String, DiskRecord>,
     approved: BTreeMap<String, Approved>,
     backups: Vec<DiskBackup>,
+}
+
+// Generations and interrupted syncs contain absolute paths. A copy of the
+// state directory must never interpret files from the original HOME as
+// obsolete destinations to prune. Older versions did not store the roots,
+// so validate individual destinations even when the stamp is absent.
+impl Roots {
+    fn for_state(saved: Option<&Self>) -> Result<Self, MusterError> {
+        let current = Self::from_env()?;
+        if saved.is_some_and(|roots| roots != &current) {
+            return Err(wrong_roots());
+        }
+        Ok(current)
+    }
+
+    fn check_destination(&self, target: &str, path: &Path) -> Result<(), MusterError> {
+        let below = |base: &Path| path != base && path.starts_with(base);
+        let in_scope = if target == "global" {
+            below(&self.home) || below(&self.xdg_config)
+        } else {
+            below(Path::new(target))
+        };
+        if !in_scope
+            || !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(wrong_roots());
+        }
+        Ok(())
+    }
+}
+
+fn wrong_roots() -> MusterError {
+    MusterError::Security(
+        "Muster state does not match the current HOME, XDG_CONFIG_HOME or project. \
+         Restore the original environment or use a fresh XDG_STATE_HOME for this copy."
+            .into(),
+    )
 }
 
 fn root(state_dir: &Path) -> PathBuf {
@@ -168,6 +211,10 @@ pub fn load(state_dir: &Path, n: u64) -> Result<State, MusterError> {
     let disk: DiskGeneration = serde_json::from_str(&text).map_err(|e| {
         MusterError::Operational(format!("{}: corrupt generation: {e}", meta_path.display()))
     })?;
+    let roots = Roots::for_state(disk.roots.as_ref())?;
+    for (path, record) in &disk.files {
+        roots.check_destination(&record.target, Path::new(path))?;
+    }
     let mut files = BTreeMap::new();
     for (path, r) in disk.files {
         let snap = dir.join(&r.snapshot);
@@ -269,6 +316,7 @@ impl Pending {
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
         let disk = DiskGeneration {
+            roots: Some(Roots::from_env()?),
             number: self.number,
             created_at,
             kind: kind.to_string(),
