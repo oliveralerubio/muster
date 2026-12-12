@@ -238,7 +238,7 @@ impl Roots {
             below(Path::new(target))
         };
         if !in_scope
-            || !path.is_absolute()
+            || !crate::platform::is_absolute(path)
             || path
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)

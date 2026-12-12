@@ -28,6 +28,18 @@ pub mod env;
 pub mod process;
 pub mod time;
 
+pub(crate) fn is_absolute(path: &Path) -> bool {
+    #[cfg(feature = "native")]
+    {
+        path.is_absolute()
+    }
+    // wasm32-unknown-unknown has no OS root. Our in-memory filesystem uses POSIX paths.
+    #[cfg(not(feature = "native"))]
+    {
+        path.as_os_str().as_encoded_bytes().starts_with(b"/")
+    }
+}
+
 /// `std::path::absolute`.
 #[cfg(feature = "native")]
 pub fn absolute<P: AsRef<Path>>(path: P) -> std::io::Result<PathBuf> {
