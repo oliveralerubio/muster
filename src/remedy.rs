@@ -576,6 +576,41 @@ pub const CATALOG: &[Remedy] = &[
         "the removed reader could already read these secrets, so their values should be treated as leaked",
         "muster secret list",
     ),
+    r(
+        "rotation_not_queued",
+        "the local rotation policy or queue could not be used at revocation. Replace exposed credentials at the provider",
+        "muster secret list",
+    ),
+    r(
+        "rotation_pending",
+        "the admin machine is waiting for a published revocation, the provider's current version or a successful vault update",
+        "muster sync",
+    ),
+    r(
+        "rotation_status",
+        "the admin machine processed its local queue of provider rotations",
+        "",
+    ),
+    r(
+        "rotation_unavailable",
+        "the local rotation policy, queue or AWS CLI is unavailable. Check the local files, permissions and executable before retrying",
+        "muster sync",
+    ),
+    r(
+        "security_alerts_config",
+        "security-alerts.toml must be a private local file with a valid destination",
+        "",
+    ),
+    r(
+        "security_alerts_record",
+        "Muster could not persist the accepted state in the local notification journal",
+        "muster sync",
+    ),
+    r(
+        "security_alerts_delivery",
+        "the notification destination was unavailable. A later sync retries pending alerts",
+        "muster sync",
+    ),
     // -- connections
     r(
         "connection_app_missing",

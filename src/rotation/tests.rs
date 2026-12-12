@@ -1,8 +1,8 @@
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
 
-const ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:sample-AbCd12";
-const SECOND_ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:second-XyZa12";
+const ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:example-000000";
+const SECOND_ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:example-111111";
 const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SECOND_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const REFERENCE: &str = "native://team/example";
