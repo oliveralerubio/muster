@@ -58,3 +58,15 @@ Observable end state: `GET /api/machines` shows box-a after approval, then no bo
 - An approver must have an admin role or provide the break-glass recovery key.
 - Rejection discards recorded approvals and removes the request file; it is not a revocation (the machine or member can apply afresh).
 - Quorum rules apply when multiple admins exist (`[team] required_approvals`).
+
+## Server isolation
+
+Run `cargo test --locked --test integration -- isolate_ explicit_readers temporary_connection revoked_machine_rotation`
+on the test host. These scenarios use throwaway homes and providers. Verify the
+preview preserves ciphertext, the worker can still read its deployment group,
+and both self-promotion and adding itself to a private group fail. Verify a new
+group stays private. The compatibility scenario deliberately covers current
+groups only. The rotation test requires zero provider calls until the revocation
+is published and one rotation after sync retries. The temporary OAuth test
+requires provider expiry and zero refreshes. Run `cargo test --locked --lib --
+security_alerts:: rotation::` for delivery retries and AWS version checks.

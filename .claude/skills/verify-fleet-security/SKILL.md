@@ -32,7 +32,7 @@ formal/check --all
 ```
 
 Require TLC's empty queue and no errors, exactly one passing ballot test, and on
-`--all` three successful Kani proofs plus the complete demo trace. Read every TLC
+`--all` four successful Kani proofs plus the complete demo trace. Read every TLC
 result with /statechart. If the full graph exceeds its chart budget, keep the full
 run and draw a separate one-machine projection in scratch. Label it as a projection.
 The trace uses generated data from `tests/wasm/fidelity.mjs`. To keep those inputs,
@@ -40,7 +40,7 @@ run `tests/wasm/run.sh` separately with TMPDIR set to a private scratch director
 
 ## Coverage and limits
 
-Last confirmed against product commit `f9da6119267b49b42c031873d2e5b1c5755ad30a`.
+Last confirmed against product commit `9ffc974106a3118475d0c24890e565af68ad2238`.
 
 - `formal/team_revocation.tla` models committed results. `Enroll` maps to
   `src/commands/enroll.rs::request`. `Vote` and `CommitAdmission` map to
@@ -59,6 +59,12 @@ Last confirmed against product commit `f9da6119267b49b42c031873d2e5b1c5755ad30a`
   the Rust verifier over all 400 ordered lists of zero to three entries from seven
   fixtures, including two machines of one admin, an older state, inactive or non-admin
   members and an unsigned entry. It uses real Ed25519 signatures on synthetic data.
+- `src/verification.rs` checks all combinations of the prior writer/admin bits,
+  governance equality and checkpoint flag against the production authorization
+  function. Every governance change and checkpoint requires prior admin status.
+  This abstracts signature verification and the computation of the digest.
+  Run `cargo test --test integration isolate_migrates_roles_and_ciphertexts_together`
+  to check actual member promotion and group grants with two machines.
 - `src/verification.rs` uses Kani on `Quorum::reached` for every native usize count
   and positive threshold. `src/skills/lock.rs::is_valid_name` excludes separators,
   NUL and double dots. `src/providers/cli.rs::validate_bws_project` excludes a leading
