@@ -763,7 +763,12 @@ def cmd_cleanup(a):
             stuck.append((pid, outcome))
     port = meta.get("port")
     if port:
+        # The leader can be defunct while the UI's last thread still owns the listener.
+        deadline = time.monotonic() + 2
         still_open = port_open(port)
+        while still_open and not stuck and time.monotonic() < deadline:
+            time.sleep(0.05)
+            still_open = port_open(port)
         print(f"port {port} open after stop: {still_open}")
         if still_open:
             stuck.append((port, "port still open"))
