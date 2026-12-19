@@ -10,8 +10,10 @@ cache=${XDG_CACHE_HOME:-$HOME/.cache}
 mkdir -p "$cache/agent-scratch" "$cache/muster-tla"
 work=$(mktemp -d "$cache/agent-scratch/muster-formal.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-export TLA_JAR=${TLA_JAR:-$cache/muster-tla/tla2tools-1.8.0.jar}
-sha=60f4f0a3d591b159868005c3a00c76859b4cd709a8a7817a414b6e9380f0875f
+# v1.8.0 final (2026-12-16); the cached file name carries the hash so a jar
+# cached under an older pin is downloaded again instead of failing the check.
+sha=b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+export TLA_JAR=${TLA_JAR:-$cache/muster-tla/tla2tools-1.8.0-${sha:0:16}.jar}
 verify_jar() {
     printf '%s  %s\n' "$sha" "$1" | sha256sum -c -
 }
