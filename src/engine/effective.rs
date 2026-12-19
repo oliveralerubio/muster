@@ -949,8 +949,12 @@ fn skills(
                     Ok(files) => {
                         let md = files.get("SKILL.md");
                         let meta = md.and_then(|s| crate::skills::parse_frontmatter(s));
+                        // A renamed subscribed skill keeps its upstream `name`
+                        // on disk; rendering rewrites it to the local name.
+                        let upstream = lock_by_name.get(name).and_then(|p| p.upstream.as_deref());
+                        let expected = upstream.unwrap_or(name);
                         let valid = meta.as_ref().is_some_and(|m| {
-                            m.name.as_deref() == Some(name) && m.description.is_some()
+                            m.name.as_deref() == Some(expected) && m.description.is_some()
                         });
                         let verification = if !valid {
                             Verification::Invalid
@@ -970,6 +974,7 @@ fn skills(
                         let mut files = files;
                         crate::skills::apply_overlays(
                             name,
+                            upstream,
                             &mut files,
                             &merged.overlay_roots,
                             &merged.customize,

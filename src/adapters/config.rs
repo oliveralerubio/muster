@@ -145,6 +145,57 @@ pub struct SkillCustomization {
     /// Markdown appended to `SKILL.md` after a divider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append: Option<String>,
+    /// Top-level `SKILL.md` frontmatter keys set or replaced at render time
+    /// (`frontmatter = { description = "...", "disable-model-invocation" = false }`).
+    /// Values are strings, booleans, numbers or arrays of those. `name` is not
+    /// allowed: rename a subscribed skill with `rename` on its source instead.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub frontmatter: BTreeMap<String, serde_json::Value>,
+}
+
+impl SkillCustomization {
+    pub fn is_empty(&self) -> bool {
+        self.append.is_none() && self.frontmatter.is_empty()
+    }
+}
+
+/// A frontmatter override key: a plain YAML key (ASCII letters, digits, `-`,
+/// `_`, `.`), never `name`.
+pub fn validate_frontmatter_key(key: &str) -> Result<(), String> {
+    let plain = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !plain {
+        return Err(format!(
+            "frontmatter key `{key}` must use ASCII letters, digits, '-', '_' or '.'"
+        ));
+    }
+    if key == "name" {
+        return Err(
+            "frontmatter key `name` cannot be overridden; rename a subscribed skill with \
+             `rename` on its `[[agents.skills.remote]]` entry"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// A frontmatter override value: a string, boolean, number, or an array of those.
+pub fn validate_frontmatter_value(key: &str, value: &serde_json::Value) -> Result<(), String> {
+    use serde_json::Value;
+    let scalar = |v: &Value| matches!(v, Value::String(_) | Value::Bool(_) | Value::Number(_));
+    let ok = match value {
+        Value::Array(items) => items.iter().all(scalar),
+        other => scalar(other),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "frontmatter `{key}` must be a string, boolean, number or an array of those"
+        ))
+    }
 }
 
 /// `[[agents.skills.remote]]`: one subscribed upstream skills repository.
@@ -167,8 +218,58 @@ pub struct SkillRemote {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Only these skills are vendored. Empty: every skill under `path`.
+    /// Always upstream directory names, even when renamed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+    /// Vendor upstream skills under another local name
+    /// (`rename = { teach = "aprender" }`: upstream directory → local name).
+    /// The local name is used in the skills folder, `skills.lock`, every
+    /// `muster skill` command and the rendered `SKILL.md` frontmatter `name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rename: BTreeMap<String, String>,
+}
+
+impl SkillRemote {
+    /// The local name of upstream skill `upstream`.
+    pub fn local_name<'a>(&'a self, upstream: &'a str) -> &'a str {
+        self.rename.get(upstream).map_or(upstream, String::as_str)
+    }
+
+    /// Check `rename`: valid skill names on both sides, a renamed skill listed
+    /// in `include` (when `include` is set), and no two upstream skills sharing
+    /// one local name.
+    pub fn validate_rename(&self) -> Result<(), String> {
+        let mut targets = std::collections::BTreeSet::new();
+        for (from, to) in &self.rename {
+            for n in [from, to] {
+                if !crate::skills::lock::is_valid_name(n) {
+                    return Err(format!(
+                        "rename: invalid skill name `{n}`: use lowercase letters, digits and '-'"
+                    ));
+                }
+            }
+            if from == to {
+                return Err(format!("rename: `{from}` is renamed to itself"));
+            }
+            if !self.include.is_empty() && !self.include.contains(from) {
+                return Err(format!(
+                    "rename: `{from}` is not in `include` (include lists upstream names)"
+                ));
+            }
+            if !targets.insert(to) {
+                return Err(format!("rename: two skills are renamed to `{to}`"));
+            }
+        }
+        // A target may not shadow another upstream skill kept under its own name.
+        for to in &targets {
+            if !self.rename.contains_key(*to) && self.include.contains(to) {
+                return Err(format!(
+                    "rename: `{to}` is also an included upstream skill of this source"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn validate_git_ref(reference: &str) -> Result<(), String> {
@@ -373,4 +474,58 @@ pub enum AiProviderKind {
     OpenaiCompatible,
     Ollama,
     Google,
+}
+
+#[cfg(test)]
+mod skill_config_tests {
+    use super::*;
+
+    fn remote(include: &[&str], rename: &[(&str, &str)]) -> SkillRemote {
+        SkillRemote {
+            name: "up".into(),
+            url: "u".into(),
+            git_ref: None,
+            path: None,
+            include: include.iter().map(|s| s.to_string()).collect(),
+            rename: rename
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn rename_validation() {
+        assert!(remote(&["teach"], &[("teach", "aprender")])
+            .validate_rename()
+            .is_ok());
+        assert!(remote(&[], &[("teach", "aprender")])
+            .validate_rename()
+            .is_ok());
+        assert_eq!(
+            remote(&[], &[("teach", "aprender")]).local_name("teach"),
+            "aprender"
+        );
+        assert_eq!(remote(&[], &[]).local_name("teach"), "teach");
+        for bad in [
+            remote(&["other"], &[("teach", "aprender")]),
+            remote(&[], &[("teach", "Bad")]),
+            remote(&[], &[("teach", "teach")]),
+            remote(&[], &[("a", "x"), ("b", "x")]),
+            remote(&["a", "b"], &[("a", "b")]),
+        ] {
+            assert!(bad.validate_rename().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn frontmatter_override_validation() {
+        assert!(validate_frontmatter_key("disable-model-invocation").is_ok());
+        assert!(validate_frontmatter_key("name").is_err());
+        assert!(validate_frontmatter_key("a b").is_err());
+        assert!(validate_frontmatter_key("").is_err());
+        assert!(validate_frontmatter_value("k", &serde_json::json!(["a", 1, true])).is_ok());
+        assert!(validate_frontmatter_value("k", &serde_json::json!({"a": 1})).is_err());
+        assert!(validate_frontmatter_value("k", &serde_json::json!([["a"]])).is_err());
+    }
 }

@@ -5,6 +5,7 @@
 //! name = "pdf"
 //! origin = "anthropic"          # "local" for own skills
 //! commit = "<upstream sha>"     # external skills only
+//! upstream = "teach"            # upstream directory, only when renamed
 //! content_hash = "sha256:<hex>"
 //! version = "1.0.0"             # SKILL.md frontmatter `version`, if any
 //! updated_at = "2026-10-14T12:00:00Z"
@@ -26,6 +27,10 @@ pub struct LockEntry {
     pub origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Upstream directory name of a subscribed skill vendored under another
+    /// local name (`rename` on its source). `None`: same as `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
     pub content_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -35,6 +40,11 @@ pub struct LockEntry {
 impl LockEntry {
     pub fn is_local(&self) -> bool {
         self.origin == LOCAL
+    }
+
+    /// The name of this skill in its upstream source.
+    pub fn upstream_name(&self) -> &str {
+        self.upstream.as_deref().unwrap_or(&self.name)
     }
 }
 
@@ -76,11 +86,15 @@ impl SkillsLock {
         })?;
         // A name is joined onto the skills directory: reject anything that is
         // not a single, plain path component (`../x`, `a/b`, NUL, ...).
-        if let Some(bad) = lock.skills.iter().find(|s| !is_valid_name(&s.name)) {
+        if let Some(bad) = lock
+            .skills
+            .iter()
+            .find(|s| !is_valid_name(&s.name) || !s.upstream.as_deref().is_none_or(is_valid_name))
+        {
             return Err(MusterError::InvalidConfig {
                 message: format!(
                     "invalid {FILE_NAME}: skill name {:?} must use lowercase letters, digits and '-'",
-                    bad.name
+                    if is_valid_name(&bad.name) { bad.upstream.as_deref().unwrap_or_default() } else { &bad.name }
                 ),
                 path: Some(path.display().to_string()),
             });
@@ -131,6 +145,7 @@ mod tests {
             name: "zeta".into(),
             origin: LOCAL.into(),
             commit: None,
+            upstream: None,
             content_hash: "sha256:00".into(),
             version: None,
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -139,6 +154,7 @@ mod tests {
             name: "alpha".into(),
             origin: "anthropic".into(),
             commit: Some("abc".into()),
+            upstream: Some("teach".into()),
             content_hash: "sha256:11".into(),
             version: Some("1.0.0".into()),
             updated_at: "2026-01-01T00:00:00Z".into(),

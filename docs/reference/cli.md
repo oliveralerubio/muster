@@ -1224,6 +1224,7 @@ Changes state: yes.
 | `--ref` | `string` | no | Branch or tag to follow (default: the remote's default branch) |
 | `--path` | `string` | no | Directory of the repository holding one directory per skill |
 | `--include` | `list` | no | Only vendor these skills (repeatable or comma-separated) |
+| `--rename` | `list` | no | Vendor an upstream skill under another local name, as upstream=local (repeatable or comma-separated) |
 | `--source-name` | `string` | no | Id of the source in muster.toml and skills.lock (default: from the URL) |
 | `--list` | `bool` | no | List available skills in the remote repository without installing anything |
 
@@ -1250,7 +1251,7 @@ Changes state: no.
 
 ### `muster skill customize`
 
-Customize a skill with text appended to its SKILL.md at render time (upstream stays untouched).
+Customize a skill at render time: append text to its SKILL.md or override frontmatter keys (upstream stays untouched).
 
 Changes state: yes.
 
@@ -1258,6 +1259,8 @@ Changes state: yes.
 |---|---|---|---|
 | `<name>` | `string` | yes | Skill to customize |
 | `--append` | `string` | no | Markdown appended to SKILL.md after a divider |
+| `--frontmatter` | `list` | no | Set a top-level SKILL.md frontmatter key, as key=value (repeatable; true/false and numbers are typed, anything else is text) |
+| `--unset-frontmatter` | `list` | no | Drop a frontmatter override by key (repeatable) |
 | `--clear` | `bool` | no | Remove the customization of this skill |
 
 ### `muster skill file get`

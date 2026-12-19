@@ -182,3 +182,290 @@ fn customize_command_sets_and_clears() {
         .success();
     assert!(!rendered(&env).contains("Hello."));
 }
+
+// ---------------------------------------------------------------------------
+// rename on subscribe
+// ---------------------------------------------------------------------------
+
+fn rendered_skill(env: &MusterEnv, name: &str) -> String {
+    env.run(&["agents", "apply", "--agent", "claude", "--yes"])
+        .assert()
+        .success();
+    std::fs::read_to_string(env.path().join(format!(".claude/skills/{name}/SKILL.md"))).unwrap()
+}
+
+/// Subscribe `foo` of `up` a second time, as source `again`, with `extra` args.
+fn add_again(env: &MusterEnv, up: &tempfile::TempDir, extra: &[&str]) -> std::process::Output {
+    let url = format!("file://{}", up.path().display());
+    let mut args = vec![
+        "skill",
+        "add",
+        "--url",
+        &url,
+        "--ref",
+        "main",
+        "--path",
+        "skills",
+        "--include",
+        "foo",
+        "--source-name",
+        "again",
+        "--yes",
+        "--format",
+        "json",
+    ];
+    args.extend_from_slice(extra);
+    env.run(&args).output().unwrap()
+}
+
+fn lock_entry(env: &MusterEnv, name: &str) -> Option<toml::Table> {
+    let text = std::fs::read_to_string(env.config_dir().join("skills.lock")).unwrap();
+    let lock: toml::Table = toml::from_str(&text).unwrap();
+    lock["skill"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"].as_str() == Some(name))
+        .and_then(|e| e.as_table().cloned())
+}
+
+fn manifest(env: &MusterEnv) -> String {
+    std::fs::read_to_string(env.config_dir().join("muster.toml")).unwrap()
+}
+
+#[test]
+fn renamed_subscription_is_vendored_locked_and_rendered_under_the_local_name() {
+    let (env, up) = subscribed("");
+    // `foo` is taken by the first subscription: without a rename it collides.
+    let out = add_again(&env, &up, &[]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("already exists"), "{stdout}");
+    assert!(stdout.contains("--rename foo="), "{stdout}");
+
+    let out = add_again(&env, &up, &["--rename", "foo=bar"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // Vendored bytes are upstream's, so the hash and `modified` keep working.
+    let vendored = std::fs::read_to_string(env.config_dir().join("skills/bar/SKILL.md")).unwrap();
+    assert_eq!(vendored, BASE);
+    let entry = lock_entry(&env, "bar").expect("bar is locked");
+    assert_eq!(entry["origin"].as_str(), Some("again"));
+    assert_eq!(entry["upstream"].as_str(), Some("foo"));
+    assert!(lock_entry(&env, "foo").unwrap().get("upstream").is_none());
+    assert!(
+        manifest(&env).contains("rename = { foo = \"bar\" }"),
+        "{}",
+        manifest(&env)
+    );
+
+    let md = rendered_skill(&env, "bar");
+    assert!(
+        md.starts_with("---\nname: \"bar\"\ndescription: Foo skill\n---\n"),
+        "{md}"
+    );
+    assert!(rendered_skill(&env, "foo").starts_with("---\nname: foo\n"));
+
+    let (_, list) = env.run_json(&["skill", "list", "--format", "json"]);
+    let bar = list.result()["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "bar")
+        .cloned()
+        .unwrap();
+    assert_eq!(bar["upstream"], "foo", "{bar}");
+    assert_eq!(bar["modified"], false, "{bar}");
+    let (_, eff) = env.run_json(&["effective", "--format", "json"]);
+    assert!(!eff.raw.to_string().contains("drifted"), "{}", eff.raw);
+    assert!(!eff.raw.to_string().contains("\"invalid\""), "{}", eff.raw);
+}
+
+#[test]
+fn renamed_skill_cannot_collide_with_an_existing_name() {
+    let (env, up) = subscribed("");
+    env.run(&["skill", "add", "mine", "--description", "Mine", "--yes"])
+        .assert()
+        .success();
+    let out = add_again(&env, &up, &["--rename", "foo=mine"]);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("skill 'mine' already exists"), "{stdout}");
+    assert!(stdout.contains("another --rename target"), "{stdout}");
+    let out = add_again(&env, &up, &["--rename", "foo=foo"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("renamed to itself"));
+    // A rename of a skill the source does not vendor is refused before writing.
+    let out = add_again(&env, &up, &["--rename", "nope=x"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--rename"));
+    assert!(!manifest(&env).contains("again"));
+}
+
+#[test]
+fn renamed_skill_is_checked_and_updated_from_its_upstream_name() {
+    let (env, up) = subscribed("");
+    let out = add_again(&env, &up, &["--rename", "foo=bar"]);
+    assert!(out.status.success());
+    publish(up.path(), BASE_V2);
+    let (out, check) = env.run_json(&["skill", "check", "bar", "--format", "json"]);
+    assert!(out.status.success(), "{}", check.raw);
+    assert_eq!(
+        check.result()["skills"][0]["status"],
+        "update_available",
+        "{}",
+        check.raw
+    );
+    let (out, update) = env.run_json(&["skill", "update", "bar", "--yes", "--format", "json"]);
+    assert!(out.status.success(), "{}", update.raw);
+    assert_eq!(
+        update.result()["updated"][0]["name"],
+        "bar",
+        "{}",
+        update.raw
+    );
+    let vendored = std::fs::read_to_string(env.config_dir().join("skills/bar/SKILL.md")).unwrap();
+    assert_eq!(vendored, BASE_V2);
+    assert_eq!(
+        lock_entry(&env, "bar").unwrap()["upstream"].as_str(),
+        Some("foo")
+    );
+    let md = rendered_skill(&env, "bar");
+    assert!(md.contains("name: \"bar\""), "{md}");
+    assert!(md.contains("Updated upstream instructions."), "{md}");
+}
+
+#[test]
+fn removing_or_detaching_a_renamed_skill_forgets_its_rename() {
+    let (env, up) = subscribed("");
+    assert!(add_again(&env, &up, &["--rename", "foo=bar"])
+        .status
+        .success());
+    env.run(&["skill", "rm", "bar", "--detach", "--yes"])
+        .assert()
+        .success();
+    assert!(!manifest(&env).contains("again"), "{}", manifest(&env));
+    // As an own skill, its files carry the local name and still render.
+    let vendored = std::fs::read_to_string(env.config_dir().join("skills/bar/SKILL.md")).unwrap();
+    assert!(vendored.starts_with("---\nname: \"bar\"\n"), "{vendored}");
+    let entry = lock_entry(&env, "bar").unwrap();
+    assert_eq!(entry["origin"].as_str(), Some("local"));
+    assert!(entry.get("upstream").is_none());
+    assert!(rendered_skill(&env, "bar").contains("name: \"bar\""));
+
+    env.run(&["skill", "rm", "bar", "--yes"]).assert().success();
+    assert!(add_again(&env, &up, &["--rename", "foo=baz"])
+        .status
+        .success());
+    env.run(&["skill", "rm", "baz", "--yes"]).assert().success();
+    assert!(!manifest(&env).contains("again"), "{}", manifest(&env));
+    assert!(lock_entry(&env, "baz").is_none());
+}
+
+#[test]
+fn manifest_rejects_invalid_renames_and_frontmatter_keys() {
+    let (env, _up) = subscribed("");
+    let path = env.config_dir().join("muster.toml");
+    let good = manifest(&env);
+    for bad in [
+        good.replace(
+            "include = [\"foo\"]",
+            "include = [\"foo\"]\nrename = { other = \"x\" }",
+        ),
+        format!("{good}\n[agents.skills.customize.foo]\nfrontmatter = {{ name = \"x\" }}\n"),
+        format!("{good}\n[agents.skills.customize.foo]\nfrontmatter = {{ k = {{ a = 1 }} }}\n"),
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        let out = env.run(&["skill", "list"]).output().unwrap();
+        assert!(!out.status.success(), "{bad}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// frontmatter overrides
+// ---------------------------------------------------------------------------
+
+#[test]
+fn frontmatter_overrides_are_set_at_render_time_and_cleared() {
+    let (env, _up) = subscribed("");
+    env.run(&[
+        "skill",
+        "customize",
+        "foo",
+        "--frontmatter",
+        "description=Enséñame: \"algo\" # paso a paso",
+        "--frontmatter",
+        "disable-model-invocation=false",
+        "--yes",
+    ])
+    .assert()
+    .success();
+    let text = manifest(&env);
+    assert!(text.contains("disable-model-invocation = false"), "{text}");
+    let md = rendered(&env);
+    assert!(
+        md.starts_with(
+            "---\nname: foo\ndescription: \"Enséñame: \\\"algo\\\" # paso a paso\"\n\
+             disable-model-invocation: false\n---\n## Base\n"
+        ),
+        "{md}"
+    );
+    let vendored = std::fs::read_to_string(env.config_dir().join("skills/foo/SKILL.md")).unwrap();
+    assert_eq!(vendored, BASE);
+    let (_, list) = env.run_json(&["skill", "list", "--format", "json"]);
+    assert_eq!(list.result()["skills"][0]["customized"], true);
+    assert_eq!(list.result()["skills"][0]["modified"], false);
+
+    // Append and frontmatter coexist; unsetting one key keeps the rest.
+    env.run(&["skill", "customize", "foo", "--append", "Extra.", "--yes"])
+        .assert()
+        .success();
+    env.run(&[
+        "skill",
+        "customize",
+        "foo",
+        "--unset-frontmatter",
+        "description",
+        "--yes",
+    ])
+    .assert()
+    .success();
+    let md = rendered(&env);
+    assert!(md.contains("description: Foo skill\n"), "{md}");
+    assert!(md.contains("disable-model-invocation: false\n"), "{md}");
+    assert!(md.contains("Extra."), "{md}");
+
+    env.run(&[
+        "skill",
+        "customize",
+        "foo",
+        "--frontmatter",
+        "name=x",
+        "--yes",
+    ])
+    .assert()
+    .failure();
+    env.run(&["skill", "customize", "foo", "--clear", "--yes"])
+        .assert()
+        .success();
+    assert_eq!(rendered(&env), BASE);
+    assert!(!manifest(&env).contains("customize"), "{}", manifest(&env));
+}
+
+#[test]
+fn frontmatter_overrides_merge_by_key_across_layers() {
+    let (env, _up) = subscribed(
+        "\n[agents.skills.customize.foo]\nfrontmatter = { description = \"team\", version = \"1\" }\n\
+         [machines.laptop]\nrecipient = 'age1laptop'\nplatform = 'linux-x86_64'\n\
+         muster_version = '0.1.0'\nprofile = 'work'\n\
+         [profiles.work.agents.skills.customize.foo]\nfrontmatter = { description = \"work\" }\n",
+    );
+    std::fs::create_dir_all(env.path().join(".local/state/muster")).unwrap();
+    std::fs::write(env.path().join(".local/state/muster/machine"), "laptop\n").unwrap();
+    let md = rendered(&env);
+    assert!(md.contains("description: \"work\"\n"), "{md}");
+    assert!(md.contains("version: \"1\"\n"), "{md}");
+}

@@ -17,17 +17,21 @@ name = "anthropic"                         # source id
 url = "https://github.com/org/skills"      # any git URL
 ref = "main"                               # optional branch or tag
 path = "skills"                            # optional folder inside the repo
-include = ["pdf"]                          # optional: only these skills
+include = ["pdf", "teach"]                 # optional: only these skills (upstream names)
+rename = { teach = "learn" }               # optional: upstream name = local name
 ```
 
-`skills.lock` (next to `muster.toml`, committed to Git) records for each skill its `origin` (`local` or the source id), upstream `commit`, `content_hash` (`sha256:` over its files), `version` (from `SKILL.md` frontmatter) and `updated_at`.
+`skills.lock` (next to `muster.toml`, committed to Git) records for each skill its `origin` (`local` or the source id), upstream `commit`, `content_hash` (`sha256:` over its files), `version` (from `SKILL.md` frontmatter) and `updated_at`, plus `upstream` (the upstream folder name) when the skill is renamed.
+
+**Renamed subscriptions.** `rename` vendors an upstream skill under another local name, for example when the name is already taken by another skill or you want it in your own language. `include` keeps the upstream names. The skill lives at `skills/<local>/`, is locked as `<local>` (with `upstream = "<upstream>"`), and every command (`skill list`, `check`, `update`, `rm`, `customize`, toggles) uses the local name. The vendored files stay byte for byte upstream's, so updates and `modified` detection work as usual; the `name` in the rendered `SKILL.md` frontmatter is rewritten to the local name when the skill is installed. A rename target that already exists in the config repo is refused. Detaching a renamed skill (`skill rm --detach`) writes the local name into its `SKILL.md`.
 
 | Command | What it does |
 |---|---|
 | `muster skill list` | List every skill with origin, version, last update and status. Offline. |
 | `muster skill add <name> [--description <text>]` | Scaffold an own skill at `skills/<name>/SKILL.md`. |
 | `muster skill add <owner>/<repo>[@<skill>] [--list] [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to a GitHub repository of skills (or preview available skills with `--list`). Auto-discovers root subdirs, `skills/`, `.agents/skills/`, `.claude/skills/`, and single-skill root `SKILL.md` when `--path` is omitted, and defaults source IDs to `<owner>-<repo>`. |
-| `muster skill add --url <git-url> [--list] [--ref <ref>] [--path <dir>] [--include <skill>]` | Subscribe to any Git repository URL (HTTPS, SSH, or `file://`) or preview it with `--list`. |
+| `muster skill add --url <git-url> [--list] [--ref <ref>] [--path <dir>] [--include <skill>] [--rename <upstream>=<local>]` | Subscribe to any Git repository URL (HTTPS, SSH, or `file://`) or preview it with `--list`. `--rename` (repeatable) vendors a skill under another local name. |
+| `muster skill customize <name> [--append <text>] [--frontmatter <key>=<value>] [--unset-frontmatter <key>] [--clear]` | Change how a skill is rendered without touching its vendored files. See below. |
 | `muster skill import <name> [--adapter <id>]` / `--all` | Bring skills installed directly in an agent's skills folder (not managed by Muster) under Muster. When `~/.agents/.skill-lock.json` (written by `npx skills`) says which repository a skill came from, it is subscribed to that repository so it keeps receiving updates (the result reports `replaced_local_copy` when your copy differed from upstream); otherwise it is copied in as an own skill. `--all` imports every importable one in a single commit. The original folder is left untouched; `skill list` shows these under `unmanaged`, with their `source`. |
 | `muster skill auto-update on\|off` | Let `muster sync` (including a scheduled one) apply upstream updates of subscribed skills unattended. See below. |
 | `muster skill pin <name>` | Record the reviewed files of an own skill in `skills.lock` after editing. |
@@ -38,6 +42,20 @@ include = ["pdf"]                          # optional: only these skills
 Editing an own skill through Muster (`skill file set`, or the panel) re-pins it in `skills.lock` in the same commit, so the edit spreads on the next sync. Edits made on this machine outside Muster (by hand, by an agent, committed with plain git) are pinned by the next `muster sync` before it publishes them. An edit that reaches a machine from the remote without its pin is skipped with `skill_verification_failed` until someone reviews it and runs `muster skill pin <name>`. Subscribed skills use `skill update` and are never re-pinned.
 
 **Auto-update.** With `[agents.skills] auto_update = true` (`muster skill auto-update on`), `muster sync` checks the subscribed sources after pulling and before pushing, updates the skills, pushes the commit and applies the new files in the same run, and lists them as `skills_updated`. It needs no `--yes`, so a scheduled sync (`muster schedule enable`) keeps skills current; `--yes` is not used because it would also approve new hooks and MCP servers. Locally modified skills are skipped with a warning, never overwritten; an unreachable source is a warning, not a failure; in a team only admins update skills. It is off by default; see [ADR 0004](../adr/0004-skill-auto-update.md).
+
+**Customizations.** A skill (own or subscribed) can be changed at render time while its vendored files and pin stay untouched, so upstream updates keep applying cleanly:
+
+```toml
+[agents.skills.customize.learn]
+append = "## Team rules\nAlways cite sources."   # appended to SKILL.md after a divider
+frontmatter = { description = "Enséñame un tema paso a paso", disable-model-invocation = false }
+```
+
+- `append` (`--append`) adds Markdown at the end of `SKILL.md`.
+- `frontmatter` (`--frontmatter key=value`, repeatable) sets or replaces top-level `SKILL.md` frontmatter keys. Values are strings, booleans, numbers or arrays of those; on the command line `true`, `false`, numbers and TOML literals keep their type and anything else is text. Strings are written double-quoted and escaped, so the result is always valid YAML. `name` cannot be overridden (use `rename`). `--unset-frontmatter <key>` drops one override, `--clear` drops the whole customization.
+- File overlays: files under `skill-overlays/<name>/` in the config repo are added to (or replace files of) the rendered skill, and `skill-overlays/<name>/SKILL.append.md` is appended like `append`.
+
+Customizations in profiles merge with the team's by skill, and `frontmatter` merges key by key. `skill list` reports them as `customized`. Run `muster sync` (or `muster agents apply`) to render them.
 
 Every command accepts `--format json`, `--dry-run` and `--yes`.
 

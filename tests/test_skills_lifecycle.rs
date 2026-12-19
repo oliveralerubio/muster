@@ -1248,6 +1248,7 @@ fn upstream_skill_and_read_upstream() {
         git_ref: None,
         path: Some("skills".into()),
         include: vec![],
+        rename: Default::default(),
     };
 
     let checkout = Checkout {

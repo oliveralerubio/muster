@@ -550,6 +550,7 @@ mod tests {
             git_ref: None,
             path: path.map(str::to_owned),
             include: Vec::new(),
+            rename: Default::default(),
         }
     }
 

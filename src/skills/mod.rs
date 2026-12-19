@@ -95,7 +95,7 @@ pub fn is_customized(
     roots: &[std::path::PathBuf],
     customize: &BTreeMap<String, crate::adapters::config::SkillCustomization>,
 ) -> bool {
-    customize.get(name).is_some_and(|c| c.append.is_some())
+    customize.get(name).is_some_and(|c| !c.is_empty())
         || roots
             .iter()
             .any(|r| crate::platform::is_dir(&r.join(OVERLAY_DIR).join(name)))
@@ -103,10 +103,14 @@ pub fn is_customized(
 
 /// Stitch overlays on top of a verified skill's files, in memory only: file
 /// overlays of each root first (add or replace files, `SKILL.append.md`
-/// appended to `SKILL.md`), then the manifest `append`. The vendored files and
-/// their lock pin are never touched.
+/// appended to `SKILL.md`), then the manifest `append`, then the frontmatter
+/// rewrites: `name` becomes the local name of a renamed subscribed skill
+/// (`upstream` is its upstream directory name, from `skills.lock`), and the
+/// manifest `frontmatter` keys are set. The vendored files and their lock pin
+/// are never touched.
 pub fn apply_overlays(
     name: &str,
+    upstream: Option<&str>,
     files: &mut BTreeMap<String, String>,
     roots: &[std::path::PathBuf],
     customize: &BTreeMap<String, crate::adapters::config::SkillCustomization>,
@@ -119,7 +123,8 @@ pub fn apply_overlays(
         }
         files.extend(overlay);
     }
-    if let Some(text) = customize.get(name).and_then(|c| c.append.clone()) {
+    let custom = customize.get(name);
+    if let Some(text) = custom.and_then(|c| c.append.clone()) {
         appends.push(text);
     }
     for text in appends {
@@ -127,7 +132,146 @@ pub fn apply_overlays(
             *md = stitch_skill_append(md, &text);
         }
     }
+    let mut sets: Vec<(&str, String)> = Vec::new();
+    if upstream.is_some_and(|u| u != name) {
+        sets.push(("name", yaml_value(&serde_json::Value::String(name.into()))));
+    }
+    if let Some(custom) = custom {
+        for (key, value) in &custom.frontmatter {
+            sets.push((key, yaml_value(value)));
+        }
+    }
+    if !sets.is_empty() {
+        if let Some(md) = files.get_mut("SKILL.md") {
+            *md = set_frontmatter(md, &sets);
+        }
+    }
     Ok(())
+}
+
+/// A JSON value as a YAML flow value: strings double-quoted with every
+/// character YAML could misread escaped, numbers and booleans plain, arrays in
+/// flow style.
+pub fn yaml_value(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            let mut out = String::with_capacity(text.len() + 2);
+            out.push('"');
+            for c in text.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\t' => out.push_str("\\t"),
+                    '\r' => out.push_str("\\r"),
+                    c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}') => {
+                        out.push_str(&format!("\\u{:04x}", c as u32));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(yaml_value).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Null => "null".into(),
+        Value::Object(_) => yaml_value(&Value::String(value.to_string())),
+        other => other.to_string(),
+    }
+}
+
+/// Top-level key of a frontmatter line, if the line starts one (`key: ...` at
+/// column 0, the key optionally quoted).
+fn frontmatter_key(line: &str) -> Option<&str> {
+    if line.starts_with([' ', '\t', '#', '-']) {
+        return None;
+    }
+    let (key, _) = line.split_once(':')?;
+    let key = key.trim_end();
+    let key = key
+        .strip_prefix('"')
+        .and_then(|k| k.strip_suffix('"'))
+        .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
+        .unwrap_or(key);
+    (!key.is_empty()).then_some(key)
+}
+
+/// Set top-level keys of a `SKILL.md` YAML frontmatter to already rendered
+/// YAML values. An existing key is replaced in place together with its
+/// continuation lines (block scalars, lists, nested maps); a new key goes at
+/// the end of the block. Without frontmatter, one is added.
+pub fn set_frontmatter(content: &str, sets: &[(&str, String)]) -> String {
+    let eol = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let trimmed = content.trim_start();
+    let lead = &content[..content.len() - trimmed.len()];
+    let block = trimmed.strip_prefix("---").and_then(|rest| {
+        let body = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))?;
+        let end = if body.starts_with("---") {
+            0
+        } else {
+            body.find("\n---")? + 1
+        };
+        Some((&body[..end], &body[end..]))
+    });
+    let Some((fm, tail)) = block else {
+        let mut out = format!("---{eol}");
+        for (key, value) in sets {
+            out.push_str(&format!("{key}: {value}{eol}"));
+        }
+        out.push_str(&format!("---{eol}"));
+        out.push_str(content);
+        return out;
+    };
+    // Group lines by the top-level key that owns them.
+    let mut groups: Vec<(Option<String>, Vec<&str>)> = Vec::new();
+    for line in fm.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        match frontmatter_key(bare) {
+            Some(key) => groups.push((Some(key.to_string()), vec![line])),
+            None => match groups.last_mut() {
+                Some((_, lines)) => lines.push(line),
+                None => groups.push((None, vec![line])),
+            },
+        }
+    }
+    let mut out = String::from(lead);
+    out.push_str("---");
+    out.push_str(eol);
+    let mut done = std::collections::BTreeSet::new();
+    for (key, lines) in &groups {
+        let set = key
+            .as_deref()
+            .and_then(|k| sets.iter().find(|(name, _)| *name == k));
+        match set {
+            Some((name, value)) => {
+                // Only the first occurrence is kept; a duplicate key is dropped.
+                if done.insert(*name) {
+                    out.push_str(&format!("{name}: {value}{eol}"));
+                }
+            }
+            None => lines.iter().for_each(|l| out.push_str(l)),
+        }
+    }
+    if !fm.is_empty() && !fm.ends_with('\n') {
+        out.push_str(eol);
+    }
+    for (key, value) in sets {
+        if !done.contains(key) {
+            out.push_str(&format!("{key}: {value}{eol}"));
+        }
+    }
+    out.push_str(tail);
+    out
 }
 
 /// Join the base `SKILL.md` and an appended section.
@@ -306,5 +450,83 @@ mod tests {
         let text_bool = "---\nname: my-skill\ndescription: A test\ndeprecated: true\n---\nBody";
         let meta = parse_frontmatter(text_bool).unwrap();
         assert_eq!(meta.deprecated.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn set_frontmatter_replaces_keys_with_their_continuation_lines() {
+        let md = "---\nname: teach\ndescription: >\n  English text\n  more\ndisable-model-invocation: true\nallowed:\n  - a\n---\nBody\n";
+        let out = set_frontmatter(
+            md,
+            &[
+                ("name", yaml_value(&serde_json::json!("aprender"))),
+                (
+                    "description",
+                    yaml_value(&serde_json::json!("Enséñame: \"algo\"\nya")),
+                ),
+                (
+                    "disable-model-invocation",
+                    yaml_value(&serde_json::json!(false)),
+                ),
+                ("tags", yaml_value(&serde_json::json!(["x", 2]))),
+            ],
+        );
+        assert_eq!(
+            out,
+            "---\nname: \"aprender\"\ndescription: \"Enséñame: \\\"algo\\\"\\nya\"\n\
+             disable-model-invocation: false\nallowed:\n  - a\ntags: [\"x\", 2]\n---\nBody\n"
+        );
+        let meta = parse_frontmatter(&out).unwrap();
+        assert_eq!(meta.name.as_deref(), Some("aprender"));
+    }
+
+    #[test]
+    fn set_frontmatter_keeps_crlf_adds_missing_block_and_drops_duplicates() {
+        let crlf = "---\r\nname: a\r\nname: b\r\ndescription: d\r\n---\r\nBody\r\n";
+        let out = set_frontmatter(crlf, &[("name", "\"c\"".into())]);
+        assert_eq!(
+            out,
+            "---\r\nname: \"c\"\r\ndescription: d\r\n---\r\nBody\r\n"
+        );
+        let bare = set_frontmatter("Body\n", &[("description", "\"d\"".into())]);
+        assert_eq!(bare, "---\ndescription: \"d\"\n---\nBody\n");
+        let empty = set_frontmatter("---\n---\nBody\n", &[("k", "1".into())]);
+        assert_eq!(empty, "---\nk: 1\n---\nBody\n");
+    }
+
+    #[test]
+    fn yaml_strings_escape_everything_yaml_could_misread() {
+        assert_eq!(yaml_value(&serde_json::json!("true")), "\"true\"");
+        assert_eq!(
+            yaml_value(&serde_json::json!("a\\b\t\u{7}\u{2028}")),
+            "\"a\\\\b\\t\\u0007\\u2028\""
+        );
+        assert_eq!(yaml_value(&serde_json::json!(1.5)), "1.5");
+    }
+
+    #[test]
+    fn apply_overlays_renames_and_sets_frontmatter_without_touching_others() {
+        use crate::adapters::config::SkillCustomization;
+        let base = "---\nname: teach\ndescription: English\n---\nBody\n";
+        let mut files = BTreeMap::from([("SKILL.md".to_string(), base.to_string())]);
+        let customize = BTreeMap::from([(
+            "aprender".to_string(),
+            SkillCustomization {
+                append: None,
+                frontmatter: BTreeMap::from([(
+                    "description".to_string(),
+                    serde_json::json!("Español"),
+                )]),
+            },
+        )]);
+        apply_overlays("aprender", Some("teach"), &mut files, &[], &customize).unwrap();
+        assert_eq!(
+            files["SKILL.md"],
+            "---\nname: \"aprender\"\ndescription: \"Español\"\n---\nBody\n"
+        );
+        assert!(is_customized("aprender", &[], &customize));
+        // Not renamed, not customized: untouched.
+        let mut files = BTreeMap::from([("SKILL.md".to_string(), base.to_string())]);
+        apply_overlays("teach", None, &mut files, &[], &customize).unwrap();
+        assert_eq!(files["SKILL.md"], base);
     }
 }

@@ -3026,7 +3026,13 @@ fn read_user_skills(
             return Ok(SkillOutcome::Invalid(diags));
         }
         // Overlays go on after the pin check so upstream hashes stay clean.
-        crate::skills::apply_overlays(name, &mut files, &merged.overlay_roots, &merged.customize)?;
+        crate::skills::apply_overlays(
+            name,
+            pin.and_then(|p| p.upstream.as_deref()),
+            &mut files,
+            &merged.overlay_roots,
+            &merged.customize,
+        )?;
         Ok(SkillOutcome::Ok(name.clone(), files))
     };
 

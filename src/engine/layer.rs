@@ -253,6 +253,8 @@ pub fn merge(layers: &[Layer]) -> Merged {
                 if custom.append.is_some() {
                     entry.append = custom.append.clone();
                 }
+                // Frontmatter keys merge one by one: a later layer replaces a key.
+                entry.frontmatter.extend(custom.frontmatter.clone());
             }
             // A layer with only `customize` entries has no source of its own.
             if !skills.source.is_empty() {

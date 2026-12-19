@@ -63,3 +63,27 @@ ending in `~`, `.bak`, `.orig`, `.rej`, `.swp`, `.swo`, or `.tmp`, names
 containing `.bak-`, and directories `node_modules` and `__pycache__` are
 ignored at every depth. Binary files are unsupported. An unreadable skill is
 skipped with a warning and its previously installed copy is preserved.
+
+## Amendment — renamed subscriptions and frontmatter overrides
+
+A subscribed skill can be vendored under a local name other than its upstream
+folder (`rename = { <upstream> = "<local>" }` on its `[[agents.skills.remote]]`
+entry, `muster skill add --rename`). The local name is the skill's identity
+everywhere: its folder, its `skills.lock` entry, the status cache, toggles,
+customizations and every command. The lock entry records the upstream folder
+in `upstream`, so `check` and `update` keep reading the right upstream skill
+even if `rename` is later edited; `include` keeps upstream names because it
+selects from the upstream repository.
+
+The vendored files remain byte for byte upstream's, so `content_hash`,
+`modified` and the update rules are unchanged. The frontmatter `name` is
+rewritten to the local name only at render time, after verification, like
+other overlays. For the same reason `[agents.skills.customize.<name>]`
+gained `frontmatter`, a table of top-level frontmatter keys set at render
+time: changing a description or `disable-model-invocation` must not turn an
+upstream skill into a modified one that stops receiving updates. `name` is
+excluded from `frontmatter` so a skill has one way to change its name.
+
+Older Muster versions reject the new `rename`, `frontmatter` and lock
+`upstream` keys (`deny_unknown_fields`): every machine must run a version that
+knows them before the config uses them.

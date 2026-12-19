@@ -414,14 +414,16 @@ pub fn check_with_sources(
             }
         };
         let (upstream, skill, commit) = match sources.checkout(&entry.origin) {
-            Ok((remote, checkout)) => match read_upstream(&checkout, &remote, &entry.name) {
-                Ok(Some(skill)) => (skill.upstream(), Some(skill), Some(checkout.commit)),
-                Ok(None) => (Upstream::Missing, None, Some(checkout.commit)),
-                Err(e) => {
-                    unreachable(&entry.origin, e.to_string());
-                    (Upstream::Unreachable, None, None)
+            Ok((remote, checkout)) => {
+                match read_upstream(&checkout, &remote, entry.upstream_name()) {
+                    Ok(Some(skill)) => (skill.upstream(), Some(skill), Some(checkout.commit)),
+                    Ok(None) => (Upstream::Missing, None, Some(checkout.commit)),
+                    Err(e) => {
+                        unreachable(&entry.origin, e.to_string());
+                        (Upstream::Unreachable, None, None)
+                    }
                 }
-            },
+            }
             Err(e) => {
                 unreachable(&entry.origin, e);
                 (Upstream::Unreachable, None, None)
@@ -514,6 +516,8 @@ impl SkillDiff {
 #[derive(Debug, Clone)]
 pub struct PlannedUpdate {
     pub name: String,
+    /// Upstream directory name when the skill is vendored under another name.
+    pub upstream: Option<String>,
     pub origin: String,
     pub commit: String,
     pub skill: UpstreamSkill,
@@ -654,7 +658,7 @@ pub fn plan_update_with_sources(
                 continue;
             }
         };
-        let upstream = read_upstream(&checkout, &remote, &entry.name)?;
+        let upstream = read_upstream(&checkout, &remote, entry.upstream_name())?;
         let disk = if upstream.is_some() {
             Some(read_skill_files(&skill_dir)?)
         } else {
@@ -703,6 +707,7 @@ pub fn plan_update_with_sources(
                 plan.planned.push(PlannedUpdate {
                     diff: SkillDiff::between(&disk, &skill.files),
                     name: entry.name.clone(),
+                    upstream: entry.upstream.clone(),
                     origin: entry.origin.clone(),
                     commit: checkout.commit.clone(),
                     skill,
@@ -755,6 +760,7 @@ pub fn apply_update(
             name: p.name.clone(),
             origin: p.origin.clone(),
             commit: Some(p.commit.clone()),
+            upstream: p.upstream.clone(),
             content_hash: p.skill.hash.clone(),
             version: p.skill.version.clone(),
             updated_at: updated_at.to_string(),
@@ -825,6 +831,7 @@ mod tests {
                             git_ref: Some("main".into()),
                             path: Some("skills/a".into()),
                             include: Vec::new(),
+                            rename: Default::default(),
                         },
                         SkillRemote {
                             name: "repo-a-sub2".into(),
@@ -832,6 +839,7 @@ mod tests {
                             git_ref: Some("main".into()),
                             path: Some("skills/b".into()),
                             include: Vec::new(),
+                            rename: Default::default(),
                         },
                         SkillRemote {
                             name: "repo-b".into(),
@@ -839,6 +847,7 @@ mod tests {
                             git_ref: None,
                             path: None,
                             include: Vec::new(),
+                            rename: Default::default(),
                         },
                     ],
                 }),

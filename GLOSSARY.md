@@ -137,12 +137,19 @@ _Avoid_: orphan skill, foreign skill
 The opt-in `[agents.skills] auto_update` setting: `muster sync` updates subscribed skills unattended, between pull and push. Locally modified skills are skipped, never forced, and it is separate from the global `--yes`.
 _Avoid_: auto-upgrade
 
+**Skill customization**:
+A render-time change to a skill declared in `[agents.skills.customize.<name>]` (`append`, `frontmatter`) or under `skill-overlays/<name>/`. The vendored files and their pin stay untouched, so upstream updates keep applying.
+_Avoid_: patch, fork
+
+**Renamed subscription**:
+A subscribed skill vendored under a local name different from its upstream folder (`rename` on its source). The local name is used everywhere; only `include` and the lock's `upstream` keep the upstream name.
+
 **Vendored skill**:
 A skill copied from an external Git repository into the config repository's skills folder, so the engine and adapters treat it exactly like an own skill and every machine receives it through the normal sync.
 _Avoid_: downloaded skill, cached skill
 
 **`skills.lock`**:
-The versioned TOML file next to `muster.toml` that pins each skill's `origin` (`local` or the source id), upstream `commit`, `content_hash`, `version` and `updated_at`. Apply verifies each skill against this hash; missing or mismatching pins skip the skill and keep its previous copy. Authors explicitly accept own-skill edits with `muster skill pin <name>`.
+The versioned TOML file next to `muster.toml` that pins each skill's `origin` (`local` or the source id), upstream `commit`, `content_hash`, `version` and `updated_at`, plus `upstream` (the upstream folder name) for a renamed subscription. Apply verifies each skill against this hash; missing or mismatching pins skip the skill and keep its previous copy. Authors explicitly accept own-skill edits with `muster skill pin <name>`.
 
 **Skill status**:
 The last known state of a subscribed skill: `local`, `up_to_date`, `update_available`, `deprecated` (upstream frontmatter marks it deprecated; wins over `update_available`), `upstream_removed`, or `unknown` (never checked, or the source was unreachable at the last `skill check`, which reports `unknown` and keeps the cached last-known status so an offline `skill list` still shows it). Separately, a skill whose files no longer match `skills.lock` is reported with the boolean `modified: true` — a flag, not a lifecycle status; `skill update` refuses to overwrite it without `--force`. Unreviewed skills (missing pins or changed hashes) are skipped by sync, reported separately in convergence, and keep their previously installed copy; this is not another lifecycle status. Empty directories are ignored. Upstream changes still require an explicit command.

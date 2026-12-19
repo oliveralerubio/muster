@@ -108,6 +108,13 @@ pub const ADD: CommandSpec = CommandSpec {
             false,
         ),
         param(
+            "rename",
+            "Vendor an upstream skill under another local name, as upstream=local (repeatable or comma-separated)",
+            ParamKind::List,
+            false,
+            false,
+        ),
+        param(
             "source-name",
             "Id of the source in muster.toml and skills.lock (default: from the URL)",
             ParamKind::String,
@@ -181,13 +188,27 @@ pub const AUTO_UPDATE: CommandSpec = CommandSpec {
 
 pub const CUSTOMIZE: CommandSpec = CommandSpec {
     name: "skill.customize",
-    about: "Customize a skill with text appended to its SKILL.md at render time (upstream stays untouched)",
+    about: "Customize a skill at render time: append text to its SKILL.md or override frontmatter keys (upstream stays untouched)",
     params: &[
         param("name", "Skill to customize", ParamKind::String, true, true),
         param(
             "append",
             "Markdown appended to SKILL.md after a divider",
             ParamKind::String,
+            false,
+            false,
+        ),
+        param(
+            "frontmatter",
+            "Set a top-level SKILL.md frontmatter key, as key=value (repeatable; true/false and numbers are typed, anything else is text)",
+            ParamKind::List,
+            false,
+            false,
+        ),
+        param(
+            "unset-frontmatter",
+            "Drop a frontmatter override by key (repeatable)",
+            ParamKind::List,
             false,
             false,
         ),
@@ -656,12 +677,20 @@ fn add_remote_entry(skills: &mut Table, remote: &SkillRemote) -> Result<(), Must
         }
         table.insert("include", toml_edit::value(include));
     }
+    if !remote.rename.is_empty() {
+        let mut rename = toml_edit::InlineTable::new();
+        for (from, to) in &remote.rename {
+            rename.insert(from, to.as_str().into());
+        }
+        table.insert("rename", toml_edit::value(rename));
+    }
     list.push(table);
     Ok(())
 }
 
-/// Stop following `skill` from source `origin`: drop it from `include`, and
-/// drop the whole source once none of its skills remain locked.
+/// Stop following upstream skill `skill` from source `origin`: drop it from
+/// `include` and `rename`, and drop the whole source once none of its skills
+/// remain locked.
 fn forget_remote_skill(skills: &mut Table, origin: &str, skill: &str, source_unused: bool) {
     let Some(list) = skills
         .get_mut("remote")
@@ -676,6 +705,20 @@ fn forget_remote_skill(skills: &mut Table, origin: &str, skill: &str, source_unu
         if let Some(include) = table.get_mut("include").and_then(Item::as_array_mut) {
             include.retain(|v| v.as_str() != Some(skill));
             include.fmt();
+        }
+        let rename_empty = match table.get_mut("rename") {
+            Some(Item::Value(toml_edit::Value::InlineTable(t))) => {
+                t.remove(skill);
+                t.is_empty()
+            }
+            Some(Item::Table(t)) => {
+                t.remove(skill);
+                t.is_empty()
+            }
+            _ => false,
+        };
+        if rename_empty {
+            table.remove("rename");
         }
     }
     if list.is_empty() {
@@ -714,6 +757,7 @@ fn skill_view(
     json!({
         "name": name,
         "origin": entry.map_or(lock::LOCAL, |e| e.origin.as_str()),
+        "upstream": entry.and_then(|e| e.upstream.clone()),
         "version": version,
         "commit": entry.and_then(|e| e.commit.clone()),
         "updated_at": entry.map(|e| e.updated_at.clone()),
@@ -797,7 +841,7 @@ pub fn listing(ctx: &mut Context) -> Result<Value, MusterError> {
         .count();
     let sources: Vec<Value> = remotes(&manifest)
         .iter()
-        .map(|r| json!({ "name": r.name, "url": r.url, "ref": r.git_ref, "path": r.path, "include": r.include }))
+        .map(|r| json!({ "name": r.name, "url": r.url, "ref": r.git_ref, "path": r.path, "include": r.include, "rename": r.rename }))
         .collect();
     let managed: BTreeSet<&str> = names.iter().map(|n| n.as_str()).collect();
     let provenance = read_provenance(ctx);
@@ -1081,6 +1125,7 @@ fn own_skill_pin(dir: &std::path::Path, name: &str) -> Result<LockEntry, MusterE
         name: name.to_owned(),
         origin: lock::LOCAL.into(),
         commit: None,
+        upstream: None,
         content_hash: content_hash(&files),
         version: metadata.version,
         updated_at: now(),
@@ -1212,6 +1257,7 @@ fn add_local(
         name: name.clone(),
         origin: lock::LOCAL.into(),
         commit: None,
+        upstream: None,
         content_hash: content_hash(&files),
         version: None,
         updated_at: now(),
@@ -1789,6 +1835,7 @@ fn import_from(
                                 git_ref: None,
                                 path: prov.path.clone(),
                                 include: Vec::new(),
+                                rename: Default::default(),
                             },
                             true,
                         )
@@ -1915,6 +1962,7 @@ fn import_from(
             name: v.name.clone(),
             origin: plans[v.plan].remote.name.clone(),
             commit: Some(checkouts[v.plan].commit.clone()),
+            upstream: None,
             content_hash: v.skill.hash.clone(),
             version: v.skill.version.clone(),
             updated_at: updated_at.clone(),
@@ -1936,6 +1984,7 @@ fn import_from(
             name: name.clone(),
             origin: lock::LOCAL.into(),
             commit: None,
+            upstream: None,
             content_hash: content_hash(&prep.files),
             version: prep
                 .files
@@ -2103,12 +2152,32 @@ fn build_remote_request(
     if let Some(reference) = &git_ref {
         crate::adapters::config::validate_git_ref(reference).map_err(MusterError::Usage)?;
     }
+    let mut rename = BTreeMap::new();
+    for item in params.get_list("rename") {
+        for pair in item.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((from, to)) = pair.split_once('=') else {
+                return Err(MusterError::Usage(format!(
+                    "--rename `{pair}` must be upstream=local (for example teach=aprender)"
+                )));
+            };
+            let (from, to) = (
+                validate_skill_name(from.trim())?,
+                validate_skill_name(to.trim())?,
+            );
+            if rename.insert(from.clone(), to).is_some() {
+                return Err(MusterError::Usage(format!(
+                    "--rename names upstream skill `{from}` twice"
+                )));
+            }
+        }
+    }
     let remote = SkillRemote {
         name: source_name,
         url: target.url.clone(),
         git_ref,
         path: explicit_path.clone(),
         include,
+        rename,
     };
     Ok((remote, explicit_path))
 }
@@ -2162,6 +2231,16 @@ fn fetch_and_discover(
         }
         remote.include.clone()
     };
+    if let Some(missing) = remote.rename.keys().find(|n| !wanted.contains(n)) {
+        return Err(MusterError::Usage(format!(
+            "--rename: skill '{missing}' is not vendored from source '{}' (available: {})",
+            remote.name,
+            wanted.join(", ")
+        )));
+    }
+    remote
+        .validate_rename()
+        .map_err(|e| MusterError::Usage(format!("--{e}")))?;
     Ok((checkout, wanted))
 }
 
@@ -2188,7 +2267,8 @@ fn list_remote(
             MusterError::Operational(format!("cannot read upstream skill '{name}'"))
         })?;
         listed.push(json!({
-            "name": name,
+            "name": remote.local_name(name),
+            "upstream": remote.rename.contains_key(name).then_some(name),
             "description": meta.description,
             "version": meta.version,
             "deprecated": meta.deprecated,
@@ -2231,7 +2311,8 @@ fn add_remote(
         fetch_and_discover(ctx, &mut remote, explicit_path.as_deref(), fetcher)?;
     let (dir, _) = skills_dir(ctx, manifest)?;
     let mut lock = SkillsLock::load(&ctx.config_dir)?;
-    let mut vendored = Vec::new();
+    // (local name, upstream name when renamed, files)
+    let mut vendored: Vec<(String, Option<String>, _)> = Vec::new();
     for name in &wanted {
         if validate_skill_name(name).is_err() {
             ctx.diag(Diagnostic::new(
@@ -2241,15 +2322,25 @@ fn add_remote(
             ));
             continue;
         }
-        if crate::platform::exists(&dir.join(name)) || lock.get(name).is_some() {
+        let local = remote.local_name(name).to_string();
+        let renamed = (local != *name).then(|| name.clone());
+        if crate::platform::exists(&dir.join(&local))
+            || lock.get(&local).is_some()
+            || vendored.iter().any(|(n, _, _)| *n == local)
+        {
+            let hint = if renamed.is_some() {
+                format!("pick another --rename target for '{name}'")
+            } else {
+                format!("narrow --include or vendor it under another name with --rename {name}=<new-name>")
+            };
             return Err(MusterError::Usage(format!(
-                "skill '{name}' already exists in the config repo; remove it first or narrow --include"
+                "skill '{local}' already exists in the config repo; remove it first or {hint}"
             )));
         }
         let skill = read_upstream(&checkout, &remote, name)?.ok_or_else(|| {
             MusterError::Operational(format!("cannot read upstream skill '{name}'"))
         })?;
-        vendored.push((name.clone(), skill));
+        vendored.push((local, renamed, skill));
     }
     if vendored.is_empty() {
         return Err(no_skills_error(&source_name, explicit_path.as_deref()));
@@ -2259,7 +2350,7 @@ fn add_remote(
         "url": remote.url,
         "path": remote.path.as_deref().unwrap_or("."),
         "commit": checkout.commit,
-        "skills": vendored.iter().map(|(n, s)| json!({ "name": n, "version": s.version })).collect::<Vec<_>>(),
+        "skills": vendored.iter().map(|(n, u, s)| json!({ "name": n, "upstream": u, "version": s.version })).collect::<Vec<_>>(),
     });
     if ctx.dry_run {
         return Ok(result);
@@ -2267,12 +2358,13 @@ fn add_remote(
 
     let updated_at = now();
     let mut cache = StatusCache::load(&ctx.state_dir);
-    for (name, skill) in &vendored {
+    for (name, upstream, skill) in &vendored {
         write_skill(&dir, name, &skill.files)?;
         lock.upsert(LockEntry {
             name: name.clone(),
             origin: source_name.clone(),
             commit: Some(checkout.commit.clone()),
+            upstream: upstream.clone(),
             content_hash: skill.hash.clone(),
             version: skill.version.clone(),
             updated_at: updated_at.clone(),
@@ -2297,7 +2389,7 @@ fn add_remote(
             format!("cannot record skill status: {e}"),
         ));
     }
-    let names: Vec<&str> = vendored.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = vendored.iter().map(|(n, _, _)| n.as_str()).collect();
     commit(
         ctx,
         actor,
@@ -2565,6 +2657,47 @@ fn apply_and_commit(
 // customize
 // ---------------------------------------------------------------------------
 
+/// `key=value` of `--frontmatter`: a TOML literal (boolean, number, quoted
+/// string, array) keeps its type; anything else is plain text.
+fn parse_frontmatter_arg(arg: &str) -> Result<(String, serde_json::Value), MusterError> {
+    let Some((key, raw)) = arg.split_once('=') else {
+        return Err(MusterError::Usage(format!(
+            "--frontmatter `{arg}` must be key=value"
+        )));
+    };
+    let key = key.trim().to_string();
+    let typed = toml::from_str::<toml::Table>(&format!("v = {raw}"))
+        .ok()
+        .and_then(|mut t| t.remove("v"))
+        .and_then(|v| serde_json::to_value(v).ok())
+        .filter(|v| crate::adapters::config::validate_frontmatter_value(&key, v).is_ok());
+    let value = typed.unwrap_or_else(|| serde_json::Value::String(raw.to_string()));
+    crate::adapters::config::validate_frontmatter_key(&key)
+        .and_then(|()| crate::adapters::config::validate_frontmatter_value(&key, &value))
+        .map_err(MusterError::Usage)?;
+    Ok((key, value))
+}
+
+fn toml_edit_value(value: &serde_json::Value) -> toml_edit::Value {
+    use serde_json::Value;
+    match value {
+        Value::Bool(b) => (*b).into(),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => i.into(),
+            None => n.as_f64().unwrap_or_default().into(),
+        },
+        Value::Array(items) => {
+            let mut array = Array::new();
+            for item in items {
+                array.push(toml_edit_value(item));
+            }
+            array.into()
+        }
+        Value::String(text) => text.as_str().into(),
+        other => other.to_string().into(),
+    }
+}
+
 fn customize_cmd(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let name = params
         .get_string("name")
@@ -2575,9 +2708,25 @@ fn customize_cmd(ctx: &mut Context, params: &Params) -> Result<Value, MusterErro
     }
     let clear = params.get_bool("clear");
     let append = params.get_string("append").map(str::to_owned);
-    if clear == append.is_some() {
+    let set = params
+        .get_list("frontmatter")
+        .iter()
+        .map(|arg| parse_frontmatter_arg(arg))
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let unset = params.get_list("unset-frontmatter");
+    for key in &unset {
+        crate::adapters::config::validate_frontmatter_key(key).map_err(MusterError::Usage)?;
+        if set.contains_key(key) {
+            return Err(MusterError::Usage(format!(
+                "frontmatter key `{key}` is both set and unset"
+            )));
+        }
+    }
+    let changes = append.is_some() || !set.is_empty() || !unset.is_empty();
+    if clear == changes {
         return Err(MusterError::Usage(
-            "pass exactly one of --append <text> or --clear".into(),
+            "pass --append <text>, --frontmatter key=value or --unset-frontmatter <key>, or --clear alone"
+                .into(),
         ));
     }
     let manifest = Manifest::load(&ctx.config_dir)?;
@@ -2586,6 +2735,8 @@ fn customize_cmd(ctx: &mut Context, params: &Params) -> Result<Value, MusterErro
         "name": name,
         "cleared": clear,
         "append": append,
+        "frontmatter": set,
+        "unset_frontmatter": unset,
         "dry_run": ctx.dry_run,
         "sync_required": !ctx.dry_run,
     });
@@ -2595,7 +2746,7 @@ fn customize_cmd(ctx: &mut Context, params: &Params) -> Result<Value, MusterErro
     ctx.confirm(&if clear {
         format!("Remove the customization of skill `{name}`?")
     } else {
-        format!("Customize skill `{name}` with the given text?")
+        format!("Customize skill `{name}` with the given changes?")
     })?;
     edit_manifest(ctx, |skills| {
         if !skills.contains_key("customize") {
@@ -2606,13 +2757,44 @@ fn customize_cmd(ctx: &mut Context, params: &Params) -> Result<Value, MusterErro
         let custom = skills["customize"]
             .as_table_mut()
             .ok_or_else(|| MusterError::Usage("`agents.skills.customize` is not a table".into()))?;
-        match &append {
-            Some(text) => {
-                let mut t = Table::new();
-                t.insert("append", toml_edit::value(text.as_str()));
-                custom.insert(&name, Item::Table(t));
+        if clear {
+            custom.remove(&name);
+        } else {
+            if !custom.contains_key(&name) {
+                custom.insert(&name, Item::Table(Table::new()));
             }
-            None => {
+            let entry = custom[name.as_str()].as_table_like_mut().ok_or_else(|| {
+                MusterError::Usage(format!("`agents.skills.customize.{name}` is not a table"))
+            })?;
+            if let Some(text) = &append {
+                entry.insert("append", toml_edit::value(text.as_str()));
+            }
+            if !set.is_empty() || !unset.is_empty() {
+                if !entry.contains_key("frontmatter") {
+                    entry.insert(
+                        "frontmatter",
+                        toml_edit::value(toml_edit::InlineTable::new()),
+                    );
+                }
+                let fm = entry
+                    .get_mut("frontmatter")
+                    .and_then(Item::as_table_like_mut)
+                    .ok_or_else(|| {
+                        MusterError::Usage(format!(
+                            "`agents.skills.customize.{name}.frontmatter` is not a table"
+                        ))
+                    })?;
+                for (key, value) in &set {
+                    fm.insert(key, toml_edit::value(toml_edit_value(value)));
+                }
+                for key in &unset {
+                    fm.remove(key);
+                }
+                if fm.is_empty() {
+                    entry.remove("frontmatter");
+                }
+            }
+            if entry.is_empty() {
                 custom.remove(&name);
             }
         }
@@ -2823,6 +3005,10 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .as_ref()
         .map_or(lock::LOCAL.to_string(), |e| e.origin.clone());
     let external = origin != lock::LOCAL;
+    // `include` and `rename` in muster.toml use the upstream name.
+    let upstream_name = entry
+        .as_ref()
+        .map_or(name.clone(), |e| e.upstream_name().to_string());
     if detach && !external {
         return Err(MusterError::Usage(format!(
             "skill '{name}' is already an own skill; --detach only applies to subscribed skills"
@@ -2842,18 +3028,31 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         if ctx.dry_run {
             return Ok(result);
         }
-        let files = read_skill_files(&skill_dir)?;
+        let mut files = read_skill_files(&skill_dir)?;
+        if upstream_name != name {
+            // An own skill is rendered as is: its frontmatter `name` must now
+            // be the local name the rename used to supply at render time.
+            if let Some(md) = files.get_mut("SKILL.md") {
+                *md = crate::skills::set_frontmatter(
+                    md,
+                    &[("name", crate::skills::yaml_value(&json!(name)))],
+                );
+                let path = contained(&dir, &name, Some("SKILL.md"))?;
+                crate::platform::fs::write(&path, md.as_bytes()).map_err(|e| io_error(&path, e))?;
+            }
+        }
         lock.upsert(LockEntry {
             name: name.clone(),
             origin: lock::LOCAL.into(),
             commit: None,
+            upstream: None,
             content_hash: content_hash(&files),
             version: entry.and_then(|e| e.version),
             updated_at: now(),
         });
         lock.save(&ctx.config_dir)?;
         edit_manifest(ctx, |skills| {
-            forget_remote_skill(skills, &origin, &name, source_unused);
+            forget_remote_skill(skills, &origin, &upstream_name, source_unused);
             Ok(())
         })?;
         forget_status(ctx, &name);
@@ -2878,7 +3077,7 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     if external {
         edit_manifest(ctx, |skills| {
-            forget_remote_skill(skills, &origin, &name, source_unused);
+            forget_remote_skill(skills, &origin, &upstream_name, source_unused);
             Ok(())
         })?;
     }

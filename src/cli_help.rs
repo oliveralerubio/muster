@@ -677,7 +677,10 @@ Examples:
   muster skill add --url https://github.com/org/skills --list
 
   # Subscribe to specific skills from a Git repository
-  muster skill add --url https://github.com/org/skills --include deploy-check",
+  muster skill add --url https://github.com/org/skills --include deploy-check
+
+  # Vendor an upstream skill under another local name
+  muster skill add --url https://github.com/org/skills --include teach --rename teach=learn",
         "skill.check" => "\
 Examples:
   # Check upstream repositories for skill updates or deprecations
@@ -699,6 +702,12 @@ Examples:
 Examples:
   # Append local guidance to a subscribed skill
   muster skill customize code-review --append \"Always check SQL migrations.\"
+
+  # Override frontmatter keys at render time
+  muster skill customize learn --frontmatter description=\"Teach me a topic step by step\" --frontmatter disable-model-invocation=false
+
+  # Drop one frontmatter override
+  muster skill customize learn --unset-frontmatter description
 
   # Clear custom additions from a skill
   muster skill customize code-review --clear",

@@ -705,6 +705,22 @@ impl Manifest {
                     crate::adapters::config::parse_toggle(item).map_err(invalid)?;
                 }
             }
+            if let Some(skills) = &agents.skills {
+                for remote in &skills.remote {
+                    remote.validate_rename().map_err(|e| {
+                        invalid(format!("agents.skills.remote `{}`: {e}", remote.name))
+                    })?;
+                }
+                for (name, custom) in &skills.customize {
+                    for (key, value) in &custom.frontmatter {
+                        crate::adapters::config::validate_frontmatter_key(key)
+                            .and_then(|()| {
+                                crate::adapters::config::validate_frontmatter_value(key, value)
+                            })
+                            .map_err(|e| invalid(format!("agents.skills.customize.{name}: {e}")))?;
+                    }
+                }
+            }
             for (agent, entries) in &agents.packages {
                 if entries.iter().any(|e| e.trim().is_empty()) {
                     return Err(invalid(format!(
