@@ -254,7 +254,7 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .unwrap_or_else(|| "<remote hostname>".into());
     let planned = [
         "probe the host (platform, hostname)".to_string(),
-        format!("ensure muster is installed on {host} (copy this binary if the platform matches)"),
+        format!("ensure muster is installed on {host} (copy this binary if the platform matches) and not older than this one (muster self update there)"),
         "join the config repo on the host (muster sync --remote <origin> --pull)".to_string(),
         format!("enroll '{name_label}' on the host (muster enroll)"),
         "pull the request here and approve it (re-encrypts vault groups)".to_string(),
@@ -312,6 +312,14 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         .to_string();
     let bin = if found.status.success() && found_path.starts_with('/') {
         steps.push(format!("muster already installed on {host}"));
+        let mut diags = Vec::new();
+        let update = update_remote_if_older(&remote, &name, &mut diags);
+        if let Some((from, to)) = &update.updated {
+            steps.push(format!("updated muster on {host} from {from} to {to}"));
+        }
+        for diag in diags {
+            ctx.diag(diag);
+        }
         shell_quote(&found_path)
     } else {
         if found.status.code() == Some(255) {
@@ -617,7 +625,7 @@ pub const ASSIGN: CommandSpec = CommandSpec {
 
 pub const SYNC: CommandSpec = CommandSpec {
     name: "machine.sync",
-    about: "Sync one or all remote fleet machines over SSH",
+    about: "Sync one or all remote fleet machines over SSH (first updating their muster when it is older than this one)",
     params: &[ParamSpec {
         name: "name",
         about: "Fleet name of the remote machine to sync [default: all remote machines]",
@@ -915,16 +923,120 @@ fn assign(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     Ok(result)
 }
 
-fn remote_sync_shell(yes: bool) -> String {
-    let yes_flag = if yes { " --yes" } else { "" };
+/// A shell line that finds the remote `muster` and runs it with `args`.
+fn remote_muster_shell(args: &str) -> String {
     format!(
         "MUSTER_FLEET_HOP=1; export MUSTER_FLEET_HOP; \
          bin=$(command -v muster \
            || {{ [ -x \"$HOME/.local/bin/muster\" ] && echo \"$HOME/.local/bin/muster\"; }} \
            || {{ [ -x /usr/local/bin/muster ] && echo /usr/local/bin/muster; }}) \
          && [ -n \"$bin\" ] \
-         && \"$bin\" --format json sync{yes_flag}"
+         && \"$bin\" {args}"
     )
+}
+
+fn remote_sync_shell(yes: bool) -> String {
+    let yes_flag = if yes { " --yes" } else { "" };
+    remote_muster_shell(&format!("--format json sync{yes_flag}"))
+}
+
+/// The version printed by `muster --version` (`muster 0.2.20`).
+fn parse_muster_version(output: &str) -> Option<&str> {
+    let version = output
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("muster ")?
+        .trim();
+    version
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then_some(version)
+}
+
+/// What bringing a remote `muster` up to date did.
+#[derive(Debug, Default)]
+struct RemoteUpdate {
+    /// `self update` was run (successfully or not).
+    attempted: bool,
+    /// `(from, to)` when the binary was replaced.
+    updated: Option<(String, String)>,
+}
+
+/// Run `muster self update` on the remote. A failure (no network, a binary
+/// owned by a package manager, a read-only directory) is a warning: the sync
+/// still runs and reports its own error if the old binary cannot read the
+/// config.
+fn remote_self_update(
+    remote: &Remote<'_>,
+    name: &str,
+    reason: &str,
+    diags: &mut Vec<crate::output::Diagnostic>,
+) -> RemoteUpdate {
+    let mut outcome = RemoteUpdate {
+        attempted: true,
+        updated: None,
+    };
+    let cmd = remote_muster_shell("--format json self update");
+    match remote.muster_ok(
+        &format!("updating muster on '{name}'"),
+        &cmd,
+        &format!("run `muster self update` on {} by hand", remote.host),
+    ) {
+        Ok(result) => {
+            if result["updated"] == true {
+                let from = result["current"].as_str().unwrap_or("?").to_string();
+                let to = result["latest"].as_str().unwrap_or("?").to_string();
+                diags.push(crate::output::Diagnostic::new(
+                    crate::output::Severity::Info,
+                    "remote_self_updated",
+                    format!("updated muster on '{name}' from {from} to {to} ({reason})"),
+                ));
+                outcome.updated = Some((from, to));
+            }
+        }
+        Err(e) => diags.push(crate::output::Diagnostic::new(
+            crate::output::Severity::Warning,
+            "remote_self_update_failed",
+            format!("could not update muster on '{name}' ({reason}): {e}"),
+        )),
+    }
+    outcome
+}
+
+/// Before syncing a remote machine, bring its `muster` up to at least this
+/// one: a config written by a newer version can use fields an older one
+/// rejects. Unknown or unreadable versions are left alone (the sync reports
+/// a missing binary itself).
+fn update_remote_if_older(
+    remote: &Remote<'_>,
+    name: &str,
+    diags: &mut Vec<crate::output::Diagnostic>,
+) -> RemoteUpdate {
+    let local = env!("CARGO_PKG_VERSION");
+    let probe = remote.run(
+        "reading the muster version",
+        &remote_muster_shell("--version"),
+    );
+    let Some(installed) = probe.as_deref().ok().and_then(parse_muster_version) else {
+        return RemoteUpdate::default();
+    };
+    if !crate::installer::is_newer(local, installed) {
+        return RemoteUpdate::default();
+    }
+    remote_self_update(
+        remote,
+        name,
+        &format!("{installed} is older than {local} on this machine"),
+        diags,
+    )
+}
+
+/// Whether a failed remote sync is the config being too new for its binary.
+fn is_config_error(envelope: &Value) -> bool {
+    envelope["diagnostics"].as_array().is_some_and(|d| {
+        d.iter()
+            .any(|d| d["severity"] == "error" && d["code"] == "invalid_config")
+    })
 }
 
 type RemoteSyncOutcome = Result<(bool, Value, Vec<crate::output::Diagnostic>), MusterError>;
@@ -936,19 +1048,35 @@ fn sync_one_remote_detached(yes: bool, name: &str, host: &str, strict: bool) -> 
     let remote = Remote { host };
     let cmd = remote_sync_shell(yes);
     let mut diags = Vec::new();
-    match remote.muster(&format!("syncing '{name}'"), &cmd) {
+    let mut update = update_remote_if_older(&remote, name, &mut diags);
+    let mut synced = remote.muster(&format!("syncing '{name}'"), &cmd);
+    // An older binary whose version this machine could not compare (a source
+    // build, an unusual version string) still fails on newer config fields:
+    // update once and retry.
+    if !update.attempted
+        && matches!(&synced, Ok((code, envelope)) if *code != 0 && *code != 2 && is_config_error(envelope))
+    {
+        update = remote_self_update(&remote, name, "its sync rejected the config", &mut diags);
+        if update.updated.is_some() {
+            synced = remote.muster(&format!("syncing '{name}'"), &cmd);
+        }
+    }
+    let updated = update
+        .updated
+        .map(|(from, to)| json!({ "from": from, "to": to }));
+    match synced {
         Ok((0, envelope)) if envelope["ok"] == true => {
             let applied = envelope["result"]["applied"].as_bool().unwrap_or(false);
-            Ok((
-                true,
-                json!({
-                    "machine": name,
-                    "host": host,
-                    "ok": true,
-                    "applied": applied,
-                }),
-                diags,
-            ))
+            let mut report = json!({
+                "machine": name,
+                "host": host,
+                "ok": true,
+                "applied": applied,
+            });
+            if let Some(updated) = updated {
+                report["muster_updated"] = updated;
+            }
+            Ok((true, report, diags))
         }
         Ok((2, envelope)) => {
             let msg = format!(
@@ -1252,4 +1380,27 @@ fn format_sync_text(result: &Value) -> String {
         machines.len()
     ));
     text
+}
+
+#[cfg(test)]
+mod remote_version_tests {
+    use super::*;
+
+    #[test]
+    fn parses_only_muster_version_lines() {
+        assert_eq!(parse_muster_version("muster 0.2.20\n"), Some("0.2.20"));
+        assert_eq!(parse_muster_version("muster dev-build"), None);
+        assert_eq!(parse_muster_version("bash: muster: not found"), None);
+        assert_eq!(parse_muster_version(""), None);
+    }
+
+    #[test]
+    fn config_errors_are_recognized() {
+        let rejected =
+            serde_json::json!({"diagnostics": [{"severity": "error", "code": "invalid_config"}]});
+        let other =
+            serde_json::json!({"diagnostics": [{"severity": "error", "code": "operational"}]});
+        assert!(is_config_error(&rejected));
+        assert!(!is_config_error(&other));
+    }
 }

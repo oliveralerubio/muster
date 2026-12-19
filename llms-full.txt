@@ -736,7 +736,7 @@ Changes state: yes.
 
 ### `muster machine sync`
 
-Sync one or all remote fleet machines over SSH.
+Sync one or all remote fleet machines over SSH (first updating their muster when it is older than this one).
 
 Changes state: yes.
 

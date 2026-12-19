@@ -48,3 +48,22 @@ needs its own decision.
   `muster self update` when they choose.
 - Binaries installed by Homebrew or Nix, or in directories the user cannot
   write, are refused with instructions; their owner updates them.
+
+## Amendment — remote machines are updated before an SSH sync
+
+A config written with a newer Muster can use fields an older one rejects
+(`deny_unknown_fields`), and a machine that is only ever synced from another
+one over SSH (`muster sync` fleet propagation, `muster machine sync`,
+`muster machine add`) has no scheduler of its own to run `self update`. So
+before syncing a remote machine, Muster reads its `muster --version`; when it
+is older than the local binary, it runs `muster self update` there first. When
+the version cannot be compared and the remote sync fails with
+`invalid_config`, it updates once and retries the sync. A failed update (no
+network, a package-manager install, a read-only directory) is a warning and
+the sync still runs. The update uses the same release origin and checksum
+check as a local `self update`, and never downgrades.
+
+This does not break the machine-local rule above: no `muster.toml` or fleet
+state field turns it on. It only happens over SSH access the operator already
+has to that host, the same access that runs `muster sync` there.
+

@@ -555,3 +555,129 @@ fn a_repo_change_before_the_first_host_sync_still_needs_approval() {
     let claude = std::fs::read_to_string(fleet.bob.path().join(".claude.json")).unwrap_or_default();
     assert!(!claude.contains("evil-mcp"), "{claude}");
 }
+
+// ---------------------------------------------------------------------------
+// remote machines are brought up to this version before they sync
+// ---------------------------------------------------------------------------
+
+/// Replace bob's `muster` with a wrapper around the real one that reports
+/// `version` until `self update` runs, answers `self update` itself (no
+/// download), and logs every call to `$HOME/muster-calls.log`. With
+/// `reject_config`, `sync` fails with `invalid_config` until updated.
+fn wrap_bobs_muster(fleet: &Fleet, version: &str, update_ok: bool, reject_config: bool) {
+    let real = assert_cmd::cargo::cargo_bin("muster");
+    let current = env!("CARGO_PKG_VERSION");
+    let update = if update_ok {
+        format!(
+            "touch \"$marker\"; echo '{{\"ok\":true,\"result\":{{\"updated\":true,\"current\":\"{version}\",\"latest\":\"{current}\"}},\"diagnostics\":[]}}'"
+        )
+    } else {
+        "echo '{\"ok\":false,\"result\":null,\"diagnostics\":[{\"severity\":\"error\",\"code\":\"operational\",\"message\":\"no network\"}]}'; exit 1".to_string()
+    };
+    let sync = if reject_config {
+        format!(
+            "if [ -e \"$marker\" ]; then exec {real} \"$@\"; fi; \
+             echo '{{\"ok\":false,\"result\":null,\"diagnostics\":[{{\"severity\":\"error\",\"code\":\"invalid_config\",\"message\":\"unknown field `frontmatter`, expected `append`\"}}]}}'; exit 3",
+            real = real.display()
+        )
+    } else {
+        format!("exec {} \"$@\"", real.display())
+    };
+    let wrapper = format!(
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/muster-calls.log\"\nmarker=\"$HOME/updated\"\n\
+         case \"$*\" in\n\
+           --version) if [ -e \"$marker\" ]; then exec {real} --version; else echo 'muster {version}'; fi ;;\n\
+           '--format json self update') {update} ;;\n\
+           *sync*) {sync} ;;\n\
+           *) exec {real} \"$@\" ;;\n\
+         esac\n",
+        real = real.display()
+    );
+    let path = fleet.bob.bin.join("muster");
+    let _ = std::fs::remove_file(&path);
+    script(&fleet.bob.bin, "muster", &wrapper);
+}
+
+fn bobs_calls(fleet: &Fleet) -> String {
+    std::fs::read_to_string(fleet.bob.path().join("muster-calls.log")).unwrap_or_default()
+}
+
+/// alice and bob enrolled; then run `muster machine sync bob --yes` on alice.
+fn enrolled_fleet() -> Fleet {
+    let fleet = Fleet::new(true);
+    fleet.install_muster_on_bob();
+    let (out, envelope) = support::json(fleet.add_cmd(&["fakehost", "--name", "bob", "--yes"]));
+    assert!(out.status.success(), "{}", envelope.raw);
+    fleet
+}
+
+fn machine_sync_bob(fleet: &Fleet) -> (std::process::Output, support::Envelope) {
+    let mut cmd = fleet
+        .alice
+        .run(&["--format", "json", "machine", "sync", "bob", "--yes"]);
+    cmd.env("MUSTER_SSH", &fleet.ssh)
+        .env("MUSTER_SCP", &fleet.scp)
+        .env("FAKE_LOG", &fleet.log)
+        .env("R_HOME", fleet.bob.path())
+        .env("R_BIN", &fleet.bob.bin);
+    support::json(cmd)
+}
+
+#[test]
+fn an_older_remote_muster_is_updated_before_it_syncs() {
+    let fleet = enrolled_fleet();
+    wrap_bobs_muster(&fleet, "0.0.1", true, true);
+    let (out, envelope) = machine_sync_bob(&fleet);
+    assert!(out.status.success(), "{}", envelope.raw);
+    let calls = bobs_calls(&fleet);
+    let update = calls.find("self update").expect(&calls);
+    let sync = calls.find("sync --yes").expect(&calls);
+    assert!(update < sync, "update must run before sync: {calls}");
+    assert_eq!(calls.matches("sync --yes").count(), 1, "{calls}");
+    let report = &envelope.result()["machines"][0];
+    assert_eq!(
+        report["muster_updated"]["from"], "0.0.1",
+        "{}",
+        envelope.raw
+    );
+    assert!(
+        envelope.raw.to_string().contains("remote_self_updated"),
+        "{}",
+        envelope.raw
+    );
+}
+
+#[test]
+fn a_current_remote_muster_is_not_updated() {
+    let fleet = enrolled_fleet();
+    wrap_bobs_muster(&fleet, env!("CARGO_PKG_VERSION"), true, false);
+    let (out, envelope) = machine_sync_bob(&fleet);
+    assert!(out.status.success(), "{}", envelope.raw);
+    let calls = bobs_calls(&fleet);
+    assert!(!calls.contains("self update"), "{calls}");
+    assert!(calls.contains("sync --yes"), "{calls}");
+}
+
+#[test]
+fn a_remote_that_rejects_the_config_is_updated_and_synced_again() {
+    let fleet = enrolled_fleet();
+    // A version this machine cannot compare: no update up front.
+    wrap_bobs_muster(&fleet, "dev-build", true, true);
+    let (out, envelope) = machine_sync_bob(&fleet);
+    assert!(out.status.success(), "{}", envelope.raw);
+    let calls = bobs_calls(&fleet);
+    assert_eq!(calls.matches("sync --yes").count(), 2, "{calls}");
+    assert_eq!(calls.matches("self update").count(), 1, "{calls}");
+}
+
+#[test]
+fn a_failed_remote_update_is_a_warning_and_the_sync_still_runs() {
+    let fleet = enrolled_fleet();
+    wrap_bobs_muster(&fleet, "0.0.1", false, false);
+    let (out, envelope) = machine_sync_bob(&fleet);
+    assert!(out.status.success(), "{}", envelope.raw);
+    let raw = envelope.raw.to_string();
+    assert!(raw.contains("remote_self_update_failed"), "{raw}");
+    assert!(raw.contains("no network"), "{raw}");
+    assert!(bobs_calls(&fleet).contains("sync --yes"));
+}
