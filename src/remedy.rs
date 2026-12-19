@@ -1335,6 +1335,16 @@ pub const CATALOG: &[Remedy] = &[
         "muster machine list",
     ),
     r(
+        "remote_self_update_failed",
+        "Muster on the remote machine is older than this one and `muster self update` failed there, usually no network, a package-manager install or a read-only directory; the sync still ran",
+        "muster machine sync",
+    ),
+    r(
+        "remote_self_updated",
+        "Muster on the remote machine was older than this one, so it was updated before syncing",
+        "muster machine list",
+    ),
+    r(
         "remote_sync_failed",
         "syncing a remote machine over SSH failed, usually because it is offline, SSH was refused or Muster is not installed there",
         "muster machine sync",
