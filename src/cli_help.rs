@@ -704,7 +704,7 @@ Examples:
   muster skill customize code-review --append \"Always check SQL migrations.\"
 
   # Override frontmatter keys at render time
-  muster skill customize learn --frontmatter description=\"Teach me a topic step by step\" --frontmatter disable-model-invocation=false
+  muster skill customize learn --frontmatter \"description=Teach me a topic step by step\" --frontmatter disable-model-invocation=false
 
   # Drop one frontmatter override
   muster skill customize learn --unset-frontmatter description
