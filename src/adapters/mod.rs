@@ -850,12 +850,11 @@ fn policy_inserted(text: &str, had_policy: bool, eol: &str) -> Option<String> {
             .and_then(|i| line_offsets.get(i).copied())
             .unwrap_or(text.len())
     };
-    // The text of `line` before character column `col`, if only blanks.
-    let indent = |line: usize, col: usize| -> Option<&str> {
+    // The leading spaces of `line`: its indentation, even when a node
+    // property (`&anchor`, `!tag`) sits between them and the key.
+    let indent = |line: usize| -> &str {
         let rest = &text[line_start(line)..];
-        let end = rest.char_indices().nth(col).map_or(rest.len(), |(i, _)| i);
-        let prefix = &rest[..end];
-        prefix.chars().all(|c| c == ' ').then_some(prefix)
+        &rest[..rest.len() - rest.trim_start_matches(' ').len()]
     };
     let child = |indent: &str| format!("{indent}allow_implicit_invocation: false{eol}");
     let insert_at = |offset: usize, line: String| {
@@ -887,10 +886,10 @@ fn policy_inserted(text: &str, had_policy: bool, eol: &str) -> Option<String> {
             Event::Alias(..) if depth == 1 => expecting_key = true,
             Event::Scalar(value, ..) if depth == 1 => {
                 if expecting_key {
-                    root_indent.get_or_insert(indent(mark.line(), mark.col())?);
+                    root_indent.get_or_insert(indent(mark.line()));
                     if value == "policy" {
                         let key_line = mark.line();
-                        let key_indent = indent(key_line, mark.col())?;
+                        let key_indent = indent(key_line);
                         let (value, _) = parser.next_token().ok()?;
                         return match value {
                             Event::MappingStart(..) => {
@@ -901,7 +900,7 @@ fn policy_inserted(text: &str, had_policy: bool, eol: &str) -> Option<String> {
                                     return None;
                                 }
                                 let line = first_mark.line();
-                                let child_indent = indent(line, first_mark.col())?;
+                                let child_indent = indent(line);
                                 Some(insert_at(line_start(line), child(child_indent)))
                             }
                             Event::Scalar(..) => Some(insert_at(
@@ -1686,6 +1685,18 @@ mod tests {
         assert_eq!(
             codex_metadata(&skill(USER_ONLY, Some(indented))).unwrap(),
             "  interface: # app\n    display_name: Solo\n  policy:\n    allow_implicit_invocation: false\n"
+        );
+        // A property before the first child or the root key does not count
+        // as indentation: the line's leading spaces do.
+        let child_anchored = "policy: # preserve me\n  &k products: [codex] # keep too\n";
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some(child_anchored))).unwrap(),
+            "policy: # preserve me\n  allow_implicit_invocation: false\n  &k products: [codex] # keep too\n"
+        );
+        let root_tagged = "  !!str interface: # app\n    display_name: Solo\n";
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some(root_tagged))).unwrap(),
+            "  !!str interface: # app\n    display_name: Solo\n  policy:\n    allow_implicit_invocation: false\n"
         );
         // An anchor an alias reuses would change both: merged as YAML instead,
         // leaving the alias as it was.
