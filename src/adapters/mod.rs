@@ -357,6 +357,14 @@ impl Adapter {
         }
     }
 
+    /// A skill's files as this adapter installs them (see [`skill_files`]).
+    pub(crate) fn skill_files<'a>(
+        &self,
+        files: &'a BTreeMap<String, String>,
+    ) -> std::borrow::Cow<'a, BTreeMap<String, String>> {
+        skill_files(self.context.skills, self.context.project_skills, files)
+    }
+
     pub(crate) fn reads_shared_project_mcp(&self) -> bool {
         self.files
             .iter()
@@ -731,8 +739,78 @@ pub(crate) fn secret_references(value: &str) -> Vec<String> {
     references
 }
 
+/// The skills folder Codex reads, in `$HOME` and in a project. Antigravity
+/// shares it in a project.
+pub(crate) const SHARED_SKILLS_DIR: &str = ".agents/skills";
+
+/// Codex's per-skill metadata file, inside the skill folder.
+const OPENAI_METADATA: &str = "agents/openai.yaml";
+
+/// `agents/openai.yaml` of a user-only skill that ships none.
+const NO_IMPLICIT_INVOCATION: &str = "policy:\n  allow_implicit_invocation: false\n";
+
+/// A skill's files as installed into the skills folders `global_dir` and
+/// `project_dir`.
+///
+/// Codex ignores `disable-model-invocation: true`, the `SKILL.md` key that
+/// keeps a user-only skill out of the model's skill list. Where Codex reads
+/// the skill (either folder is [`SHARED_SKILLS_DIR`]; one tree file serves
+/// both scopes) such a skill gets the Codex equivalent,
+/// `policy.allow_implicit_invocation: false`, merged into its
+/// `agents/openai.yaml`. A value the author set explicitly is kept, as is a
+/// file that is not a YAML mapping; every other skill is installed as is.
+pub(crate) fn skill_files<'a>(
+    global_dir: &str,
+    project_dir: &str,
+    files: &'a BTreeMap<String, String>,
+) -> std::borrow::Cow<'a, BTreeMap<String, String>> {
+    use std::borrow::Cow;
+    let read_by_codex = global_dir == SHARED_SKILLS_DIR || project_dir == SHARED_SKILLS_DIR;
+    let user_only = files
+        .get("SKILL.md")
+        .and_then(|md| crate::skills::parse_frontmatter(md))
+        .is_some_and(|meta| meta.disable_model_invocation);
+    if !read_by_codex || !user_only {
+        return Cow::Borrowed(files);
+    }
+    match without_implicit_invocation(files.get(OPENAI_METADATA).map(String::as_str)) {
+        Some(metadata) => {
+            let mut files = files.clone();
+            files.insert(OPENAI_METADATA.to_owned(), metadata);
+            Cow::Owned(files)
+        }
+        None => Cow::Borrowed(files),
+    }
+}
+
+/// `current` (an `agents/openai.yaml`, if any) with
+/// `policy.allow_implicit_invocation: false` merged in, every other entry kept
+/// byte for byte. `None` leaves the file as it is: the key is already set, or
+/// the file is not a mapping Muster can merge into.
+fn without_implicit_invocation(current: Option<&str>) -> Option<String> {
+    use yaml_rust2::{yaml::Hash, Yaml};
+    let Some(text) = current.filter(|text| !text.trim().is_empty()) else {
+        return Some(NO_IMPLICIT_INVOCATION.to_owned());
+    };
+    let mut metadata = yaml::mapping(text, OPENAI_METADATA).ok()?;
+    let policy = metadata.entry(yaml::key("policy")).or_insert(Yaml::Null);
+    if policy.is_null() {
+        *policy = Yaml::Hash(Hash::new());
+    }
+    let Yaml::Hash(policy) = policy else {
+        return None;
+    };
+    let key = yaml::key("allow_implicit_invocation");
+    if policy.contains_key(&key) {
+        return None;
+    }
+    policy.insert(key, Yaml::Boolean(false));
+    Some(yaml::merge(text, metadata))
+}
+
 /// One whole file per skill file: `<global_dir>/<skill>/<rel>` under `base`,
-/// and `<project_dir>/<skill>/<rel>` under a project root.
+/// and `<project_dir>/<skill>/<rel>` under a project root, as
+/// [`skill_files`] renders them.
 fn push_skills(
     desired: &Desired,
     base: Base,
@@ -741,7 +819,7 @@ fn push_skills(
     plan: &mut RenderPlan,
 ) {
     for (skill, files) in desired.skills {
-        for (rel, contents) in files {
+        for (rel, contents) in skill_files(global_dir, project_dir, files).iter() {
             plan.tree.push(RenderedTreeFile {
                 base,
                 path: format!("{global_dir}/{skill}/{rel}"),
@@ -1366,6 +1444,143 @@ mod tests {
     fn pascal_case_maps_hook_events() {
         assert_eq!(pascal_case("pre_tool_use"), "PreToolUse");
         assert_eq!(pascal_case("stop"), "Stop");
+    }
+
+    const USER_ONLY: &str =
+        "---\nname: s\ndescription: d\ndisable-model-invocation: true\n---\nBody\n";
+
+    fn skill(md: &str, metadata: Option<&str>) -> BTreeMap<String, String> {
+        let mut files = BTreeMap::from([("SKILL.md".to_owned(), md.to_owned())]);
+        if let Some(text) = metadata {
+            files.insert(OPENAI_METADATA.to_owned(), text.to_owned());
+        }
+        files
+    }
+
+    fn codex_metadata(files: &BTreeMap<String, String>) -> Option<String> {
+        codex::ADAPTER
+            .skill_files(files)
+            .get(OPENAI_METADATA)
+            .cloned()
+    }
+
+    #[test]
+    fn user_only_skill_gets_a_codex_policy_file() {
+        let files = skill(USER_ONLY, None);
+        let rendered = codex::ADAPTER.skill_files(&files);
+        assert_eq!(rendered[OPENAI_METADATA], NO_IMPLICIT_INVOCATION);
+        assert_eq!(rendered["SKILL.md"], USER_ONLY);
+        // Antigravity shares the project folder with Codex: same files there.
+        assert_eq!(*antigravity::ADAPTER.skill_files(&files), *rendered);
+        // Agents that never read `agents/openai.yaml` install it as is.
+        for adapter in [&claude::ADAPTER, &cursor::ADAPTER, &opencode::ADAPTER] {
+            assert!(matches!(
+                adapter.skill_files(&files),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+        // An empty file counts as missing.
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some("\n"))).as_deref(),
+            Some(NO_IMPLICIT_INVOCATION)
+        );
+    }
+
+    #[test]
+    fn user_only_policy_merges_into_existing_metadata() {
+        let interface = "# Shown in the Codex app\ninterface:\n  display_name: \"PR\"\n  short_description: Write a PR body\n";
+        let merged = codex_metadata(&skill(USER_ONLY, Some(interface))).unwrap();
+        assert!(merged.starts_with(interface), "{merged}");
+        let parsed = yaml::mapping(&merged, OPENAI_METADATA).unwrap();
+        let policy = &parsed[&yaml::key("policy")];
+        assert_eq!(
+            policy["allow_implicit_invocation"],
+            yaml_rust2::Yaml::Boolean(false)
+        );
+        assert_eq!(
+            parsed[&yaml::key("interface")]["short_description"].as_str(),
+            Some("Write a PR body")
+        );
+        // Other policy keys stay next to the new one.
+        let with_policy = "interface:\n  display_name: PR\npolicy:\n  products: [codex]\n";
+        let merged = codex_metadata(&skill(USER_ONLY, Some(with_policy))).unwrap();
+        let parsed = yaml::mapping(&merged, OPENAI_METADATA).unwrap();
+        let policy = &parsed[&yaml::key("policy")];
+        assert_eq!(policy["products"][0].as_str(), Some("codex"));
+        assert_eq!(
+            policy["allow_implicit_invocation"],
+            yaml_rust2::Yaml::Boolean(false)
+        );
+        assert!(
+            merged.starts_with("interface:\n  display_name: PR\n"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn author_policy_and_unmergeable_metadata_are_kept() {
+        for metadata in [
+            "policy:\n  allow_implicit_invocation: true\n",
+            "policy:\n  allow_implicit_invocation: false # already\n",
+            "policy: strict\n",
+            "- not\n- a mapping\n",
+            "interface: [unclosed\n",
+        ] {
+            let files = skill(USER_ONLY, Some(metadata));
+            assert!(
+                matches!(
+                    codex::ADAPTER.skill_files(&files),
+                    std::borrow::Cow::Borrowed(_)
+                ),
+                "{metadata}"
+            );
+        }
+    }
+
+    #[test]
+    fn skills_without_the_key_render_unchanged() {
+        for md in [
+            "---\nname: s\ndescription: d\n---\nBody\n",
+            "---\nname: s\ndescription: d\ndisable-model-invocation: false\n---\nBody\n",
+            "Body without frontmatter\n",
+        ] {
+            for metadata in [None, Some("interface:\n  display_name: S\n")] {
+                let files = skill(md, metadata);
+                assert!(matches!(
+                    codex::ADAPTER.skill_files(&files),
+                    std::borrow::Cow::Borrowed(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn codex_render_installs_the_policy_file_beside_the_skill() {
+        let skills: Skills = BTreeMap::from([("s".to_owned(), skill(USER_ONLY, None))]);
+        let desired = Desired {
+            config_dir: std::path::Path::new("/config"),
+            agents: &Default::default(),
+            ai_providers: &Default::default(),
+            mcp: &Default::default(),
+            instructions: None,
+            secrets: &Default::default(),
+            access: &Default::default(),
+            skills: &skills,
+            subagents: &Default::default(),
+        };
+        let plan = codex::ADAPTER.render(&desired, &Current::new()).unwrap();
+        let policy = plan
+            .tree
+            .iter()
+            .find(|f| f.path == ".agents/skills/s/agents/openai.yaml")
+            .expect("policy file rendered");
+        assert_eq!(
+            policy.project.as_deref(),
+            Some(".agents/skills/s/agents/openai.yaml")
+        );
+        assert_eq!(policy.contents, NO_IMPLICIT_INVOCATION);
+        let plan = claude::ADAPTER.render(&desired, &Current::new()).unwrap();
+        assert!(plan.tree.iter().all(|f| !f.path.ends_with("openai.yaml")));
     }
 }
 

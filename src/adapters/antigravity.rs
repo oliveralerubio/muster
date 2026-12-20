@@ -29,7 +29,7 @@ use crate::errors::MusterError;
 
 const SKILLS_DIR: &str = ".gemini/antigravity-cli/skills";
 /// Workspace skills directory, shared with Codex.
-const PROJECT_SKILLS_DIR: &str = ".agents/skills";
+const PROJECT_SKILLS_DIR: &str = super::SHARED_SKILLS_DIR;
 
 const AGENTS_DIR: &str = ".gemini/antigravity-cli/agents";
 /// Workspace custom-subagents directory.

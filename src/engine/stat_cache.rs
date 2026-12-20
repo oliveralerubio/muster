@@ -391,6 +391,8 @@ mod native {
         ] {
             collect_tree_paths(&ctx.config_dir.join(sub), &mut paths);
         }
+        // A new Muster binary may render the same inputs differently.
+        paths.push(PathBuf::from(&exe));
         paths.extend(extra_watched.iter().cloned());
         paths.extend(target_paths.iter().cloned());
         paths.sort();

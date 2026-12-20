@@ -87,3 +87,18 @@ excluded from `frontmatter` so a skill has one way to change its name.
 Older Muster versions reject the new `rename`, `frontmatter` and lock
 `upstream` keys (`deny_unknown_fields`): every machine must run a version that
 knows them before the config uses them.
+
+## Amendment — user-only skills in Codex
+
+`disable-model-invocation: true` keeps a skill out of Claude Code's model
+skill list; Codex ignores it and reads `policy.allow_implicit_invocation`
+from the skill's `agents/openai.yaml`. The adapter layer (`skill_files` in
+`src/adapters/mod.rs`) translates one into the other for the copy installed
+in `.agents/skills`, after verification and customizations, like the
+frontmatter overrides above: the vendored files, `content_hash` and
+`modified` are unchanged, a customization that sets or clears the key takes
+effect on the next apply, and an explicit value in the skill's own
+`agents/openai.yaml` wins. Antigravity shares `.agents/skills` with Codex
+in a project and one rendered file serves both of its scopes, so its copies
+carry the same file (it does not read it); every other agent keeps
+receiving the skill's files exactly.

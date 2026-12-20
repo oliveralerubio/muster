@@ -28,7 +28,7 @@ use super::{
 use crate::errors::MusterError;
 
 /// Cross-agent skills directory, the same in `$HOME` and in a project.
-const SKILLS_DIR: &str = ".agents/skills";
+const SKILLS_DIR: &str = super::SHARED_SKILLS_DIR;
 /// Custom subagents directory, the same in `$HOME` and in a project.
 const AGENTS_DIR: &str = ".codex/agents";
 

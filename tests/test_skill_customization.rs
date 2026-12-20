@@ -469,3 +469,148 @@ fn frontmatter_overrides_merge_by_key_across_layers() {
     assert!(md.contains("description: \"work\"\n"), "{md}");
     assert!(md.contains("version: \"1\"\n"), "{md}");
 }
+
+// ---------------------------------------------------------------------------
+// user-only skills in Codex (`agents/openai.yaml` policy)
+// ---------------------------------------------------------------------------
+
+const POLICY: &str = "policy:\n  allow_implicit_invocation: false\n";
+
+/// Own skill `solo` with `md` as `SKILL.md` plus `extra` files, pinned, for
+/// Claude Code and Codex.
+fn own_skill(md: &str, extra: &[(&str, &str)]) -> MusterEnv {
+    let env = MusterEnv::new();
+    let dir = env.config_dir();
+    std::fs::create_dir_all(dir.join("skills/solo")).unwrap();
+    std::fs::write(dir.join("skills/solo/SKILL.md"), md).unwrap();
+    for (rel, text) in extra {
+        let path = dir.join("skills/solo").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    std::fs::write(
+        dir.join("muster.toml"),
+        "version = 1\n[agents]\nenabled = [\"claude\", \"codex\"]\n[agents.skills]\nsource = \"skills\"\n",
+    )
+    .unwrap();
+    env.run(&["skill", "pin", "solo", "--yes"])
+        .assert()
+        .success();
+    env
+}
+
+fn apply_all(env: &MusterEnv) {
+    env.run(&["agents", "apply", "--yes"]).assert().success();
+}
+
+fn installed(env: &MusterEnv, rel: &str) -> Option<String> {
+    std::fs::read_to_string(env.path().join(rel)).ok()
+}
+
+fn assert_no_drift(env: &MusterEnv) {
+    let (_, eff) = env.run_json(&["effective", "--format", "json"]);
+    assert!(!eff.raw.to_string().contains("drifted"), "{}", eff.raw);
+    let (_, plan) = env.run_json(&["plan", "--format", "json"]);
+    assert_eq!(plan.result()["changes"], 0, "{}", plan.raw);
+}
+
+#[test]
+fn user_only_skill_is_hidden_from_codex_implicit_invocation() {
+    let md = "---\nname: solo\ndescription: Solo\ndisable-model-invocation: true\n---\nBody\n";
+    let env = own_skill(md, &[]);
+    apply_all(&env);
+    assert_eq!(
+        installed(&env, ".agents/skills/solo/agents/openai.yaml").as_deref(),
+        Some(POLICY)
+    );
+    assert_eq!(
+        installed(&env, ".agents/skills/solo/SKILL.md").as_deref(),
+        Some(md)
+    );
+    // Claude Code reads the frontmatter key itself; its copy is the source's.
+    assert!(installed(&env, ".claude/skills/solo/agents/openai.yaml").is_none());
+    // The vendored files and their pin are untouched.
+    assert!(!env.config_dir().join("skills/solo/agents").exists());
+    let (_, list) = env.run_json(&["skill", "list", "--format", "json"]);
+    assert_eq!(
+        list.result()["skills"][0]["modified"],
+        false,
+        "{}",
+        list.raw
+    );
+    assert_no_drift(&env);
+}
+
+#[test]
+fn codex_policy_merges_into_the_skill_metadata_and_keeps_author_values() {
+    let md = "---\nname: solo\ndescription: Solo\ndisable-model-invocation: true\n---\nBody\n";
+    let interface = "interface:\n  display_name: \"Solo\"  # shown in the app\n";
+    let env = own_skill(md, &[("agents/openai.yaml", interface)]);
+    apply_all(&env);
+    let merged = installed(&env, ".agents/skills/solo/agents/openai.yaml").unwrap();
+    assert_eq!(merged, format!("{interface}{POLICY}"));
+    assert_eq!(
+        installed(&env, ".claude/skills/solo/agents/openai.yaml").as_deref(),
+        Some(interface)
+    );
+    assert_no_drift(&env);
+
+    // An explicit author value wins.
+    let explicit = "policy:\n  allow_implicit_invocation: true\n";
+    let env = own_skill(md, &[("agents/openai.yaml", explicit)]);
+    apply_all(&env);
+    assert_eq!(
+        installed(&env, ".agents/skills/solo/agents/openai.yaml").as_deref(),
+        Some(explicit)
+    );
+}
+
+#[test]
+fn codex_policy_follows_frontmatter_customizations() {
+    let (env, _up) = subscribed("");
+    let manifest_path = env.config_dir().join("muster.toml");
+    let text = std::fs::read_to_string(&manifest_path).unwrap();
+    std::fs::write(
+        &manifest_path,
+        text.replacen(
+            "[agents]\n",
+            "[agents]\nenabled = [\"claude\", \"codex\"]\n",
+            1,
+        ),
+    )
+    .unwrap();
+    env.run(&["trust", "resign", "--yes"]).assert().success();
+    let policy = ".agents/skills/foo/agents/openai.yaml";
+    apply_all(&env);
+    // No key: installed exactly as upstream ships it.
+    assert_eq!(
+        installed(&env, ".agents/skills/foo/SKILL.md").as_deref(),
+        Some(BASE)
+    );
+    assert!(installed(&env, policy).is_none());
+
+    env.run(&[
+        "skill",
+        "customize",
+        "foo",
+        "--frontmatter",
+        "disable-model-invocation=true",
+        "--yes",
+    ])
+    .assert()
+    .success();
+    apply_all(&env);
+    assert_eq!(installed(&env, policy).as_deref(), Some(POLICY));
+    assert_no_drift(&env);
+
+    // Clearing the customization removes the file Muster added.
+    env.run(&["skill", "customize", "foo", "--clear", "--yes"])
+        .assert()
+        .success();
+    apply_all(&env);
+    assert!(installed(&env, policy).is_none());
+    assert_eq!(
+        installed(&env, ".agents/skills/foo/SKILL.md").as_deref(),
+        Some(BASE)
+    );
+}

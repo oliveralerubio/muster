@@ -1002,7 +1002,7 @@ fn skills(
                         let skill_path = skill_path.as_ref().unwrap();
                         let mut any_missing = false;
                         let mut any_drifted = false;
-                        for (rel, expected) in &data {
+                        for (rel, expected) in adapter.skill_files(&data).iter() {
                             let file_path = skill_path.join(rel);
                             match crate::platform::fs::read_to_string(&file_path) {
                                 Ok(actual) => {

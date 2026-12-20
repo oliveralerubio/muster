@@ -300,6 +300,9 @@ pub struct FrontmatterMetadata {
     pub version: Option<String>,
     /// `None`: not deprecated. `Some(reason)`: deprecated (empty reason if just `true`).
     pub deprecated: Option<String>,
+    /// `disable-model-invocation: true`: only the user invokes the skill, so
+    /// agents keep it out of the model's skill list.
+    pub disable_model_invocation: bool,
 }
 
 pub fn parse_frontmatter(content: &str) -> Option<FrontmatterMetadata> {
@@ -317,8 +320,9 @@ pub fn parse_frontmatter(content: &str) -> Option<FrontmatterMetadata> {
     let fm_block = &after_newline[..end_idx];
 
     let mut meta = FrontmatterMetadata::default();
-    for line in fm_block.lines() {
-        let line = line.trim();
+    for raw_line in fm_block.lines() {
+        let top_level = !raw_line.starts_with([' ', '\t']);
+        let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -332,6 +336,9 @@ pub fn parse_frontmatter(content: &str) -> Option<FrontmatterMetadata> {
             "name" if !unquoted.is_empty() => meta.name = Some(unquoted.to_string()),
             "description" if !unquoted.is_empty() => meta.description = Some(unquoted.to_string()),
             "version" if !unquoted.is_empty() => meta.version = Some(unquoted.to_string()),
+            "disable-model-invocation" if top_level => {
+                meta.disable_model_invocation = unquoted.eq_ignore_ascii_case("true");
+            }
             "deprecated" => {
                 if unquoted.eq_ignore_ascii_case("true") {
                     meta.deprecated = Some(String::new());
@@ -450,6 +457,20 @@ mod tests {
         let text_bool = "---\nname: my-skill\ndescription: A test\ndeprecated: true\n---\nBody";
         let meta = parse_frontmatter(text_bool).unwrap();
         assert_eq!(meta.deprecated.as_deref(), Some(""));
+        assert!(!meta.disable_model_invocation);
+    }
+
+    #[test]
+    fn parse_frontmatter_reads_disable_model_invocation() {
+        for (value, expected) in [("true", true), ("\"true\"", true), ("false", false)] {
+            let text =
+                format!("---\nname: a\ndescription: d\ndisable-model-invocation: {value}\n---\n");
+            let meta = parse_frontmatter(&text).unwrap();
+            assert_eq!(meta.disable_model_invocation, expected, "{value}");
+        }
+        // Only a top-level key counts, not one nested under another.
+        let nested = "---\nname: a\nmetadata:\n  disable-model-invocation: true\n---\n";
+        assert!(!parse_frontmatter(nested).unwrap().disable_model_invocation);
     }
 
     #[test]
