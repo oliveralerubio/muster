@@ -766,14 +766,16 @@ pub(crate) fn skill_files<'a>(
 ) -> std::borrow::Cow<'a, BTreeMap<String, String>> {
     use std::borrow::Cow;
     let read_by_codex = global_dir == SHARED_SKILLS_DIR || project_dir == SHARED_SKILLS_DIR;
-    let user_only = files
-        .get("SKILL.md")
-        .and_then(|md| crate::skills::parse_frontmatter(md))
-        .is_some_and(|meta| meta.disable_model_invocation);
-    if !read_by_codex || !user_only {
+    let user_only = || {
+        files
+            .get("SKILL.md")
+            .and_then(|md| crate::skills::parse_frontmatter(md))
+            .is_some_and(|meta| meta.disable_model_invocation)
+    };
+    if !read_by_codex || !user_only() {
         return Cow::Borrowed(files);
     }
-    match without_implicit_invocation(files.get(OPENAI_METADATA).map(String::as_str)) {
+    match without_implicit_invocation(files.get(OPENAI_METADATA).map_or("", String::as_str)) {
         Some(metadata) => {
             let mut files = files.clone();
             files.insert(OPENAI_METADATA.to_owned(), metadata);
@@ -783,16 +785,31 @@ pub(crate) fn skill_files<'a>(
     }
 }
 
-/// `current` (an `agents/openai.yaml`, if any) with
-/// `policy.allow_implicit_invocation: false` merged in, every other entry kept
-/// byte for byte. `None` leaves the file as it is: the key is already set, or
-/// the file is not a mapping Muster can merge into.
-fn without_implicit_invocation(current: Option<&str>) -> Option<String> {
-    use yaml_rust2::{yaml::Hash, Yaml};
-    let Some(text) = current.filter(|text| !text.trim().is_empty()) else {
-        return Some(NO_IMPLICIT_INVOCATION.to_owned());
+/// `text` (an `agents/openai.yaml`, empty when the skill ships none) with
+/// `policy.allow_implicit_invocation: false` merged in. `None` leaves the file
+/// as it is: the key is already set, or the file is not a mapping (an empty or
+/// comment-only file counts as an empty one).
+///
+/// The new line goes in as text, so every other line and comment is kept: at
+/// the end as a new `policy` block, or as the first child of an existing
+/// block `policy:`, indented like its other children. The edit is kept only if
+/// the result parses to the intended mapping; otherwise the mapping is merged
+/// with [`yaml::merge`], which may re-emit the `policy` entry.
+fn without_implicit_invocation(text: &str) -> Option<String> {
+    use yaml_rust2::{yaml::Hash, Yaml, YamlLoader};
+    let parse = |text: &str| -> Option<Hash> {
+        let mut docs = YamlLoader::load_from_str(text).ok()?;
+        match docs.len() {
+            0 => Some(Hash::new()),
+            1 => match docs.remove(0) {
+                Yaml::Hash(map) => Some(map),
+                _ => None,
+            },
+            _ => None,
+        }
     };
-    let mut metadata = yaml::mapping(text, OPENAI_METADATA).ok()?;
+    let mut metadata = parse(text)?;
+    let had_policy = metadata.contains_key(&yaml::key("policy"));
     let policy = metadata.entry(yaml::key("policy")).or_insert(Yaml::Null);
     if policy.is_null() {
         *policy = Yaml::Hash(Hash::new());
@@ -805,7 +822,60 @@ fn without_implicit_invocation(current: Option<&str>) -> Option<String> {
         return None;
     }
     policy.insert(key, Yaml::Boolean(false));
+
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let edited = if had_policy {
+        policy_child_inserted(text, eol)
+    } else {
+        let mut out = text.to_owned();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&NO_IMPLICIT_INVOCATION.replace('\n', eol));
+        Some(out)
+    };
+    if let Some(edited) = edited {
+        if parse(&edited).is_some_and(|parsed| yaml::same_mapping(&parsed, &metadata)) {
+            return Some(edited);
+        }
+    }
     Some(yaml::merge(text, metadata))
+}
+
+/// `text` with `allow_implicit_invocation: false` as the first child of its
+/// top-level block `policy:` line (nothing after the colon but a comment),
+/// indented like the next child line, two spaces if there is none.
+fn policy_child_inserted(text: &str, eol: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let header = lines.iter().position(|line| {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        crate::skills::frontmatter_key(bare) == Some("policy")
+            && bare.split_once(':').is_some_and(|(_, rest)| {
+                let rest = rest.trim();
+                rest.is_empty() || rest.starts_with('#')
+            })
+    })?;
+    let indent = lines[header + 1..]
+        .iter()
+        .map(|line| line.trim_end_matches(['\r', '\n']))
+        .find(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .map(|line| &line[..line.len() - line.trim_start().len()])
+        .filter(|indent| !indent.is_empty())
+        .unwrap_or("  ");
+    let mut out = String::with_capacity(text.len() + 40);
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if i == header {
+            if !line.ends_with('\n') {
+                out.push_str(eol);
+            }
+            out.push_str(&format!("{indent}allow_implicit_invocation: false{eol}"));
+        }
+    }
+    Some(out)
 }
 
 /// One whole file per skill file: `<global_dir>/<skill>/<rel>` under `base`,
@@ -1479,11 +1549,80 @@ mod tests {
                 std::borrow::Cow::Borrowed(_)
             ));
         }
-        // An empty file counts as missing.
+        // An empty file counts as an empty mapping.
         assert_eq!(
-            codex_metadata(&skill(USER_ONLY, Some("\n"))).as_deref(),
+            codex_metadata(&skill(USER_ONLY, Some(""))).as_deref(),
             Some(NO_IMPLICIT_INVOCATION)
         );
+        // So does a comment-only one; its comments stay.
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some("# keep me\n"))).unwrap(),
+            format!("# keep me\n{NO_IMPLICIT_INVOCATION}")
+        );
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some("# keep me"))).unwrap(),
+            format!("# keep me\n{NO_IMPLICIT_INVOCATION}")
+        );
+    }
+
+    #[test]
+    fn user_only_policy_merges_into_files_without_a_final_newline() {
+        let merged =
+            codex_metadata(&skill(USER_ONLY, Some("interface:\n  display_name: Solo"))).unwrap();
+        assert_eq!(
+            merged,
+            format!("interface:\n  display_name: Solo\n{NO_IMPLICIT_INVOCATION}")
+        );
+        let merged =
+            codex_metadata(&skill(USER_ONLY, Some("policy:\n  products: [codex]"))).unwrap();
+        assert_eq!(
+            merged,
+            "policy:\n  allow_implicit_invocation: false\n  products: [codex]"
+        );
+        // The shared merge itself no longer panics on the parser's EOF line.
+        let mut updated = yaml::mapping("a: 1", "x").unwrap();
+        updated.insert(yaml::key("b"), yaml_rust2::Yaml::Integer(2));
+        assert_eq!(yaml::merge("a: 1", updated), "a: 1\nb: 2\n");
+    }
+
+    #[test]
+    fn user_only_policy_keeps_comments_in_an_existing_policy() {
+        let metadata = "interface:\n  display_name: Solo\npolicy: # preserve me\n    # about products\n    products: [codex] # keep too\n";
+        let merged = codex_metadata(&skill(USER_ONLY, Some(metadata))).unwrap();
+        assert_eq!(
+            merged,
+            "interface:\n  display_name: Solo\npolicy: # preserve me\n    allow_implicit_invocation: false\n    # about products\n    products: [codex] # keep too\n"
+        );
+        // An empty `policy:` gets the key as its only child; CRLF is kept.
+        let merged = codex_metadata(&skill(USER_ONLY, Some("policy:\r\nother: 1\r\n"))).unwrap();
+        assert_eq!(
+            merged,
+            "policy:\r\n  allow_implicit_invocation: false\r\nother: 1\r\n"
+        );
+        // A flow mapping cannot take a child line: merged as YAML instead.
+        let merged =
+            codex_metadata(&skill(USER_ONLY, Some("policy: {products: [codex]}\n"))).unwrap();
+        let parsed = yaml::mapping(&merged, OPENAI_METADATA).unwrap();
+        let policy = &parsed[&yaml::key("policy")];
+        assert_eq!(policy["products"][0].as_str(), Some("codex"));
+        assert_eq!(
+            policy["allow_implicit_invocation"],
+            yaml_rust2::Yaml::Boolean(false)
+        );
+    }
+
+    #[test]
+    fn user_only_skill_is_detected_from_any_valid_frontmatter() {
+        for md in [
+            "---\nname: s\ndescription: d\n\"disable-model-invocation\": true\n---\nBody\n",
+            "---\nname: s\ndescription: d\ndisable-model-invocation: true # manual\n---\nBody\n",
+        ] {
+            assert_eq!(
+                codex_metadata(&skill(md, None)).as_deref(),
+                Some(NO_IMPLICIT_INVOCATION),
+                "{md}"
+            );
+        }
     }
 
     #[test]

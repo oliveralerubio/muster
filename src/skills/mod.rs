@@ -186,7 +186,7 @@ pub fn yaml_value(value: &serde_json::Value) -> String {
 
 /// Top-level key of a frontmatter line, if the line starts one (`key: ...` at
 /// column 0, the key optionally quoted).
-fn frontmatter_key(line: &str) -> Option<&str> {
+pub(crate) fn frontmatter_key(line: &str) -> Option<&str> {
     if line.starts_with([' ', '\t', '#', '-']) {
         return None;
     }
@@ -320,9 +320,8 @@ pub fn parse_frontmatter(content: &str) -> Option<FrontmatterMetadata> {
     let fm_block = &after_newline[..end_idx];
 
     let mut meta = FrontmatterMetadata::default();
-    for raw_line in fm_block.lines() {
-        let top_level = !raw_line.starts_with([' ', '\t']);
-        let line = raw_line.trim();
+    for line in fm_block.lines() {
+        let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -336,9 +335,6 @@ pub fn parse_frontmatter(content: &str) -> Option<FrontmatterMetadata> {
             "name" if !unquoted.is_empty() => meta.name = Some(unquoted.to_string()),
             "description" if !unquoted.is_empty() => meta.description = Some(unquoted.to_string()),
             "version" if !unquoted.is_empty() => meta.version = Some(unquoted.to_string()),
-            "disable-model-invocation" if top_level => {
-                meta.disable_model_invocation = unquoted.eq_ignore_ascii_case("true");
-            }
             "deprecated" => {
                 if unquoted.eq_ignore_ascii_case("true") {
                     meta.deprecated = Some(String::new());
@@ -351,7 +347,51 @@ pub fn parse_frontmatter(content: &str) -> Option<FrontmatterMetadata> {
             _ => {}
         }
     }
+    meta.disable_model_invocation = disable_model_invocation(fm_block);
     Some(meta)
+}
+
+/// Whether a frontmatter block sets the top-level `disable-model-invocation`
+/// to `true` (a boolean or the quoted text). Read as YAML; a block that is not
+/// valid YAML (agents accept, for example, unquoted colons in a description)
+/// is read line by line instead.
+fn disable_model_invocation(fm_block: &str) -> bool {
+    use yaml_rust2::{Yaml, YamlLoader};
+    const KEY: &str = "disable-model-invocation";
+    if !fm_block.contains(KEY) {
+        return false;
+    }
+    let is_true = |value: &Yaml| match value {
+        Yaml::Boolean(value) => *value,
+        Yaml::String(text) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    if let Ok(docs) = YamlLoader::load_from_str(fm_block) {
+        return match docs.first() {
+            Some(Yaml::Hash(map)) => map.get(&Yaml::String(KEY.into())).is_some_and(is_true),
+            _ => false,
+        };
+    }
+    // The last occurrence wins, as in a YAML parser that accepts duplicates.
+    fm_block
+        .lines()
+        .rev()
+        .filter(|line| frontmatter_key(line.trim_end_matches('\r')) == Some(KEY))
+        .find_map(|line| {
+            let (_, value) = line.split_once(':')?;
+            let value = match value.find(" #").or_else(|| value.find("\t#")) {
+                Some(comment) => &value[..comment],
+                None => value,
+            };
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .unwrap_or(value);
+            Some(value.eq_ignore_ascii_case("true"))
+        })
+        .unwrap_or(false)
 }
 
 /// Skill names follow the Agent Skills convention: lowercase, digits, '-'.
@@ -471,6 +511,25 @@ mod tests {
         // Only a top-level key counts, not one nested under another.
         let nested = "---\nname: a\nmetadata:\n  disable-model-invocation: true\n---\n";
         assert!(!parse_frontmatter(nested).unwrap().disable_model_invocation);
+        // A quoted key, a trailing comment, CRLF and invalid YAML elsewhere.
+        for text in [
+            "---\nname: a\n\"disable-model-invocation\": true\n---\n",
+            "---\nname: a\ndisable-model-invocation: true # manual\n---\n",
+            "---\r\nname: a\r\ndisable-model-invocation: 'true'\r\n---\r\n",
+            "---\nname: a\ndescription: Use when: x\n'disable-model-invocation': true # only me\n---\n",
+        ] {
+            assert!(parse_frontmatter(text).unwrap().disable_model_invocation, "{text}");
+        }
+        for text in [
+            "---\nname: a\ndisable-model-invocation: \"false\" # no\n---\n",
+            "---\nname: a\ndescription: Use when: x\ndisable-model-invocation: false # true\n---\n",
+            "---\nname: a\ndescription: \"disable-model-invocation: true\"\n---\n",
+        ] {
+            assert!(
+                !parse_frontmatter(text).unwrap().disable_model_invocation,
+                "{text}"
+            );
+        }
     }
 
     #[test]

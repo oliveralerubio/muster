@@ -63,7 +63,9 @@ mod native {
     use super::FastHit;
     use crate::engine::{store, Roots};
 
-    const MAGIC: &[u8; 8] = b"MSTRSC01";
+    /// Format version. `02` added the Muster binary to the watched paths, so
+    /// caches written before then are dropped once.
+    const MAGIC: &[u8; 8] = b"MSTRSC02";
     const CACHE_FILE: &str = "converged-cache.bin";
 
     #[derive(Debug, Clone, PartialEq, Eq)]

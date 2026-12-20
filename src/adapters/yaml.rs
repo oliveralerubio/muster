@@ -69,6 +69,13 @@ pub(crate) fn merge(original: &str, updated: Hash) -> String {
     let mut end = original.len();
     let mut line_offsets = vec![0];
     line_offsets.extend(original.match_indices('\n').map(|(i, _)| i + 1));
+    // Byte offset of 1-based `line`. Without a final newline the parser ends
+    // the document on a line past the last one: that line starts at the end.
+    let line_start = |line: usize| {
+        line.checked_sub(1)
+            .and_then(|i| line_offsets.get(i).copied())
+            .unwrap_or(original.len())
+    };
     let mut parser = Parser::new_from_str(original);
     loop {
         let Ok((event, mark)) = parser.next_token() else {
@@ -87,7 +94,7 @@ pub(crate) fn merge(original: &str, updated: Hash) -> String {
                 if expecting_key {
                     // A root key must start on its own line. A flow mapping
                     // or explicit complex key needs normal serialization.
-                    let start = line_offsets[mark.line() - 1];
+                    let start = line_start(mark.line());
                     if mark.col() != 0 {
                         return text(updated);
                     }
@@ -97,7 +104,7 @@ pub(crate) fn merge(original: &str, updated: Hash) -> String {
             }
             Event::Alias(..) if depth == 1 => expecting_key = true,
             Event::DocumentEnd => {
-                let offset = line_offsets[mark.line() - 1];
+                let offset = line_start(mark.line());
                 if original[offset..].starts_with("...") {
                     end = offset;
                 }
@@ -189,7 +196,7 @@ pub(crate) fn merge(original: &str, updated: Hash) -> String {
 
 // yaml-rust2's insertion-ordered hashes compare order as well as values.
 // Native mapping order carries no meaning and must not force a rewrite.
-fn same_mapping(left: &Hash, right: &Hash) -> bool {
+pub(crate) fn same_mapping(left: &Hash, right: &Hash) -> bool {
     left.len() == right.len()
         && left
             .iter()

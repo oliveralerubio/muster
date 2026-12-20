@@ -614,3 +614,97 @@ fn codex_policy_follows_frontmatter_customizations() {
         Some(BASE)
     );
 }
+
+#[test]
+fn codex_policy_handles_metadata_without_a_final_newline_and_any_valid_frontmatter() {
+    // Quoted key with a comment: valid YAML Claude Code reads as `true`.
+    let md = "---\nname: solo\ndescription: Solo\n\"disable-model-invocation\": true # manual\n---\nBody\n";
+    let env = own_skill(
+        md,
+        &[("agents/openai.yaml", "interface:\n  display_name: Solo")],
+    );
+    let (out, plan) = env.run_json(&["plan", "--format", "json"]);
+    assert!(out.status.success(), "{}", plan.raw);
+    apply_all(&env);
+    assert_eq!(
+        installed(&env, ".agents/skills/solo/agents/openai.yaml").as_deref(),
+        Some(format!("interface:\n  display_name: Solo\n{POLICY}").as_str())
+    );
+    assert_no_drift(&env);
+}
+
+/// Fields of a `converged-cache.bin`: header bytes up to the watched entries,
+/// then each entry as (path, the stamp bytes after it).
+fn parse_stat_cache(raw: &[u8]) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let mut pos = 8 + 8 + 8;
+    let take_bytes = |pos: &mut usize| {
+        let len = u32::from_le_bytes(raw[*pos..*pos + 4].try_into().unwrap()) as usize;
+        *pos += 4 + len;
+        raw[*pos - len..*pos].to_vec()
+    };
+    for _ in 0..7 {
+        take_bytes(&mut pos);
+    }
+    let header = raw[..pos].to_vec();
+    let count = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+    pos += 4;
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let path = String::from_utf8(take_bytes(&mut pos)).unwrap();
+        // exists u8, dev, ino, mtime_sec, mtime_nsec u32, size, mode u32.
+        let stamp = raw[pos..pos + 41].to_vec();
+        pos += 41;
+        entries.push((path, stamp));
+    }
+    assert_eq!(pos, raw.len());
+    (header, entries)
+}
+
+#[test]
+fn stat_cache_from_an_older_muster_does_not_hide_new_render_output() {
+    let md = "---\nname: solo\ndescription: Solo\ndisable-model-invocation: true\n---\nBody\n";
+    let env = own_skill(md, &[]);
+    apply_all(&env);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    env.run(&["plan"]).assert().success();
+    let cache = env.path().join(".local/state/muster/converged-cache.bin");
+    let raw = std::fs::read(&cache).expect("a converged plan writes the stat cache");
+    assert_eq!(&raw[..8], b"MSTRSC02");
+    let (header, entries) = parse_stat_cache(&raw);
+    let exe = env!("CARGO_BIN_EXE_muster");
+    assert!(
+        entries.iter().any(|(path, _)| std::path::Path::new(path)
+            == std::fs::canonicalize(exe).unwrap().as_path()
+            || path == exe),
+        "the Muster binary is watched"
+    );
+
+    // What an older Muster wrote: its own format version, no binary stamp and
+    // no policy file, whose folder is then absent as that version left it.
+    let policy_dir = env.path().join(".agents/skills/solo/agents");
+    let mut old = header;
+    old[..8].copy_from_slice(b"MSTRSC01");
+    let kept: Vec<_> = entries
+        .into_iter()
+        .filter(|(path, _)| {
+            !path.ends_with("/muster") && !std::path::Path::new(path).starts_with(&policy_dir)
+        })
+        .collect();
+    old.extend_from_slice(&(kept.len() as u32).to_le_bytes());
+    for (path, stamp) in &kept {
+        old.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        old.extend_from_slice(path.as_bytes());
+        old.extend_from_slice(stamp);
+    }
+    std::fs::remove_dir_all(&policy_dir).unwrap();
+    std::fs::write(&cache, &old).unwrap();
+
+    let (out, plan) = env.run_json(&["plan", "--format", "json"]);
+    assert!(out.status.success(), "{}", plan.raw);
+    assert_eq!(plan.result()["changes"], 1, "{}", plan.raw);
+    apply_all(&env);
+    assert_eq!(
+        installed(&env, ".agents/skills/solo/agents/openai.yaml").as_deref(),
+        Some(POLICY)
+    );
+}
