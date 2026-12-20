@@ -708,3 +708,26 @@ fn stat_cache_from_an_older_muster_does_not_hide_new_render_output() {
         Some(POLICY)
     );
 }
+
+#[test]
+fn codex_policy_keeps_anchored_and_indented_metadata_comments() {
+    let md = "---\nname: solo\ndescription: Solo\ndisable-model-invocation: true\n---\nBody\n";
+    for (metadata, expected) in [
+        (
+            "policy: &defaults # preserve me\n  # about products\n  products: [codex] # keep too\n",
+            "policy: &defaults # preserve me\n  # about products\n  allow_implicit_invocation: false\n  products: [codex] # keep too\n",
+        ),
+        (
+            "  interface: # app\n    display_name: Solo\n  policy: # preserve me\n    products: [codex] # keep too\n",
+            "  interface: # app\n    display_name: Solo\n  policy: # preserve me\n    allow_implicit_invocation: false\n    products: [codex] # keep too\n",
+        ),
+    ] {
+        let env = own_skill(md, &[("agents/openai.yaml", metadata)]);
+        apply_all(&env);
+        assert_eq!(
+            installed(&env, ".agents/skills/solo/agents/openai.yaml").as_deref(),
+            Some(expected)
+        );
+        assert_no_drift(&env);
+    }
+}

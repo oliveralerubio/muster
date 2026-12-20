@@ -746,9 +746,6 @@ pub(crate) const SHARED_SKILLS_DIR: &str = ".agents/skills";
 /// Codex's per-skill metadata file, inside the skill folder.
 const OPENAI_METADATA: &str = "agents/openai.yaml";
 
-/// `agents/openai.yaml` of a user-only skill that ships none.
-const NO_IMPLICIT_INVOCATION: &str = "policy:\n  allow_implicit_invocation: false\n";
-
 /// A skill's files as installed into the skills folders `global_dir` and
 /// `project_dir`.
 ///
@@ -790,11 +787,11 @@ pub(crate) fn skill_files<'a>(
 /// as it is: the key is already set, or the file is not a mapping (an empty or
 /// comment-only file counts as an empty one).
 ///
-/// The new line goes in as text, so every other line and comment is kept: at
-/// the end as a new `policy` block, or as the first child of an existing
-/// block `policy:`, indented like its other children. The edit is kept only if
-/// the result parses to the intended mapping; otherwise the mapping is merged
-/// with [`yaml::merge`], which may re-emit the `policy` entry.
+/// The new line goes in as text (see [`policy_inserted`]), so every other
+/// line and comment is kept. The edit is kept only if the result parses to
+/// the intended mapping (an alias reusing an anchored `policy` would change
+/// too); otherwise the mapping is merged with [`yaml::merge`], which may
+/// re-emit the `policy` entry.
 fn without_implicit_invocation(text: &str) -> Option<String> {
     use yaml_rust2::{yaml::Hash, Yaml, YamlLoader};
     let parse = |text: &str| -> Option<Hash> {
@@ -824,16 +821,7 @@ fn without_implicit_invocation(text: &str) -> Option<String> {
     policy.insert(key, Yaml::Boolean(false));
 
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let edited = if had_policy {
-        policy_child_inserted(text, eol)
-    } else {
-        let mut out = text.to_owned();
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push_str(eol);
-        }
-        out.push_str(&NO_IMPLICIT_INVOCATION.replace('\n', eol));
-        Some(out)
-    };
+    let edited = policy_inserted(text, had_policy, eol);
     if let Some(edited) = edited {
         if parse(&edited).is_some_and(|parsed| yaml::same_mapping(&parsed, &metadata)) {
             return Some(edited);
@@ -842,40 +830,101 @@ fn without_implicit_invocation(text: &str) -> Option<String> {
     Some(yaml::merge(text, metadata))
 }
 
-/// `text` with `allow_implicit_invocation: false` as the first child of its
-/// top-level block `policy:` line (nothing after the colon but a comment),
-/// indented like the next child line, two spaces if there is none.
-fn policy_child_inserted(text: &str, eol: &str) -> Option<String> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let header = lines.iter().position(|line| {
-        let bare = line.trim_end_matches(['\r', '\n']);
-        crate::skills::frontmatter_key(bare) == Some("policy")
-            && bare.split_once(':').is_some_and(|(_, rest)| {
-                let rest = rest.trim();
-                rest.is_empty() || rest.starts_with('#')
-            })
-    })?;
-    let indent = lines[header + 1..]
-        .iter()
-        .map(|line| line.trim_end_matches(['\r', '\n']))
-        .find(|line| {
-            let trimmed = line.trim_start();
-            !trimmed.is_empty() && !trimmed.starts_with('#')
-        })
-        .map(|line| &line[..line.len() - line.trim_start().len()])
-        .filter(|indent| !indent.is_empty())
-        .unwrap_or("  ");
-    let mut out = String::with_capacity(text.len() + 40);
-    for (i, line) in lines.iter().enumerate() {
-        out.push_str(line);
-        if i == header {
-            if !line.ends_with('\n') {
-                out.push_str(eol);
+/// `text` with `allow_implicit_invocation: false` added as one new line,
+/// placed with the YAML parser's positions so anchors, tags, comments and an
+/// indented root mapping are kept as written:
+/// - an existing block mapping `policy` gets it as its first child, on the
+///   line before that child and with its indentation;
+/// - an empty `policy` gets it on the line after its key, two columns deeper;
+/// - without `policy`, a new block goes at the end, at the root's indentation.
+///
+/// `None` when the layout cannot take a child line (a flow mapping on the
+/// key's line, a scalar) or the text does not parse.
+fn policy_inserted(text: &str, had_policy: bool, eol: &str) -> Option<String> {
+    use yaml_rust2::parser::{Event, Parser};
+    let mut line_offsets = vec![0];
+    line_offsets.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+    // Byte offset of 1-based `line`; the parser's end-of-file line is the end.
+    let line_start = |line: usize| {
+        line.checked_sub(1)
+            .and_then(|i| line_offsets.get(i).copied())
+            .unwrap_or(text.len())
+    };
+    // The text of `line` before character column `col`, if only blanks.
+    let indent = |line: usize, col: usize| -> Option<&str> {
+        let rest = &text[line_start(line)..];
+        let end = rest.char_indices().nth(col).map_or(rest.len(), |(i, _)| i);
+        let prefix = &rest[..end];
+        prefix.chars().all(|c| c == ' ').then_some(prefix)
+    };
+    let child = |indent: &str| format!("{indent}allow_implicit_invocation: false{eol}");
+    let insert_at = |offset: usize, line: String| {
+        let mut out = String::with_capacity(text.len() + line.len() + 2);
+        out.push_str(&text[..offset]);
+        if offset == text.len() && !text.is_empty() && !text.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(&line);
+        out.push_str(&text[offset..]);
+        out
+    };
+
+    let mut parser = Parser::new_from_str(text);
+    let mut depth = 0usize;
+    let mut expecting_key = true;
+    let mut root_indent: Option<&str> = None;
+    loop {
+        let (event, mark) = parser.next_token().ok()?;
+        match event {
+            Event::StreamEnd => break,
+            Event::MappingStart(..) | Event::SequenceStart(..) => depth += 1,
+            Event::MappingEnd | Event::SequenceEnd => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    expecting_key = true;
+                }
             }
-            out.push_str(&format!("{indent}allow_implicit_invocation: false{eol}"));
+            Event::Alias(..) if depth == 1 => expecting_key = true,
+            Event::Scalar(value, ..) if depth == 1 => {
+                if expecting_key {
+                    root_indent.get_or_insert(indent(mark.line(), mark.col())?);
+                    if value == "policy" {
+                        let key_line = mark.line();
+                        let key_indent = indent(key_line, mark.col())?;
+                        let (value, _) = parser.next_token().ok()?;
+                        return match value {
+                            Event::MappingStart(..) => {
+                                let (first, first_mark) = parser.next_token().ok()?;
+                                if !matches!(first, Event::Scalar(..))
+                                    || first_mark.line() <= key_line
+                                {
+                                    return None;
+                                }
+                                let line = first_mark.line();
+                                let child_indent = indent(line, first_mark.col())?;
+                                Some(insert_at(line_start(line), child(child_indent)))
+                            }
+                            Event::Scalar(..) => Some(insert_at(
+                                line_start(key_line + 1),
+                                child(&format!("{key_indent}  ")),
+                            )),
+                            _ => None,
+                        };
+                    }
+                }
+                expecting_key = !expecting_key;
+            }
+            _ => {}
         }
     }
-    Some(out)
+    if had_policy {
+        return None;
+    }
+    let root = root_indent.unwrap_or("");
+    Some(insert_at(
+        text.len(),
+        format!("{root}policy:{eol}{}", child(&format!("{root}  "))),
+    ))
 }
 
 /// One whole file per skill file: `<global_dir>/<skill>/<rel>` under `base`,
@@ -1516,6 +1565,9 @@ mod tests {
         assert_eq!(pascal_case("stop"), "Stop");
     }
 
+    /// `agents/openai.yaml` of a user-only skill that ships none.
+    const NO_IMPLICIT_INVOCATION: &str = "policy:\n  allow_implicit_invocation: false\n";
+
     const USER_ONLY: &str =
         "---\nname: s\ndescription: d\ndisable-model-invocation: true\n---\nBody\n";
 
@@ -1591,7 +1643,7 @@ mod tests {
         let merged = codex_metadata(&skill(USER_ONLY, Some(metadata))).unwrap();
         assert_eq!(
             merged,
-            "interface:\n  display_name: Solo\npolicy: # preserve me\n    allow_implicit_invocation: false\n    # about products\n    products: [codex] # keep too\n"
+            "interface:\n  display_name: Solo\npolicy: # preserve me\n    # about products\n    allow_implicit_invocation: false\n    products: [codex] # keep too\n"
         );
         // An empty `policy:` gets the key as its only child; CRLF is kept.
         let merged = codex_metadata(&skill(USER_ONLY, Some("policy:\r\nother: 1\r\n"))).unwrap();
@@ -1609,6 +1661,42 @@ mod tests {
             policy["allow_implicit_invocation"],
             yaml_rust2::Yaml::Boolean(false)
         );
+    }
+
+    #[test]
+    fn user_only_policy_keeps_anchors_and_an_indented_root() {
+        let anchored =
+            "policy: &defaults # preserve me\n  # about products\n  products: [codex] # keep too\n";
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some(anchored))).unwrap(),
+            "policy: &defaults # preserve me\n  # about products\n  allow_implicit_invocation: false\n  products: [codex] # keep too\n"
+        );
+        // An anchored, empty policy gets the key on the next line.
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some("policy: &p # empty\nother: 1"))).unwrap(),
+            "policy: &p # empty\n  allow_implicit_invocation: false\nother: 1"
+        );
+        let indented = "  # metadata\n  interface:\n    display_name: Solo # name\n  policy: # preserve me\n    products: [codex] # keep too\n";
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some(indented))).unwrap(),
+            "  # metadata\n  interface:\n    display_name: Solo # name\n  policy: # preserve me\n    allow_implicit_invocation: false\n    products: [codex] # keep too\n"
+        );
+        // Without `policy`, the new block takes the root's indentation.
+        let indented = "  interface: # app\n    display_name: Solo\n";
+        assert_eq!(
+            codex_metadata(&skill(USER_ONLY, Some(indented))).unwrap(),
+            "  interface: # app\n    display_name: Solo\n  policy:\n    allow_implicit_invocation: false\n"
+        );
+        // An anchor an alias reuses would change both: merged as YAML instead,
+        // leaving the alias as it was.
+        let aliased = "policy: &p\n  products: [codex]\nother: *p\n";
+        let merged = codex_metadata(&skill(USER_ONLY, Some(aliased))).unwrap();
+        let parsed = yaml::mapping(&merged, OPENAI_METADATA).unwrap();
+        assert_eq!(
+            parsed[&yaml::key("policy")]["allow_implicit_invocation"],
+            yaml_rust2::Yaml::Boolean(false)
+        );
+        assert!(parsed[&yaml::key("other")]["allow_implicit_invocation"].is_badvalue());
     }
 
     #[test]
