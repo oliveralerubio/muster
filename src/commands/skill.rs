@@ -689,9 +689,11 @@ fn add_remote_entry(skills: &mut Table, remote: &SkillRemote) -> Result<(), Must
 }
 
 /// Stop following upstream skill `skill` from source `origin`: drop it from
-/// `include` and `rename`, and drop the whole source once none of its skills
-/// remain locked.
-fn forget_remote_skill(skills: &mut Table, origin: &str, skill: &str, source_unused: bool) {
+/// `include` and `rename`, or add it to `exclude` when the source is followed
+/// as a whole, so an update does not bring it back. `remaining` are the
+/// upstream names still locked from that source; with none, the whole source
+/// is dropped.
+fn forget_remote_skill(skills: &mut Table, origin: &str, skill: &str, remaining: &[String]) {
     let Some(list) = skills
         .get_mut("remote")
         .and_then(Item::as_array_of_tables_mut)
@@ -699,12 +701,29 @@ fn forget_remote_skill(skills: &mut Table, origin: &str, skill: &str, source_unu
         return;
     };
     let is_origin = |t: &Table| t.get("name").and_then(Item::as_str) == Some(origin);
-    if source_unused {
+    if remaining.is_empty() {
         list.retain(|t| !is_origin(t));
     } else if let Some(table) = list.iter_mut().find(|t| is_origin(t)) {
-        if let Some(include) = table.get_mut("include").and_then(Item::as_array_mut) {
-            include.retain(|v| v.as_str() != Some(skill));
-            include.fmt();
+        match table.get_mut("include").and_then(Item::as_array_mut) {
+            Some(include) if !include.is_empty() => {
+                include.retain(|v| v.as_str() != Some(skill));
+                if include.is_empty() {
+                    // An empty `include` would mean every skill of the source.
+                    include.extend(remaining.iter().map(String::as_str));
+                }
+                include.fmt();
+            }
+            _ => {
+                let exclude = table
+                    .entry("exclude")
+                    .or_insert(toml_edit::value(Array::new()));
+                if let Some(exclude) = exclude.as_array_mut() {
+                    if !exclude.iter().any(|v| v.as_str() == Some(skill)) {
+                        exclude.push(skill);
+                    }
+                    exclude.fmt();
+                }
+            }
         }
         let rename_empty = match table.get_mut("rename") {
             Some(Item::Value(toml_edit::Value::InlineTable(t))) => {
@@ -1624,6 +1643,18 @@ fn extend_remote_include(skills: &mut Table, remote: &str, names: &[String]) {
         }
         include.fmt();
     }
+    // Importing a skill again undoes its earlier removal.
+    let exclude_empty = table
+        .get_mut("exclude")
+        .and_then(Item::as_array_mut)
+        .is_some_and(|exclude| {
+            exclude.retain(|v| !names.iter().any(|n| v.as_str() == Some(n)));
+            exclude.fmt();
+            exclude.is_empty()
+        });
+    if exclude_empty {
+        table.remove("exclude");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1835,6 +1866,7 @@ fn import_from(
                                 git_ref: None,
                                 path: prov.path.clone(),
                                 include: Vec::new(),
+                                exclude: Vec::new(),
                                 rename: Default::default(),
                             },
                             true,
@@ -2177,6 +2209,7 @@ fn build_remote_request(
         git_ref,
         path: explicit_path.clone(),
         include,
+        exclude: Vec::new(),
         rename,
     };
     Ok((remote, explicit_path))
@@ -2433,13 +2466,7 @@ fn check_inner(
     };
     let mut sources = lifecycle::Sources::new(&manifest, fetcher);
     if let (CheckTarget::All, Some(pf)) = (&target, parallel_fetcher) {
-        let origins: Vec<&str> = lock
-            .skills
-            .iter()
-            .filter(|e| !e.is_local())
-            .map(|e| e.origin.as_str())
-            .collect();
-        sources.prefetch_parallel(&origins, pf);
+        sources.prefetch_followed(&lock, pf);
     }
     let report =
         lifecycle::check_with_sources(&target, &lock, &mut sources, &ctx.state_dir, &now())?;
@@ -2456,6 +2483,14 @@ fn emit_check_findings(ctx: &mut Context, report: &CheckReport) {
                 status,
                 reason,
             } => diag_for(ctx, name, *status, reason.as_deref()),
+            CheckFinding::NewSkill { name, origin } => ctx.diag(
+                Diagnostic::new(
+                    Severity::Info,
+                    "skill_new_available",
+                    format!("source '{origin}' published a new skill '{name}'"),
+                )
+                .with_suggestion("muster skill update --all"),
+            ),
         }
     }
 }
@@ -2484,7 +2519,17 @@ fn check_json(report: &CheckReport) -> Value {
             view
         })
         .collect();
-    json!({ "checked_at": report.checked_at, "skills": skills })
+    let new: Vec<Value> = report
+        .findings
+        .iter()
+        .filter_map(|f| match f {
+            CheckFinding::NewSkill { name, origin } => {
+                Some(json!({ "name": name, "origin": origin }))
+            }
+            _ => None,
+        })
+        .collect();
+    json!({ "checked_at": report.checked_at, "skills": skills, "new": new })
 }
 
 fn unreachable(ctx: &mut Context, origin: &str, why: &str) {
@@ -2543,13 +2588,7 @@ fn update_inner(
     };
     let mut sources = lifecycle::Sources::new(&manifest, fetcher);
     if let (UpdateSelection::All, Some(pf)) = (&selection, parallel_fetcher) {
-        let origins: Vec<&str> = lock
-            .skills
-            .iter()
-            .filter(|e| !e.is_local())
-            .map(|e| e.origin.as_str())
-            .collect();
-        sources.prefetch_parallel(&origins, pf);
+        sources.prefetch_followed(&lock, pf);
     }
     let plan = lifecycle::plan_update_with_sources(&selection, force, &dir, &lock, &mut sources)?;
     emit_update_diagnostics(ctx, &plan);
@@ -2562,7 +2601,8 @@ fn update_inner(
         .iter()
         .map(|p| {
             format!(
-                "{} (+{} ~{} -{} files)",
+                "{}{} (+{} ~{} -{} files)",
+                if p.new { "new " } else { "" },
                 p.name,
                 p.diff.added.len(),
                 p.diff.changed.len(),
@@ -2586,11 +2626,31 @@ fn emit_update_diagnostics(ctx: &mut Context, plan: &UpdatePlan) {
                      `muster skill update {name} --force`"
                 )),
             ),
-            other => ctx.diag(Diagnostic::new(
-                Severity::Warning,
-                other.code(),
-                other.message(),
-            )),
+            UpdateDiagnostic::NewSkillNameTaken {
+                upstream, origin, ..
+            }
+            | UpdateDiagnostic::NewSkillInvalid {
+                name: upstream,
+                origin,
+                ..
+            } => ctx.diag(
+                Diagnostic::new(
+                    // Keeping your own skill of that name is a valid end state.
+                    if matches!(d, UpdateDiagnostic::NewSkillNameTaken { .. }) {
+                        Severity::Info
+                    } else {
+                        Severity::Warning
+                    },
+                    d.code(),
+                    d.message(),
+                )
+                .with_suggestion(format!(
+                    "to stop seeing this, add '{upstream}' to `exclude` of source '{origin}' in muster.toml"
+                )),
+            ),
+            UpdateDiagnostic::UpstreamRemoved { .. } => {
+                ctx.diag(Diagnostic::new(Severity::Warning, d.code(), d.message()));
+            }
         }
     }
 }
@@ -2612,6 +2672,7 @@ fn update_json(ctx: &Context, plan: &UpdatePlan) -> Value {
                     "removed": p.diff.removed,
                 },
                 "forced": p.forced,
+                "new": p.new,
             })
         })
         .collect();
@@ -2646,11 +2707,20 @@ fn apply_and_commit(
             format!("cannot record skill status: {e}"),
         ));
     }
-    commit(
-        ctx,
-        actor,
-        &format!("feat(skills): update {}", applied.names.join(", ")),
-    )
+    let names = |new: bool| {
+        plan.planned
+            .iter()
+            .filter(|p| p.new == new)
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let summary: Vec<String> = [("add", names(true)), ("update", names(false))]
+        .into_iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(verb, names)| format!("{verb} {names}"))
+        .collect();
+    commit(ctx, actor, &format!("feat(skills): {}", summary.join("; ")))
 }
 
 // ---------------------------------------------------------------------------
@@ -2932,7 +3002,9 @@ fn auto_update_inner(
         return Ok(Vec::new());
     }
     let mut lock = SkillsLock::load(&ctx.config_dir)?;
-    if !lock.skills.iter().any(|e| !e.is_local()) {
+    if !lock.skills.iter().any(|e| !e.is_local())
+        && !remotes(&manifest).iter().any(SkillRemote::follows_all)
+    {
         return Ok(Vec::new());
     }
     let actor = match admin(ctx, &manifest) {
@@ -2950,13 +3022,7 @@ fn auto_update_inner(
     // unique upstream repos in parallel instead of fetching every repo twice sequentially.
     let mut sources = lifecycle::Sources::new(&manifest, fetcher);
     if let Some(pf) = parallel_fetcher {
-        let origins: Vec<&str> = lock
-            .skills
-            .iter()
-            .filter(|e| !e.is_local())
-            .map(|e| e.origin.as_str())
-            .collect();
-        sources.prefetch_parallel(&origins, pf);
+        sources.prefetch_followed(&lock, pf);
     }
     let report = lifecycle::check_with_sources(
         &CheckTarget::All,
@@ -3014,11 +3080,13 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "skill '{name}' is already an own skill; --detach only applies to subscribed skills"
         )));
     }
-    let source_unused = external
-        && !lock
-            .skills
-            .iter()
-            .any(|e| e.origin == origin && e.name != name);
+    let remaining: Vec<String> = lock
+        .skills
+        .iter()
+        .filter(|e| e.origin == origin && e.name != name)
+        .map(|e| e.upstream_name().to_string())
+        .collect();
+    let source_unused = external && remaining.is_empty();
 
     if detach {
         ctx.confirm(&format!(
@@ -3052,7 +3120,7 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         });
         lock.save(&ctx.config_dir)?;
         edit_manifest(ctx, |skills| {
-            forget_remote_skill(skills, &origin, &upstream_name, source_unused);
+            forget_remote_skill(skills, &origin, &upstream_name, &remaining);
             Ok(())
         })?;
         forget_status(ctx, &name);
@@ -3077,7 +3145,7 @@ fn rm(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     }
     if external {
         edit_manifest(ctx, |skills| {
-            forget_remote_skill(skills, &origin, &upstream_name, source_unused);
+            forget_remote_skill(skills, &origin, &upstream_name, &remaining);
             Ok(())
         })?;
     }
@@ -3416,9 +3484,31 @@ mod tests {
             "[[remote]]\nname = \"a\"\nurl = \"u\"\ninclude = [\"x\", \"y\"]\n"
                 .parse()
                 .unwrap();
-        forget_remote_skill(doc.as_table_mut(), "a", "x", false);
+        forget_remote_skill(doc.as_table_mut(), "a", "x", &["y".into()]);
         assert!(doc.to_string().contains("include = [\"y\"]"), "{doc}");
-        forget_remote_skill(doc.as_table_mut(), "a", "y", true);
+        forget_remote_skill(doc.as_table_mut(), "a", "y", &[]);
         assert!(!doc.to_string().contains("remote"), "{doc}");
+    }
+
+    #[test]
+    fn forget_remote_skill_never_widens_the_subscription() {
+        // `include` lagged behind the lock: emptying it would follow everything.
+        let mut doc: DocumentMut = "[[remote]]\nname = \"a\"\nurl = \"u\"\ninclude = [\"x\"]\n"
+            .parse()
+            .unwrap();
+        forget_remote_skill(doc.as_table_mut(), "a", "x", &["z".into()]);
+        assert!(doc.to_string().contains("include = [\"z\"]"), "{doc}");
+    }
+
+    #[test]
+    fn whole_source_removal_is_excluded_until_imported_again() {
+        let mut doc: DocumentMut = "[[remote]]\nname = \"a\"\nurl = \"u\"\n".parse().unwrap();
+        for _ in 0..2 {
+            forget_remote_skill(doc.as_table_mut(), "a", "x", &["y".into()]);
+            assert!(doc.to_string().contains("exclude = [\"x\"]"), "{doc}");
+        }
+        extend_remote_include(doc.as_table_mut(), "a", &["x".into()]);
+        assert!(!doc.to_string().contains("exclude"), "{doc}");
+        assert!(!doc.to_string().contains("include"), "{doc}");
     }
 }

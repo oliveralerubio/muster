@@ -221,6 +221,10 @@ pub struct SkillRemote {
     /// Always upstream directory names, even when renamed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub include: Vec<String>,
+    /// Upstream names never vendored from a source without `include`, which
+    /// otherwise picks up every new skill. `muster skill rm` adds to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     /// Vendor upstream skills under another local name
     /// (`rename = { teach = "aprender" }`: upstream directory → local name).
     /// The local name is used in the skills folder, `skills.lock`, every
@@ -230,6 +234,13 @@ pub struct SkillRemote {
 }
 
 impl SkillRemote {
+    /// Whether the subscription covers every skill under `path`, including
+    /// ones published later (no `include`, not a single-skill source).
+    pub fn follows_all(&self) -> bool {
+        self.include.is_empty()
+            && crate::skills::upstream::single_skill_parent(self.path.as_deref()).is_none()
+    }
+
     /// The local name of upstream skill `upstream`.
     pub fn local_name<'a>(&'a self, upstream: &'a str) -> &'a str {
         self.rename.get(upstream).map_or(upstream, String::as_str)
@@ -487,6 +498,7 @@ mod skill_config_tests {
             git_ref: None,
             path: None,
             include: include.iter().map(|s| s.to_string()).collect(),
+            exclude: Vec::new(),
             rename: rename
                 .iter()
                 .map(|(a, b)| (a.to_string(), b.to_string()))

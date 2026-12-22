@@ -1034,6 +1034,140 @@ fn sync_auto_updates_subscribed_skills_unattended_and_pushes() {
     );
 }
 
+fn new_md(name: &str) -> String {
+    format!("---\nname: {name}\ndescription: New skill\n---\nNew.\n")
+}
+
+/// Env subscribed to every skill of `up` under `skills` (pdf and xlsx).
+fn subscribed_to_all(up: &Upstream) -> MusterEnv {
+    let env = initialized();
+    let url = up.url();
+    ok(
+        &env,
+        &[
+            "skill",
+            "add",
+            "--url",
+            &url,
+            "--path",
+            "skills",
+            "--source-name",
+            "all",
+        ],
+    );
+    env
+}
+
+#[test]
+fn sync_auto_update_adds_new_skills_of_a_whole_source() {
+    let up = Upstream::new();
+    let env = subscribed_to_all(&up);
+    ok(&env, &["skill", "auto-update", "on", "--yes"]);
+    let _remote = config_remote(&env);
+    up.write("skills/no-prose/SKILL.md", &new_md("no-prose"));
+    up.write("skills/no-prose/extra.md", "extra\n");
+    let head = up.commit("add no-prose");
+
+    let (out, envelope) = json(&env, &["skill", "check"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert!(has_diag(envelope.diagnostics(), "skill_new_available"));
+    assert_eq!(
+        envelope.result()["new"],
+        serde_json::json!([{ "name": "no-prose", "origin": "all" }])
+    );
+    assert!(lock_entry(&env, "no-prose").is_none(), "check only reports");
+
+    let (out, envelope) = json(&env, &["sync"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(
+        envelope.result()["skills_updated"],
+        serde_json::json!(["no-prose"]),
+        "{}",
+        envelope.raw
+    );
+    let entry = lock_entry(&env, "no-prose").unwrap();
+    assert_eq!(entry["origin"].as_str(), Some("all"));
+    assert_eq!(entry["commit"].as_str(), Some(head.as_str()));
+    assert!(skills_dir(&env).join("no-prose/extra.md").is_file());
+    assert_eq!(
+        read(&env.path().join(".claude/skills/no-prose/SKILL.md")),
+        new_md("no-prose"),
+        "applied in the same run"
+    );
+
+    let (_, envelope) = json(&env, &["sync"]);
+    assert_eq!(envelope.result()["skills_updated"], serde_json::json!([]));
+}
+
+#[test]
+fn new_skills_of_a_source_with_include_are_ignored() {
+    let up = Upstream::new();
+    let env = initialized();
+    subscribe(&env, &up);
+    up.write("skills/no-prose/SKILL.md", &new_md("no-prose"));
+    up.commit("add no-prose");
+    let checked = ok(&env, &["skill", "check"]);
+    assert_eq!(checked["new"], serde_json::json!([]));
+    let updated = ok(&env, &["skill", "update", "--all", "--yes"]);
+    assert_eq!(updated["updated"], serde_json::json!([]));
+}
+
+#[test]
+fn removed_or_detached_skills_of_a_whole_source_do_not_come_back() {
+    let up = Upstream::new();
+    up.write("skills/keep/SKILL.md", &new_md("keep"));
+    up.commit("add keep");
+    let env = subscribed_to_all(&up);
+    ok(&env, &["skill", "rm", "xlsx", "--yes"]);
+    ok(&env, &["skill", "rm", "pdf", "--detach", "--yes"]);
+    assert_eq!(
+        manifest_remotes(&env)[0]["exclude"],
+        toml::Value::from(vec!["xlsx", "pdf"])
+    );
+
+    let (out, envelope) = json(&env, &["skill", "update", "--all", "--yes"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(envelope.result()["updated"], serde_json::json!([]));
+    assert!(!has_diag(envelope.diagnostics(), "skill_name_taken"));
+    assert!(lock_entry(&env, "xlsx").is_none());
+}
+
+#[test]
+fn a_new_skill_never_replaces_an_existing_one_nor_blocks_the_rest() {
+    let up = Upstream::new();
+    let env = subscribed_to_all(&up);
+    // One own skill is locked, the other only exists on disk.
+    ok(
+        &env,
+        &["skill", "add", "mine", "--description", "My own skill"],
+    );
+    let mine = read(&skills_dir(&env).join("mine/SKILL.md"));
+    let draft = skills_dir(&env).join("draft/SKILL.md");
+    std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+    std::fs::write(&draft, "in progress").unwrap();
+    for name in ["mine", "draft", "broken", "fresh"] {
+        up.write(&format!("skills/{name}/SKILL.md"), &new_md(name));
+    }
+    std::fs::write(up.path().join("skills/broken/blob.md"), [0xff, 0xfe, 0x00]).unwrap();
+    up.write(
+        "skills/old/SKILL.md",
+        "---\nname: old\ndescription: Old\ndeprecated: true\n---\nOld.\n",
+    );
+    up.commit("more skills");
+
+    let (out, envelope) = json(&env, &["skill", "update", "--all", "--yes"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    let updated = envelope.result()["updated"].as_array().unwrap();
+    assert_eq!(updated.len(), 1, "{}", envelope.raw);
+    assert_eq!(updated[0]["name"], "fresh");
+    assert_eq!(updated[0]["new"], true);
+    assert!(has_diag(envelope.diagnostics(), "skill_name_taken"));
+    assert!(has_diag(envelope.diagnostics(), "skill_invalid"));
+    assert_eq!(read(&skills_dir(&env).join("mine/SKILL.md")), mine);
+    assert_eq!(read(&draft), "in progress");
+    assert!(lock_entry(&env, "old").is_none());
+}
+
 #[test]
 fn sync_leaves_skills_alone_when_auto_update_is_off() {
     let up = engineering_upstream();
@@ -1248,6 +1382,7 @@ fn upstream_skill_and_read_upstream() {
         git_ref: None,
         path: Some("skills".into()),
         include: vec![],
+        exclude: vec![],
         rename: Default::default(),
     };
 

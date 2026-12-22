@@ -30,6 +30,17 @@ Safeguards:
 - **Nothing is deleted.** Skills removed or deprecated upstream are reported, as
   before, never removed automatically.
 
+## New skills (2026-12-22)
+
+The first version only walked `skills.lock`, so a skill published after the
+subscription never arrived and nothing said so. A source without `include` means
+"every skill under `path`", so `skill check` now reports the ones not vendored
+yet, and `skill update --all` and auto-update vendor them. Sources with
+`include` are unchanged: that list is the user's choice. Removing or detaching a
+skill of a whole source records it in `exclude`; without that, the next update
+would bring it back. An existing skill always wins over a new one of the same
+name.
+
 ## Consequences
 
 - Upstream content reaches every machine without a person in the loop, which

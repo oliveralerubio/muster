@@ -165,7 +165,7 @@ agent, the diagnostic code is `secret_not_allowed_for_agent`.
 - Own skills: `muster skill add <name> --description "..."` scaffolds `<source>/<name>/SKILL.md`.
 - Subscriptions: `muster skill add --url <git> [--ref <ref>] [--path <dir>] [--include a,b] [--source-name <id>]` adds `[[agents.skills.remote]]` to `muster.toml` and vendors the skills into the skills folder.
 - `skill.list` is offline: it reads `skills.lock`, the per-machine status cache (`<state>/skills-status.json`) and on-disk hashes. Each skill has `origin`, `version`, `updated_at`, `status`, `modified`, `needs_attention`.
-- `skill.check [name]` fetches sources (shallow git into `$XDG_CACHE_HOME/muster/skill-sources/`). Diagnostics: `skill_update_available`, `skill_deprecated`, `skill_upstream_removed`, `skill_source_unreachable`.
+- `skill.check [name]` fetches sources (shallow git into `$XDG_CACHE_HOME/muster/skill-sources/`). Diagnostics: `skill_update_available`, `skill_new_available` (also listed under `new`), `skill_deprecated`, `skill_upstream_removed`, `skill_source_unreachable`.
 - `skill.update <name>|--all [--force] [--dry-run] --yes`: result `updated[].files` has `added`, `changed`, `removed`. Refuses `upstream_removed` and locally `modified` skills (unless `--force`).
 - `skill.rm <name> --yes` deletes; `--detach` keeps a subscribed skill as `origin = "local"`.
 - Statuses: `local | up_to_date | update_available | deprecated | upstream_removed | unknown`. Deprecated wins over update_available. Nothing is updated or deleted without an explicit command.

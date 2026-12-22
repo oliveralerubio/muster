@@ -912,6 +912,16 @@ pub const CATALOG: &[Remedy] = &[
         "muster skill list",
     ),
     r(
+        "skill_name_taken",
+        "a subscribed source published a skill whose name another skill here already uses",
+        "muster skill list",
+    ),
+    r(
+        "skill_new_available",
+        "a source subscribed without an include list published a skill you do not have yet",
+        "muster skill update --all",
+    ),
+    r(
         "skill_path_selected",
         "the source repository has several skill folders, so Muster picked one",
         "",

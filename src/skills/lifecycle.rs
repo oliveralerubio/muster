@@ -150,6 +150,24 @@ impl<'a> Sources<'a> {
         self.remotes.iter().find(|r| r.name == origin)
     }
 
+    /// Pre-fetch every source a check or update of all skills reads.
+    pub fn prefetch_followed(&mut self, lock: &SkillsLock, fetcher: &(dyn UpstreamFetcher + Sync)) {
+        let origins: BTreeSet<String> = lock
+            .skills
+            .iter()
+            .filter(|e| !e.is_local())
+            .map(|e| e.origin.clone())
+            .chain(
+                self.remotes
+                    .iter()
+                    .filter(|r| r.follows_all())
+                    .map(|r| r.name.clone()),
+            )
+            .collect();
+        let origins: Vec<&str> = origins.iter().map(String::as_str).collect();
+        self.prefetch_parallel(&origins, fetcher);
+    }
+
     /// Pre-fetch a batch of origins in parallel (deduplicated by repository URL
     /// and git ref so concurrent threads never race on the same shallow checkout
     /// directory, and multiple origins pointing to the same repo fetch only once).
@@ -236,6 +254,88 @@ impl<'a> Sources<'a> {
             .or_insert_with(|| fetcher.fetch(&remote).map_err(|e| e.to_string()));
         fetched.clone().map(|c| (remote, c))
     }
+}
+
+/// A skill published in a source followed as a whole and not vendored yet.
+#[derive(Debug, Clone)]
+struct NewSkill {
+    /// Local name.
+    name: String,
+    /// Upstream directory name when the skill is vendored under another name.
+    upstream: Option<String>,
+    origin: String,
+    commit: String,
+    skill: UpstreamSkill,
+}
+
+/// Skills that sources without `include` offer and the lock does not have.
+/// Excluded and already deprecated ones are left out. A problem with one skill
+/// or source is a diagnostic: it never blocks the others.
+fn discover_new(
+    lock: &SkillsLock,
+    sources: &mut Sources<'_>,
+) -> (Vec<NewSkill>, Vec<UpdateDiagnostic>) {
+    let mut found: Vec<NewSkill> = Vec::new();
+    let mut diagnostics = Vec::new();
+    let origins: Vec<String> = sources
+        .remotes
+        .iter()
+        .filter(|r| r.follows_all())
+        .map(|r| r.name.clone())
+        .collect();
+    for origin in origins {
+        let listed = sources.checkout(&origin).and_then(|(remote, checkout)| {
+            let names = checkout.skill_names(&remote).map_err(|e| e.to_string())?;
+            Ok((remote, checkout, names))
+        });
+        let (remote, checkout, names) = match listed {
+            Ok(listed) => listed,
+            Err(why) => {
+                diagnostics.push(UpdateDiagnostic::SourceUnreachable { origin, why });
+                continue;
+            }
+        };
+        for upstream_name in names {
+            let vendored = lock
+                .skills
+                .iter()
+                .any(|e| e.origin == origin && e.upstream_name() == upstream_name);
+            if vendored || remote.exclude.contains(&upstream_name) {
+                continue;
+            }
+            let read = validate_skill_name(&upstream_name)
+                .and_then(|_| read_upstream(&checkout, &remote, &upstream_name));
+            let skill = match read {
+                Ok(Some(skill)) if skill.deprecated.is_none() => skill,
+                Ok(_) => continue,
+                Err(e) => {
+                    diagnostics.push(UpdateDiagnostic::NewSkillInvalid {
+                        name: upstream_name,
+                        origin: origin.clone(),
+                        why: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            let name = remote.local_name(&upstream_name).to_string();
+            if lock.get(&name).is_some() || found.iter().any(|n| n.name == name) {
+                diagnostics.push(UpdateDiagnostic::NewSkillNameTaken {
+                    name,
+                    upstream: upstream_name,
+                    origin: origin.clone(),
+                });
+                continue;
+            }
+            found.push(NewSkill {
+                upstream: (name != upstream_name).then_some(upstream_name),
+                name,
+                origin: origin.clone(),
+                commit: checkout.commit.clone(),
+                skill,
+            });
+        }
+    }
+    (found, diagnostics)
 }
 
 /// What `skill update` should do with one subscribed skill.
@@ -342,6 +442,8 @@ pub enum CheckFinding {
         status: SkillStatus,
         reason: Option<String>,
     },
+    /// A source followed as a whole published a skill that is not vendored yet.
+    NewSkill { name: String, origin: String },
 }
 
 #[derive(Debug, Clone)]
@@ -459,6 +561,21 @@ pub fn check_with_sources(
             last_known,
         });
     }
+    if only.is_none() {
+        let (new, diagnostics) = discover_new(lock, sources);
+        // Problems with one new skill are reported by `plan_update`.
+        for d in diagnostics {
+            if let UpdateDiagnostic::SourceUnreachable { origin, why } = d {
+                if reported_unreachable.insert(origin.clone()) {
+                    findings.push(CheckFinding::SourceUnreachable { origin, why });
+                }
+            }
+        }
+        findings.extend(new.into_iter().map(|n| CheckFinding::NewSkill {
+            name: n.name,
+            origin: n.origin,
+        }));
+    }
     cache.checked_at = Some(checked_at.to_string());
     cache.skills.retain(|name, _| lock.get(name).is_some());
     cache.save(state_dir)?;
@@ -524,6 +641,8 @@ pub struct PlannedUpdate {
     pub diff: SkillDiff,
     /// Local edits are being discarded because of `--force`.
     pub forced: bool,
+    /// Not vendored before: its source published it after the subscription.
+    pub new: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -552,9 +671,30 @@ pub struct SkippedUpdate {
 /// A warning raised while planning, in the order it was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateDiagnostic {
-    SourceUnreachable { origin: String, why: String },
-    UpstreamRemoved { name: String, origin: String },
-    SkillModified { name: String },
+    SourceUnreachable {
+        origin: String,
+        why: String,
+    },
+    UpstreamRemoved {
+        name: String,
+        origin: String,
+    },
+    SkillModified {
+        name: String,
+    },
+    /// A new upstream skill has the name of a skill that already exists here.
+    NewSkillNameTaken {
+        name: String,
+        /// Its upstream name, the one `exclude` takes.
+        upstream: String,
+        origin: String,
+    },
+    /// A new upstream skill cannot be vendored (bad name, unreadable files).
+    NewSkillInvalid {
+        name: String,
+        origin: String,
+        why: String,
+    },
 }
 
 impl UpdateDiagnostic {
@@ -563,6 +703,8 @@ impl UpdateDiagnostic {
             Self::SourceUnreachable { .. } => "skill_source_unreachable",
             Self::UpstreamRemoved { .. } => "skill_upstream_removed",
             Self::SkillModified { .. } => "skill_modified",
+            Self::NewSkillNameTaken { .. } => "skill_name_taken",
+            Self::NewSkillInvalid { .. } => "skill_invalid",
         }
     }
 }
@@ -594,7 +736,8 @@ fn modified_message(name: &str) -> String {
 /// Work out what `skill update` would do, touching nothing on disk.
 ///
 /// Local edits are never overwritten without `force`. For `Named`, a refusal
-/// is an error; for `All` it is a skipped entry plus a diagnostic.
+/// is an error; for `All` it is a skipped entry plus a diagnostic. `All` also
+/// plans the skills that sources without `include` published since.
 pub fn plan_update(
     selection: &UpdateSelection,
     force: bool,
@@ -712,8 +855,39 @@ pub fn plan_update_with_sources(
                     commit: checkout.commit.clone(),
                     skill,
                     forced: disk_hash != entry.content_hash && force,
+                    new: false,
                 });
             }
+        }
+    }
+    if !named {
+        let (new, diagnostics) = discover_new(lock, sources);
+        for d in diagnostics {
+            // A source that is down was already reported by its vendored skills.
+            if !plan.diagnostics.contains(&d) {
+                plan.diagnostics.push(d);
+            }
+        }
+        for n in new {
+            // Files nobody pinned (an own skill in progress) are never overwritten.
+            if crate::platform::exists(&contained(skills_dir, &n.name, None)?) {
+                plan.diagnostics.push(UpdateDiagnostic::NewSkillNameTaken {
+                    upstream: n.upstream.unwrap_or_else(|| n.name.clone()),
+                    name: n.name,
+                    origin: n.origin,
+                });
+                continue;
+            }
+            plan.planned.push(PlannedUpdate {
+                diff: SkillDiff::between(&BTreeMap::new(), &n.skill.files),
+                name: n.name,
+                upstream: n.upstream,
+                origin: n.origin,
+                commit: n.commit,
+                skill: n.skill,
+                forced: false,
+                new: true,
+            });
         }
     }
     Ok(plan)
@@ -728,6 +902,13 @@ impl UpdateDiagnostic {
             }
             Self::UpstreamRemoved { name, origin } => upstream_removed_message(name, origin),
             Self::SkillModified { name } => modified_message(name),
+            Self::NewSkillNameTaken { name, origin, .. } => format!(
+                "source '{origin}' has a new skill '{name}', but a skill with that name already \
+                 exists here; the existing one is kept"
+            ),
+            Self::NewSkillInvalid { name, origin, why } => {
+                format!("new skill '{name}' of source '{origin}' was skipped: {why}")
+            }
         }
     }
 }
@@ -753,7 +934,7 @@ pub fn apply_update(
     let mut cache = StatusCache::load(state_dir);
     for p in &plan.planned {
         let skill_dir = contained(skills_dir, &p.name, None)?;
-        if content_hash(&read_skill_files(&skill_dir)?) != p.skill.hash {
+        if p.new || content_hash(&read_skill_files(&skill_dir)?) != p.skill.hash {
             write_skill(skills_dir, &p.name, &p.skill.files)?;
         }
         lock.upsert(LockEntry {
@@ -831,6 +1012,7 @@ mod tests {
                             git_ref: Some("main".into()),
                             path: Some("skills/a".into()),
                             include: Vec::new(),
+                            exclude: Vec::new(),
                             rename: Default::default(),
                         },
                         SkillRemote {
@@ -839,6 +1021,7 @@ mod tests {
                             git_ref: Some("main".into()),
                             path: Some("skills/b".into()),
                             include: Vec::new(),
+                            exclude: Vec::new(),
                             rename: Default::default(),
                         },
                         SkillRemote {
@@ -847,6 +1030,7 @@ mod tests {
                             git_ref: None,
                             path: None,
                             include: Vec::new(),
+                            exclude: Vec::new(),
                             rename: Default::default(),
                         },
                     ],
