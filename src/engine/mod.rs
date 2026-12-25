@@ -23,6 +23,7 @@ pub(crate) mod ownership;
 mod pinned;
 #[cfg(feature = "native")]
 pub(crate) mod repeat;
+mod shared_files;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
 
@@ -2206,6 +2207,16 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             }
             continue;
         }
+        if shared_files::applies_to(entry) && !entry.agents.iter().any(|a| failed.contains(a)) {
+            match shared_files::apply(&mut pending, index, entry, &mut next, confine) {
+                Ok(written) => report_replaced_symlink(ctx, entry, &written),
+                Err(err) => {
+                    fail(ctx, &mut plan.agents, &mut failed, entry, &err);
+                    restore_record(&mut next, &base_state, entry);
+                }
+            }
+            continue;
+        }
         if entry.agents.iter().any(|a| failed.contains(a)) {
             restore_record(&mut next, &base_state, entry);
             if let Some(change) = batch.take(index) {
@@ -2278,21 +2289,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             }
         }
         match result {
-            Ok(Written::ReplacedSymlink { target }) => {
-                ctx.diag(
-                    Diagnostic::new(
-                        Severity::Warning,
-                        "symlink_replaced",
-                        format!(
-                            "{} was a symlink to {}; Muster replaced it with a regular file it manages (the target was not modified). If a dotfiles manager (chezmoi, stow, yadm) owns this path, stop managing it there.",
-                            entry.path.display(),
-                            target.display(),
-                        ),
-                    )
-                    .with_path(entry.path.display().to_string()),
-                );
-            }
-            Ok(Written::File) => {}
+            Ok(written) => report_replaced_symlink(ctx, entry, &written),
             Err(err) => {
                 fail(ctx, &mut plan.agents, &mut failed, entry, &err);
                 restore_record(&mut next, &base_state, entry);
@@ -2333,6 +2330,24 @@ pub(crate) fn save_repeated(ctx: &mut Context) {
     }
 }
 
+fn report_replaced_symlink(ctx: &mut Context, entry: &Entry, written: &Written) {
+    let Written::ReplacedSymlink { target } = written else {
+        return;
+    };
+    ctx.diag(
+        Diagnostic::new(
+            Severity::Warning,
+            "symlink_replaced",
+            format!(
+                "{} was a symlink to {}; Muster replaced it with a regular file it manages (the target was not modified). If a dotfiles manager (chezmoi, stow, yadm) owns this path, stop managing it there.",
+                entry.path.display(),
+                target.display(),
+            ),
+        )
+        .with_path(entry.path.display().to_string()),
+    );
+}
+
 /// Report that `entry` could not be written, for each of its agents.
 fn fail(
     ctx: &mut Context,
@@ -2352,10 +2367,7 @@ fn fail(
 fn refresh_record(next: &mut State, path: &Path) {
     if let Some(record) = next.files.get_mut(&path.display().to_string()) {
         if let Ok(text) = crate::platform::fs::read_to_string(path) {
-            record.byte_len = Some(text.len());
-            record.contents = text;
-            record.sha256 = None;
-            record.snapshot_path = None;
+            record.set_contents(text);
         }
     }
 }
@@ -2426,6 +2438,15 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
 }
 
 fn interrupt_sync(point: &str) {
+    // `<point>:<from>:<to>`: an agent saves its own file at this moment.
+    #[cfg(debug_assertions)]
+    if let Some((from, to)) = crate::platform::env::var("MUSTER_TEST_SYNC_SAVE")
+        .ok()
+        .as_deref()
+        .and_then(|save| save.strip_prefix(point)?.strip_prefix(':')?.split_once(':'))
+    {
+        let _ = crate::platform::fs::rename(from, to);
+    }
     #[cfg(debug_assertions)]
     if let Ok(wanted) = crate::platform::env::var("MUSTER_TEST_SYNC_CRASH") {
         use std::sync::atomic::{AtomicUsize, Ordering};

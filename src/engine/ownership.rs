@@ -182,6 +182,127 @@ pub fn same_config(format: FileFormat, a: &str, b: &str) -> bool {
         }
 }
 
+/// Make the change from `before` to `after` in `now`, a later version of the
+/// same file, and keep everything else `now` says. `owned` entries are written
+/// whole, never mixed with what `now` holds there. `None` when a text cannot be
+/// parsed or the format is not supported.
+pub fn reapply(
+    format: FileFormat,
+    before: &str,
+    after: &str,
+    now: &str,
+    owned: &[Vec<String>],
+) -> Option<String> {
+    match format {
+        FileFormat::Json => {
+            let parse = |text: &str| match serde_json::from_str::<Value>(text) {
+                Ok(Value::Object(map)) => Some(map),
+                _ if text.trim().is_empty() => Some(Default::default()),
+                _ => None,
+            };
+            let mut merged = parse(now)?;
+            reapply_json(
+                &mut merged,
+                &parse(before)?,
+                &parse(after)?,
+                &mut Vec::new(),
+                owned,
+            );
+            let mut out = serde_json::to_string_pretty(&Value::Object(merged)).expect("JSON");
+            out.push('\n');
+            Some(out)
+        }
+        FileFormat::Toml => {
+            let mut merged = now.parse::<toml_edit::DocumentMut>().ok()?;
+            reapply_toml(
+                merged.as_table_mut(),
+                before.parse::<toml_edit::DocumentMut>().ok()?.as_table(),
+                after.parse::<toml_edit::DocumentMut>().ok()?.as_table(),
+                &mut Vec::new(),
+                owned,
+            );
+            Some(merged.to_string()).filter(|text| parses(format, text))
+        }
+        FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => None,
+    }
+}
+
+fn reapply_json(
+    now: &mut serde_json::Map<String, Value>,
+    before: &serde_json::Map<String, Value>,
+    after: &serde_json::Map<String, Value>,
+    path: &mut Vec<String>,
+    owned: &[Vec<String>],
+) {
+    for key in before.keys().filter(|key| !after.contains_key(*key)) {
+        now.shift_remove(key);
+    }
+    for (key, value) in after {
+        let old = before.get(key);
+        if old == Some(value) {
+            continue;
+        }
+        path.push(key.clone());
+        match (now.get_mut(key), value) {
+            (Some(Value::Object(now)), Value::Object(new)) if !owned.contains(path) => {
+                let old = old.and_then(Value::as_object).cloned();
+                reapply_json(now, &old.unwrap_or_default(), new, path, owned);
+            }
+            _ => {
+                now.insert(key.clone(), value.clone());
+            }
+        }
+        path.pop();
+    }
+}
+
+fn reapply_toml(
+    now: &mut dyn toml_edit::TableLike,
+    before: &dyn toml_edit::TableLike,
+    after: &dyn toml_edit::TableLike,
+    path: &mut Vec<String>,
+    owned: &[Vec<String>],
+) {
+    for (key, _) in before.iter().filter(|(key, _)| !after.contains_key(key)) {
+        now.remove(key);
+    }
+    for (key, item) in after.iter() {
+        let old = before.get(key);
+        if old.is_some_and(|old| same_toml(old, item)) {
+            continue;
+        }
+        path.push(key.to_string());
+        match (
+            now.get_mut(key).and_then(|i| i.as_table_like_mut()),
+            item.as_table_like(),
+        ) {
+            (Some(now), Some(new)) if !owned.contains(path) => {
+                let empty = toml_edit::Table::new();
+                let old = old.and_then(|i| i.as_table_like()).unwrap_or(&empty);
+                reapply_toml(now, old, new, path, owned);
+            }
+            // In place: inserting would drop the comments above the key.
+            _ => match now.get_mut(key) {
+                Some(place) => *place = item.clone(),
+                None => {
+                    now.insert(key, item.clone());
+                }
+            },
+        }
+        path.pop();
+    }
+}
+
+fn same_toml(a: &toml_edit::Item, b: &toml_edit::Item) -> bool {
+    // As text, so that an item can be compared without its place in the file.
+    let text = |item: &toml_edit::Item| {
+        let mut doc = toml_edit::DocumentMut::new();
+        doc.insert("item", item.clone());
+        doc.to_string()
+    };
+    same_config(FileFormat::Toml, &text(a), &text(b))
+}
+
 // Provider entries own only the leaves they emit, not the whole endpoint.
 fn json_leaf_keys(value: &Value, prefix: Vec<String>, out: &mut Vec<Vec<String>>) {
     if let Value::Object(children) = value {
@@ -349,6 +470,47 @@ mod tests {
             prune(FileFormat::Toml, text, &keys(&[&["gone", "x"]])),
             text
         );
+    }
+
+    #[test]
+    fn reapply_keeps_later_json_edits_and_writes_owned_entries_whole() {
+        let merged = reapply(
+            FileFormat::Json,
+            r#"{"count": 1, "drop": 1, "env": {"OLD": "1", "MINE": "1"}, "mcpServers": {"mine": {}}}"#,
+            r#"{"count": 1, "env": {"MINE": "1"}, "mcpServers": {"mine": {}, "a": {"command": "x"}}}"#,
+            r#"{"count": 2, "new": [1], "drop": 1, "env": {"OLD": "1", "MINE": "2"},
+                "mcpServers": {"mine": {"url": "u"}, "a": {"url": "u"}}}"#,
+            &keys(&[&["mcpServers", "a"]]),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&merged).unwrap(),
+            serde_json::json!({
+                "count": 2,
+                "new": [1],
+                "env": {"MINE": "2"},
+                "mcpServers": {"mine": {"url": "u"}, "a": {"command": "x"}},
+            })
+        );
+        assert_eq!(reapply(FileFormat::Json, "{}", "{}", "{\"half", &[]), None);
+    }
+
+    #[test]
+    fn reapply_keeps_later_toml_edits_and_comments() {
+        let merged = reapply(
+            FileFormat::Toml,
+            "model = \"a\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n",
+            "model = \"b\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.s]\ncommand = \"c\"\n",
+            "# mine\nmodel = \"a\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n[projects.\"/y\"]\ntrust_level = \"trusted\"\n",
+            &keys(&[&["model"], &["mcp_servers", "s"]]),
+        )
+        .unwrap();
+        assert!(merged.contains("# mine\nmodel = \"b\"\n"), "{merged}");
+        assert!(same_config(
+            FileFormat::Toml,
+            &merged,
+            "model = \"b\"\nprojects.\"/x\".trust_level = \"trusted\"\nprojects.\"/y\".trust_level = \"trusted\"\nmcp_servers.s.command = \"c\"\n"
+        ), "{merged}");
     }
 
     #[test]

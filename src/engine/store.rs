@@ -118,6 +118,13 @@ impl Record {
         }
     }
 
+    pub(super) fn set_contents(&mut self, text: String) {
+        self.byte_len = Some(text.len());
+        self.contents = text;
+        self.sha256 = None;
+        self.snapshot_path = None;
+    }
+
     /// Fast equality check against `text` without opening the snapshot file
     /// when `sha256` and `byte_len` are recorded in `generation.json`.
     pub fn matches_str(&self, text: &str) -> bool {
