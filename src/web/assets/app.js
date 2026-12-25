@@ -851,8 +851,8 @@ const WHY_PAGE_MAX = 500;
 
 // The matches of one search. While there are more than it shows, a line under
 // the table says how many of the total are shown. `search` repeats the search
-// with another limit.
-function whyMatches(data, search) {
+// with another limit; `stale` tells that its answer came too late to show.
+function whyMatches(data, search, stale) {
   const matchesOf = (page) => (page.result || {}).matches || [];
   const draw = (list) => table(["File", "Line", "Layer", "Agents", "Excerpt"], list.map((m) => [
     el("code", {}, m.file || ""), String(m.line || ""), m.layer || m.kind || "",
@@ -868,6 +868,7 @@ function whyMatches(data, search) {
     : `Showing all ${shown.length.toLocaleString()} matches.`);
   const more = button("Show more matches", async () => {
     const page = await search(shown.length + Math.min(shown.length, WHY_PAGE_MAX));
+    if (stale()) return;
     if (!page.ok) return toast(failMessage(page));
     const before = shown;
     shown = matchesOf(page);
@@ -1874,9 +1875,14 @@ const views = {
     const query = textInput("Text to find", { placeholder: "text or regular expression" });
     const regex = el("input", { type: "checkbox", "aria-label": "Regular expression" });
     const results = el("div", { class: "why-results" }, el("p", { class: "quiet" }, "Enter text to find where agents get it from."));
+    let searches = 0;
     const run = async () => {
       const text = query.value.trim();
       if (!text) return;
+      // An answer is dropped when the user left the view or searched again.
+      const view = navToken;
+      const number = searches += 1;
+      const stale = () => view !== navToken || number !== searches;
       const params = new URLSearchParams({ text });
       if (regex.checked) params.set("regex", "true");
       const search = (limit) => {
@@ -1884,10 +1890,11 @@ const views = {
         return api("why?" + params.toString());
       };
       const data = await search(WHY_PAGE);
+      if (stale()) return;
       showCli(data.cli || `muster why ${text}`);
       results.replaceChildren(...[
         data.ok ? null : el("p", { class: "form-error", role: "alert" }, failMessage(data)),
-        whyMatches(data, search),
+        whyMatches(data, search, stale),
       ].flat().filter(Boolean));
       syncScrollRegions();
     };
