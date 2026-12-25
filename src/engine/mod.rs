@@ -1465,9 +1465,14 @@ fn plan_adapter(
             },
         };
         // The agent saves this file too: with nothing to change, keep its bytes
-        // instead of writing back a copy that may already be out of date.
+        // instead of writing back a copy that may already be out of date. Only
+        // a file that already is as Muster leaves it: anything else is written
+        // again, which closes it to other users and replaces a symlink.
         let after = match (&before, after) {
-            (Some(before), Some(after)) if ownership::same_config(file.format, before, &after) => {
+            (Some(before), Some(after))
+                if ownership::same_config(file.format, before, &after)
+                    && is_private_file(&path) =>
+            {
                 Some(before.clone())
             }
             (_, after) => after,
@@ -2208,13 +2213,6 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
             if record != base_state.files.get(path.as_ref()) {
-                if entry.private {
-                    if let Err(err) = make_private(&entry.path, confine) {
-                        fail(ctx, &mut plan.agents, &mut failed, entry, &err);
-                        restore_record(&mut next, &base_state, entry);
-                        continue;
-                    }
-                }
                 let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
                 interrupt_sync("staged");
                 change.ready()?;
@@ -3713,21 +3711,15 @@ fn check_symlinks(path: &Path, confine: Option<&Path>) -> Result<(), MusterError
     Ok(())
 }
 
-/// Take away other users' access to a file whose contents stay as they are. A
-/// user's symlink is left alone, like the file it points to; doctor reports it.
-fn make_private(path: &Path, confine: Option<&Path>) -> Result<(), MusterError> {
-    check_symlinks(path, confine)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = crate::platform::fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
-        let mode = meta.permissions().mode();
-        if meta.is_file() && mode & 0o077 != 0 {
-            let private = crate::platform::fs::Permissions::from_mode(mode & 0o700);
-            crate::platform::fs::set_permissions(path, private).map_err(|e| io_error(path, e))?;
-        }
-    }
-    Ok(())
+/// Whether `path` is a regular file that only its owner can access.
+fn is_private_file(path: &Path) -> bool {
+    crate::platform::fs::symlink_metadata(path).is_ok_and(|meta| {
+        #[cfg(unix)]
+        let private = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 == 0;
+        #[cfg(not(unix))]
+        let private = true;
+        meta.is_file() && private
+    })
 }
 
 /// How [`write_file`] put the contents in place.
