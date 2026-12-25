@@ -309,3 +309,36 @@ fn init_dry_run_previews_without_git() {
         "{stdout}"
     );
 }
+
+/// `--quick` answers everything but the convergence check, so it does not
+/// plan: no secret manager is asked for the values the agents' files need.
+#[test]
+fn quick_status_leaves_out_only_the_convergence_check() {
+    let env = support::MusterEnv::new();
+    let (output, envelope) = init_yes(&env);
+    assert!(output.status.success(), "{}", envelope.raw);
+    let calls = env.path().join("op-calls");
+    env.fake_exe(
+        "op",
+        &format!("echo call >> '{}'\necho OP-VALUE-8f3a", calls.display()),
+    );
+    let manifest = env.config_dir().join("muster.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    text += "\n[agents]\nenabled = [\"claude\"]\n\n[mcp.tools]\ncommand = \"tools\"\nenv = { TOKEN = \"op://vault/item/field\" }\n\
+             \n[secrets.\"op://vault/item/field\"]\nallow = [\"claude\"]\n";
+    std::fs::write(&manifest, text).unwrap();
+    env.run(&["--yes", "trust", "resign"]).assert().success();
+    let asked = || std::fs::read_to_string(&calls).map_or(0, |log| log.lines().count());
+
+    let (output, quick) = env.run_json(&["--format", "json", "status", "--quick"]);
+    assert!(output.status.success(), "{}", quick.raw);
+    assert_eq!(asked(), 0, "a quick status asks no secret manager");
+
+    let (output, full) = env.run_json(&["--format", "json", "status"]);
+    assert!(output.status.success(), "{}", full.raw);
+    assert!(asked() > 0, "the full status still plans");
+    let mut full = full.result().clone();
+    let convergence = full.as_object_mut().unwrap().remove("convergence");
+    assert!(convergence.is_some_and(|c| c["converged"].is_boolean()));
+    assert_eq!(*quick.result(), full);
+}

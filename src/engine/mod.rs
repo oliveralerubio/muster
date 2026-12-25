@@ -20,8 +20,14 @@ pub mod dotfiles;
 pub mod effective;
 pub mod layer;
 pub(crate) mod ownership;
+mod pinned;
+#[cfg(feature = "native")]
+pub(crate) mod repeat;
+mod shared_files;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
+
+mod agent_files;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,6 +118,9 @@ struct Approval {
     detail: String,
 }
 
+/// What came of asking a provider for each reference, without the values.
+pub(crate) type Asked = BTreeMap<String, Result<(), MusterError>>;
+
 /// The planned change set. Not `Debug`: entries hold resolved secrets.
 pub struct Plan {
     target: Target,
@@ -128,12 +137,22 @@ pub struct Plan {
     approved: Approved,
     base: Option<(u64, State)>,
     secrets: BTreeMap<String, SecretValue>,
+    /// Every reference this plan asked its provider for, without the value.
+    asked: Asked,
     layers: Vec<layer::Layer>,
     /// Codex hooks to mark trusted once applied.
     codex_hooks: Option<adapters::codex_trust::HookTrust>,
-    /// Whether this plan only uses local/vault inputs (no dynamic `env://`,
-    /// external CLI providers, or `muster.lock` agent binary pins).
+    /// Whether this plan only uses local/vault inputs (no dynamic `env://` or
+    /// external CLI providers) and every pinned agent is the pinned artifact.
     cacheable_inputs: bool,
+    /// Files and folders this plan read where the manifest places them.
+    declared_sources: Vec<PathBuf>,
+    /// What Muster's keys hold in the files the agents save themselves.
+    agent_files: Vec<agent_files::OwnedKeys>,
+    /// When a global plan of every agent started.
+    started: Option<stat_cache::Started>,
+    #[cfg(feature = "native")]
+    manifest: Manifest,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
     /// Diagnostic index on `ctx` when `plan()` finished.
@@ -141,6 +160,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn asked(&self) -> &Asked {
+        &self.asked
+    }
+
     /// Whether applying this plan needs the user's approval (new or changed
     /// hooks, MCP servers, permissions, providers or managed files).
     pub fn needs_approval(&self) -> bool {
@@ -261,6 +284,9 @@ pub fn try_converged_fast_path(
         return None;
     }
     let hit = stat_cache::try_load(ctx, dry_run)?;
+    if !pinned::still_installed(ctx) {
+        return None;
+    }
     if !dry_run
         && hit
             .apply_diagnostics
@@ -289,6 +315,8 @@ pub fn try_converged_fast_path(
 /// diagnostics; the other adapters are still planned.
 pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let diag_start = ctx.diagnostics().len();
+    let started = (options.target == Target::Global && options.agent.is_none())
+        .then(|| stat_cache::Started::now(ctx));
     let manifest = Manifest::load(&ctx.config_dir)?;
     let layers = match &options.target {
         Target::Global => layer::global_layers(
@@ -462,28 +490,18 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
-    let mut secrets = resolve_secrets(ctx, &merged.mcp);
-    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let mut ai_keys = Vec::new();
     for (id, ai_provider) in &merged.ai_providers {
         let needs_key = merged.agents.ai_providers.iter().any(|(agent, selected)| {
             selected == id
                 && !adapters::find(agent)
                     .is_some_and(|adapter| adapter.uses_runtime_key_helper(ai_provider))
         });
-        if !needs_key {
-            continue;
-        }
-        if let Some(reference) = &ai_provider.key {
-            if !secrets.contains_key(reference) {
-                // The adapter reports an unresolved reference without exposing
-                // provider CLI output (which may include sensitive values).
-                if let Ok(value) = secret_providers.resolve(reference) {
-                    secrets.insert(reference.clone(), value);
-                }
-            }
+        if needs_key {
+            ai_keys.extend(ai_provider.key.as_deref());
         }
     }
-    drop(secret_providers);
+    let (mut secrets, asked) = resolve_secrets(ctx, &merged.mcp, &ai_keys);
     // Grants come only from the config repo's manifest: a project's own
     // `.muster/muster.toml` cannot grant itself secrets.
     let project = match &options.target {
@@ -1024,6 +1042,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     if let Some(declared) = declared_dotfiles {
         dotfiles::approvals(&entries, &declared, &ours, &mut approved, &mut approvals);
     }
+    let declared_sources = declared_sources(&ctx.config_dir, &manifest, &merged)?;
     let bin_dir = installer::bin_dir()?;
     let installs = agent_installs(ctx, options.agent, &bin_dir)?;
     for (agent, pin) in &installs {
@@ -1053,12 +1072,14 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
     }
 
-    let has_agent_pins = installer::Lock::load_or_default(&ctx.config_dir)
-        .map(|l| !l.agents.is_empty())
-        .unwrap_or(true);
     let cacheable_inputs = options.target == Target::Global
         && options.agent.is_none()
-        && !has_agent_pins
+        && installs.is_empty()
+        // A skills folder that is the whole repo would include its `.git`.
+        && [merged.skills_path()?, merged.subagents_path()?]
+            .iter()
+            .flatten()
+            .all(|dir| *dir != ctx.config_dir)
         && secrets
             .keys()
             .all(|k| k.starts_with("native://") || k.starts_with("existing:"))
@@ -1072,8 +1093,15 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         && merged
             .ai_providers
             .values()
-            .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")));
+            .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")))
+        // Last: it may read whole executables.
+        && pinned::verify(ctx);
     let diag_end = ctx.diagnostics().len();
+    let agent_files = agent_files::owned_keys(&roots, &entries, |agent| {
+        !merged.agents.settings.contains_key(agent)
+            && (agent != adapters::codex::ADAPTER.id || codex_hooks.is_none())
+    });
+    interrupt_sync("after-plan");
 
     Ok(Plan {
         target: options.target.clone(),
@@ -1087,12 +1115,39 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         approved,
         base,
         secrets,
+        asked,
         layers,
         codex_hooks,
         cacheable_inputs,
+        declared_sources,
+        agent_files,
+        started,
+        #[cfg(feature = "native")]
+        manifest,
         diag_start,
         diag_end,
     })
+}
+
+/// What a global plan reads at the paths the manifest declares, which may be
+/// outside the folders the stat cache always watches.
+fn declared_sources(
+    config_dir: &Path,
+    manifest: &Manifest,
+    merged: &layer::Merged,
+) -> Result<Vec<PathBuf>, MusterError> {
+    let instructions = merged.instructions_path()?.0;
+    let mut sources: Vec<PathBuf> = adapters::ADAPTERS
+        .iter()
+        .map(|adapter| instructions.with_file_name(format!("AGENTS.{}.md", adapter.id)))
+        .collect();
+    // Listed to warn about overlays of unknown agents.
+    sources.extend(instructions.parent().map(Path::to_path_buf));
+    sources.push(instructions);
+    sources.extend(merged.skills_path()?);
+    sources.extend(merged.subagents_path()?);
+    sources.extend(manifest.files.values().map(|f| config_dir.join(&f.source)));
+    Ok(sources)
 }
 
 /// The hooks the Codex adapter writes for `target`, if any.
@@ -1400,6 +1455,19 @@ fn plan_adapter(
                 }
                 other => (other, false),
             },
+        };
+        // The agent saves this file too: with nothing to change, keep its bytes
+        // instead of writing back a copy that may already be out of date. Only
+        // a file that already is as Muster leaves it: anything else is written
+        // again, which closes it to other users and replaces a symlink.
+        let after = match (&before, after) {
+            (Some(before), Some(after))
+                if ownership::same_config(file.format, before, &after)
+                    && is_private_file(&path) =>
+            {
+                Some(before.clone())
+            }
+            (_, after) => after,
         };
         entries.push(Entry {
             path,
@@ -1874,15 +1942,18 @@ impl Plan {
     /// Persist a stat-cache entry when this plan represents a converged Global
     /// run with no pending changes, approvals, or failures.
     pub fn maybe_save_stat_cache(&self, ctx: &Context, json_value: &Value, include_apply: bool) {
-        let Some(generation) = self.base_generation() else {
+        let (Some(generation), Some(started)) = (self.base_generation(), &self.started) else {
             return;
         };
         if !self.cacheable_inputs
             || self.target != Target::Global
             || self.has_changes()
+            // Reported until a sync records it, and never after that.
+            || self.entries.iter().any(|e| e.drift)
             || !self.approvals.is_empty()
             || self.agents.values().any(Option::is_some)
             || (!include_apply && self.codex_hooks.is_some())
+            || self.entries.iter().any(|e| e.before.is_none())
         {
             return;
         }
@@ -1903,7 +1974,9 @@ impl Plan {
             &plan_diagnostics,
             &apply_diagnostics,
             &targets,
-            &[],
+            &self.declared_sources,
+            &self.agent_files,
+            started,
         );
     }
 
@@ -2026,6 +2099,10 @@ pub(crate) fn share_generation_files(ctx: &Context) {
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
 pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
+    #[cfg(feature = "native")]
+    {
+        ctx.repeated = None;
+    }
     if ctx.dry_run {
         let out = plan.to_json(true, false, plan.base_generation());
         plan.maybe_save_stat_cache(ctx, &out, false);
@@ -2126,8 +2203,31 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     for (index, entry) in plan.entries.iter().enumerate() {
         batch.prepare(&mut pending, &plan.entries, index, &next, &failed)?;
         let path = entry.path.to_string_lossy();
+        let mut refreshed = None;
+        if !entry.agents.iter().any(|a| failed.contains(a)) {
+            match shared_files::refreshed(entry, base_state.files.get(path.as_ref())) {
+                Ok(entry) => refreshed = entry,
+                Err(err) => {
+                    fail(ctx, &mut plan.agents, &mut failed, entry, &err);
+                    restore_record(&mut next, &base_state, entry);
+                    continue;
+                }
+            }
+        }
+        if let Some(Entry {
+            after: Some(text), ..
+        }) = &refreshed
+        {
+            if let Some(record) = next.files.get_mut(path.as_ref()) {
+                record.set_contents(text.clone());
+            }
+        }
+        // A planned change is written also when the agent just made it: writing
+        // is what closes the file to other users.
+        let planned_change = refreshed.is_some();
+        let entry = refreshed.as_ref().unwrap_or(entry);
         let record = next.files.get(path.as_ref());
-        if entry.action() == Action::Unchanged {
+        if entry.action() == Action::Unchanged && !planned_change {
             if record != base_state.files.get(path.as_ref()) {
                 let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
                 interrupt_sync("staged");
@@ -2210,27 +2310,9 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             }
         }
         match result {
-            Ok(Written::ReplacedSymlink { target }) => {
-                ctx.diag(
-                    Diagnostic::new(
-                        Severity::Warning,
-                        "symlink_replaced",
-                        format!(
-                            "{} was a symlink to {}; Muster replaced it with a regular file it manages (the target was not modified). If a dotfiles manager (chezmoi, stow, yadm) owns this path, stop managing it there.",
-                            entry.path.display(),
-                            target.display(),
-                        ),
-                    )
-                    .with_path(entry.path.display().to_string()),
-                );
-            }
-            Ok(Written::File) => {}
+            Ok(written) => report_replaced_symlink(ctx, entry, &written),
             Err(err) => {
-                for agent in &entry.agents {
-                    failed.insert(agent);
-                    ctx.diag(adapter_failure(agent, agent, &err.to_string()));
-                    plan.agents.insert(agent, Some(err.to_string()));
-                }
+                fail(ctx, &mut plan.agents, &mut failed, entry, &err);
                 restore_record(&mut next, &base_state, entry);
             }
         }
@@ -2243,7 +2325,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
     }
     interrupt_sync("before-commit");
-    let generation = pending.commit(&next)?;
+    let (generation, metadata) = pending.commit(&next)?;
     if plan.target == Target::Global {
         // The generation now records them; a stale copy must not outlive it.
         if let Err(error) = store::prune_preapproved(&ctx.state_dir, &plan.approved) {
@@ -2251,17 +2333,62 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
     }
     ctx.progress(&format!("Applied generation {generation}"));
-    Ok(plan.to_json(false, true, Some(generation)))
+    let out = plan.to_json(false, true, Some(generation));
+    #[cfg(feature = "native")]
+    if failed.is_empty() {
+        ctx.repeated = plan.repeated(ctx, generation, metadata);
+    }
+    Ok(out)
+}
+
+/// Saves the answer the last [`apply`] left true (see [`repeat`]).
+#[cfg(feature = "native")]
+pub(crate) fn save_repeated(ctx: &mut Context) {
+    let repeated = ctx.repeated.take();
+    interrupt_sync("before-cache-save");
+    if let Some(repeated) = repeated.filter(|_| !ctx.failed()) {
+        repeated.save(ctx);
+    }
+}
+
+fn report_replaced_symlink(ctx: &mut Context, entry: &Entry, written: &Written) {
+    let Written::ReplacedSymlink { target } = written else {
+        return;
+    };
+    ctx.diag(
+        Diagnostic::new(
+            Severity::Warning,
+            "symlink_replaced",
+            format!(
+                "{} was a symlink to {}; Muster replaced it with a regular file it manages (the target was not modified). If a dotfiles manager (chezmoi, stow, yadm) owns this path, stop managing it there.",
+                entry.path.display(),
+                target.display(),
+            ),
+        )
+        .with_path(entry.path.display().to_string()),
+    );
+}
+
+/// Report that `entry` could not be written, for each of its agents.
+fn fail(
+    ctx: &mut Context,
+    agents: &mut BTreeMap<&'static str, Option<String>>,
+    failed: &mut BTreeSet<&'static str>,
+    entry: &Entry,
+    err: &MusterError,
+) {
+    for agent in &entry.agents {
+        failed.insert(agent);
+        ctx.diag(adapter_failure(agent, agent, &err.to_string()));
+        agents.insert(agent, Some(err.to_string()));
+    }
 }
 
 /// Record `path`'s current contents when Muster manages it.
 fn refresh_record(next: &mut State, path: &Path) {
     if let Some(record) = next.files.get_mut(&path.display().to_string()) {
         if let Ok(text) = crate::platform::fs::read_to_string(path) {
-            record.byte_len = Some(text.len());
-            record.contents = text;
-            record.sha256 = None;
-            record.snapshot_path = None;
+            record.set_contents(text);
         }
     }
 }
@@ -2332,6 +2459,15 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
 }
 
 fn interrupt_sync(point: &str) {
+    // `<point>:<from>:<to>`: an agent saves its own file at this moment.
+    #[cfg(debug_assertions)]
+    if let Some((from, to)) = crate::platform::env::var("MUSTER_TEST_SYNC_SAVE")
+        .ok()
+        .as_deref()
+        .and_then(|save| save.strip_prefix(point)?.strip_prefix(':')?.split_once(':'))
+    {
+        let _ = crate::platform::fs::rename(from, to);
+    }
     #[cfg(debug_assertions)]
     if let Ok(wanted) = crate::platform::env::var("MUSTER_TEST_SYNC_CRASH") {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2340,6 +2476,21 @@ fn interrupt_sync(point: &str) {
         let step = STEP.fetch_add(1, Ordering::SeqCst);
         if wanted == point || wanted == format!("#{step}") {
             std::process::exit(86);
+        }
+    }
+    // `<point>:<file>`: create the file and wait until the test removes it.
+    #[cfg(debug_assertions)]
+    if let Some(marker) = crate::platform::env::var("MUSTER_TEST_SYNC_PAUSE")
+        .ok()
+        .as_deref()
+        .and_then(|pause| pause.strip_prefix(point)?.strip_prefix(':'))
+    {
+        let _ = crate::platform::fs::write(marker, "");
+        for _ in 0..12_000 {
+            if !crate::platform::exists(Path::new(marker)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
     let _ = point;
@@ -2455,7 +2606,7 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
             None => crate::platform::fs::remove_file(path).map_err(|e| io_error(path, e))?,
         }
     }
-    let generation = pending.commit("rollback", Some(n), &wanted)?;
+    let (generation, _) = pending.commit("rollback", Some(n), &wanted)?;
     Ok(json!({
         "dry_run": false,
         "rollback_to": n,
@@ -2728,42 +2879,52 @@ fn redact(text: &str, secrets: &BTreeMap<String, SecretValue>) -> String {
 
 /// Resolve secrets written by adapters. Runtime stdio bindings are resolved by
 /// the wrapper after it checks the agent's policy at server launch.
+/// An AI provider key that fails gets no diagnostic here: the adapter reports
+/// the unresolved reference.
 fn resolve_secrets(
     ctx: &mut Context,
     mcp: &BTreeMap<String, McpServer>,
-) -> BTreeMap<String, SecretValue> {
-    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
-    let mut resolved = BTreeMap::new();
-    let mut failed = BTreeSet::new();
+    ai_keys: &[&str],
+) -> (BTreeMap<String, SecretValue>, Asked) {
+    let mut uses = Vec::new();
     for (name, server) in mcp {
         if server.uses_runtime_secrets() {
             continue;
         }
         for (key, value) in server.env.iter().chain(&server.headers) {
             for reference in adapters::secret_references(value) {
-                if resolved.contains_key(&reference) || failed.contains(&reference) {
-                    continue;
-                }
-                match secret_providers.resolve(&reference) {
-                    Ok(secret) => {
-                        resolved.insert(reference, secret);
-                    }
-                    Err(err) => {
-                        failed.insert(reference);
-                        ctx.diag(
-                            Diagnostic::new(
-                                Severity::Warning,
-                                err.code(),
-                                format!("MCP server `{name}` key `{key}`: {err}"),
-                            )
-                            .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
-                        );
-                    }
-                }
+                uses.push((name, key, reference));
             }
         }
     }
-    resolved
+    let references = uses.iter().map(|(_, _, reference)| reference.as_str());
+    let results = Providers::new(&ctx.config_dir, &ctx.state_dir)
+        .resolve_all(references.chain(ai_keys.iter().copied()));
+    let mut resolved = BTreeMap::new();
+    let mut asked = Asked::new();
+    for (reference, result) in results {
+        let outcome = result.map(|secret| {
+            resolved.insert(reference.clone(), secret);
+        });
+        asked.insert(reference, outcome);
+    }
+    // A failed reference is reported once, where the manifest first uses it.
+    let mut reported = BTreeSet::new();
+    for (name, key, reference) in &uses {
+        if let Some(Err(err)) = asked.get(reference) {
+            if reported.insert(reference) {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        err.code(),
+                        format!("MCP server `{name}` key `{key}`: {err}"),
+                    )
+                    .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
+                );
+            }
+        }
+    }
+    (resolved, asked)
 }
 
 /// Whether `skip_instructions` turns instructions off for this agent here.
@@ -3554,6 +3715,17 @@ fn check_symlinks(path: &Path, confine: Option<&Path>) -> Result<(), MusterError
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a regular file that only its owner can access.
+fn is_private_file(path: &Path) -> bool {
+    crate::platform::fs::symlink_metadata(path).is_ok_and(|meta| {
+        #[cfg(unix)]
+        let private = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o077 == 0;
+        #[cfg(not(unix))]
+        let private = true;
+        meta.is_file() && private
+    })
 }
 
 /// How [`write_file`] put the contents in place.

@@ -70,6 +70,14 @@ class FakeElement {
     if (kid instanceof FakeElement) kid.parentNode = null;
     return kid;
   }
+  insertBefore(kid, next) {
+    this.append(kid);
+    if (next) {
+      this.children.pop();
+      this.children.splice(this.children.indexOf(next), 0, kid);
+    }
+    return kid;
+  }
   remove() {
     if (this.parentNode) this.parentNode.removeChild(this);
   }
@@ -225,6 +233,7 @@ const sandbox = {
   Node: FakeElement,
   console,
   setTimeout,
+  AbortController,
   location: { search: "?token=seed" },
   history: { replaceState() {} },
   localStorage: {
@@ -243,13 +252,18 @@ const sandbox = {
     return true;
   },
   alert() {},
+  URLSearchParams,
   async fetch(path, options) {
     const body = options && options.body ? JSON.parse(options.body) : undefined;
     const call = { path: path.replace(/^\/api\//, ""), method: (options && options.method) || "GET", body };
     calls.push(call);
     const payload = await respond(call);
     const status = payload && typeof payload.__status === "number" ? payload.__status : 200;
-    return { status, ok: status >= 200 && status < 300, json: async () => payload };
+    const json = async () => {
+      if (payload && payload.__cut) throw new SyntaxError("Unexpected end of JSON input");
+      return payload;
+    };
+    return { status, ok: status >= 200 && status < 300, json };
   },
   document: {
     activeElement: null,
@@ -287,7 +301,7 @@ async function testDashboardSyncOperationsRedesign() {
     if (call.path === "schedule") {
       return { ok: true, diagnostics: [], result: { enabled: false, backend: "systemd", files: [], pull: true, interval_minutes: null } };
     }
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return { ok: true, diagnostics: [], result: { machines: [], sync: null } };
     }
     return { ok: true, diagnostics: [], result: {} };
@@ -310,7 +324,7 @@ async function testDashboardSyncOperationsRedesign() {
     if (call.path === "schedule") {
       return { ok: true, diagnostics: [], result: { enabled: true, backend: "systemd", files: [], pull: false, interval_minutes: 30 } };
     }
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -421,6 +435,209 @@ async function testProfileSaveIsGatedOnPreview() {
   setResponder();
 }
 
+async function testPlanPreviewDrawsChangesAndCountsTheRest() {
+  const file = (n) => ({ path: `/home/.claude/skills/s/${n}.md`, action: "unchanged", changed: false, drift: false, private: false, diff: "" });
+  const changed = { path: "/home/.claude/CLAUDE.md", action: "modify", changed: true, drift: false, private: false, diff: "+new line" };
+  const drifted = { ...file(0), path: "/home/.claude/drifted.md", drift: true };
+  const total = { claude: 8423, codex: 1, pi: 0 };
+  // Like the server: changed and drifted files, and the first unchanged ones.
+  const plan = (keep) => ({
+    target: "global", changes: 1,
+    agents: Object.entries(total).map(([id, unchanged]) => ({
+      id, status: id === "claude" ? "planned" : "unchanged", unchanged,
+      files: [...(id === "claude" ? [changed, drifted] : []), ...Array.from({ length: Math.min(keep, unchanged) }, (_, i) => file(i + 1))],
+    })),
+  });
+  const answer = (call) => {
+    const keep = call.path.match(/^plan\?unchanged=(\d+)$/);
+    return { ok: true, diagnostics: [], result: keep ? plan(Number(keep[1])) : {} };
+  };
+  setResponder(answer);
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const rows = () => {
+    const all = [];
+    const walk = (node) => {
+      if (!(node instanceof FakeElement)) return;
+      if (node.tagName === "TBODY") all.push(node.children.length);
+      else node.children.forEach(walk);
+    };
+    walk(view);
+    return all;
+  };
+  const created = allElements.length;
+  await sandbox.show("profiles");
+  await flush();
+  assert.deepEqual(rows(), [2], "only the change and the drifted file are drawn");
+  assert.ok(allElements.length - created < 200, `${allElements.length - created} elements created`);
+  assert.match(text(view), /\+new line/);
+  assert.match(text(view), /drifted\.md/, "a drifted file is never folded away");
+  assert.match(text(view), /8,423 unchanged files/);
+  assert.match(text(view), /codex \(unchanged\) No changes\. .*1 unchanged file /);
+  assert.match(text(view), /pi \(unchanged\) No files in this plan\./);
+
+  const showFor = (agent) => findButton(view, `Show unchanged files for ${agent}`);
+  for (const shown of [100, 200, 400, 800, 1300]) {
+    showFor("claude").fire("click");
+    await flush();
+    assert.deepEqual(rows(), [2, shown], "the unchanged files stay reachable, a page at a time");
+  }
+  assert.match(text(view), /Showing the first 1,300 of 8,423 unchanged files\./);
+
+  // A failed request keeps the rows, so the click can be repeated.
+  setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "locked" }] }));
+  showFor("claude").fire("click");
+  await flush();
+  assert.deepEqual(rows(), [2, 1300]);
+  assert.ok(showFor("claude"));
+
+  setResponder(answer);
+  showFor("codex").fire("click");
+  await flush();
+  assert.deepEqual(rows(), [2, 1300, 1]);
+  assert.ok(!showFor("codex"), "nothing is left to ask for");
+  assert.match(text(view), /Showing all 1 unchanged file\./);
+  setResponder();
+}
+
+// The live button with this aria-label or text.
+function findButton(node, label) {
+  if (!(node instanceof FakeElement)) return null;
+  if (node.tagName === "BUTTON" && (node.attributes["aria-label"] === label || node.children[0] === label)) return node;
+  for (const child of node.children) {
+    const found = findButton(child, label);
+    if (found) return found;
+  }
+  return null;
+}
+
+// Between opening the view and a click, one file is put back and another one
+// changes: the page must show the new plan whole, and apply only what it shows.
+async function testPlanPreviewShowsAndAppliesOnePlan() {
+  const file = (path, changed) => ({
+    path, action: changed ? "modify" : "unchanged", changed, drift: false, private: false, diff: changed ? `+edit of ${path}` : "",
+  });
+  let changed = "A";
+  let extra = {};
+  const plan = (keep) => {
+    const files = ["A", "B", "C"].map((path) => file(path, path === changed));
+    const rest = files.filter((f) => !f.changed);
+    return Object.assign({
+      target: "global", changes: 1,
+      agents: [{ id: "claude", status: "planned", unchanged: rest.length, files: [...files.filter((f) => f.changed), ...rest.slice(0, keep)] }],
+    }, extra);
+  };
+  const answer = (call) => {
+    const keep = call.path.match(/^plan\?unchanged=(\d+)$/);
+    return { ok: true, diagnostics: [], result: keep ? plan(Number(keep[1])) : {} };
+  };
+  setResponder(answer);
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const actionsOf = (path) => {
+    const found = [];
+    const walk = (node) => {
+      if (!(node instanceof FakeElement)) return;
+      if (node.tagName === "TR" && text(node.children[0]) === path) found.push(text(node.children[1]));
+      node.children.forEach(walk);
+    };
+    walk(view);
+    return found;
+  };
+  const open = async () => {
+    await sandbox.show("profiles");
+    await flush();
+  };
+  const apply = async () => {
+    const mark = baseline();
+    findButton(actions, "Apply (sync)").fire("click");
+    await flush();
+    await flush();
+    return callSince(mark, "sync");
+  };
+
+  await open();
+  assert.deepEqual([actionsOf("A"), actionsOf("B")], [["modify"], []]);
+  changed = "B";
+  findButton(view, "Show unchanged files for claude").fire("click");
+  await flush();
+  assert.deepEqual([actionsOf("A"), actionsOf("B"), actionsOf("C")], [["unchanged"], ["modify"], ["unchanged"]], "every file is shown once, as the new plan has it");
+  assert.match(text(view), /\+edit of B/);
+  assert.doesNotMatch(text(view), /\+edit of A/);
+  assert.ok(await apply(), "the plan on screen can be applied");
+
+  // The plan changes after it was drawn: nothing is applied, the new one is shown.
+  await open();
+  changed = "A";
+  assert.equal(await apply(), undefined, "a plan nobody has seen is never applied");
+  assert.match(text(view), /\+edit of A/);
+  assert.doesNotMatch(text(view), /\+edit of B/);
+  assert.ok(await apply(), "once it was shown it can be applied");
+
+  // Changes that belong to no agent are part of what is applied: they are shown too.
+  await open();
+  extra = {
+    files: [file("/home/.gitconfig", true)], unchanged: 0,
+    installs: [{ agent: "codex", version: "9.9.9", action: "install" }],
+    approvals: [{ kind: "mcp_server", name: "tools", detail: "run-tools" }],
+  };
+  assert.equal(await apply(), undefined);
+  assert.match(text(view), /edit of \/home\/\.gitconfig/);
+  assert.match(text(view), /Install codex 9\.9\.9/);
+  assert.match(text(view), /Needs approval tools run-tools/);
+  assert.ok(await apply());
+
+  // A plan that cannot be read is not applied.
+  setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "locked" }], result: null }));
+  assert.equal(await apply(), undefined);
+
+  // Of two clicks in flight, only the newest plan is drawn.
+  extra = {};
+  changed = "A";
+  setResponder(answer);
+  await open();
+  const pending = [];
+  setResponder((call) => new Promise((resolve) => pending.push(() => resolve(answer(call)))));
+  const button = findButton(view, "Show unchanged files for claude");
+  button.fire("click");
+  await flush();
+  const applying = apply();
+  await flush();
+  changed = "B";
+  pending[1]();
+  await flush();
+  changed = "C";
+  pending[0]();
+  await flush();
+  assert.equal(await applying, undefined);
+  assert.match(text(view), /\+edit of B/, "a late reply does not replace a newer plan");
+
+  // The check of the plan confirmed arrives after another plan was drawn: it
+  // still matches what was confirmed, but no longer what would be applied.
+  changed = "A";
+  setResponder(answer);
+  await open();
+  const late = [];
+  setResponder((call) => {
+    const reply = answer(call);
+    return new Promise((resolve) => late.push(() => resolve(reply)));
+  });
+  const mark = baseline();
+  findButton(actions, "Apply (sync)").fire("click");
+  await flush();
+  await flush();
+  changed = "B";
+  findButton(view, "Show unchanged files for claude").fire("click");
+  await flush();
+  late[1]();
+  await flush();
+  assert.match(text(view), /\+edit of B/);
+  late[0]();
+  await flush();
+  await flush();
+  assert.equal(callSince(mark, "sync"), undefined, "an outdated check never lets a newer plan through");
+  assert.match(text(view), /\+edit of B/);
+  setResponder();
+}
+
 async function testMcpFormUsesJsonArrayValues() {
   // Render the profiles view so the MCP form exists.
   tabs.find((t) => t.dataset.view === "profiles").fire("click");
@@ -465,6 +682,144 @@ async function testMcpFormUsesJsonArrayValues() {
   setResponder();
 }
 
+async function testFindContextDrawsTheFirstMatchesAndShowsMoreOnRequest() {
+  const TOTAL = 42669;
+  let total = TOTAL;
+  const match = (n) => ({ file: `/skills/${n}/SKILL.md`, line: n, layer: "native", agents: ["claude"], excerpt: `deploy ${n}` });
+  const answer = (call) => {
+    const params = new URLSearchParams(call.path.split("?")[1]);
+    const count = Math.min(Number(params.get("limit") || total), total);
+    return { ok: true, diagnostics: [], cli: "muster why deploy", result: { total, matches: Array.from({ length: count }, (_, i) => match(i + 1)) } };
+  };
+  setResponder(answer);
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const rows = () => view.querySelector("tbody").children;
+  const search = async (query) => {
+    await sandbox.show("why");
+    view.querySelector("input").value = query;
+    liveButton("Search").fire("click");
+    await flush();
+  };
+  const created = allElements.length;
+  await search("deploy");
+  assert.equal(rows().length, 100, "only the first matches are drawn");
+  assert.ok(allElements.length - created < 2000, `${allElements.length - created} elements created`);
+  assert.match(text(view), /Showing the first 100 of 42,669 matches\./, "the view says the list is partial");
+
+  const more = liveButton("Show more matches");
+  const firstRow = rows()[0];
+  // What is typed after the search does not change what "more" means.
+  view.querySelector("input").value = "other";
+  for (const shown of [200, 400, 800, 1300]) {
+    more.fire("click");
+    await flush();
+    assert.equal(rows().length, shown);
+  }
+  assert.equal(lastCall().path, "why?text=deploy&limit=1300");
+  assert.match(text(rows()[1299]), /deploy 1300/);
+  assert.equal(rows()[0], firstRow, "only the new rows are drawn");
+  assert.match(text(view), /Showing the first 1,300 of 42,669 matches\./);
+
+  // A failed request keeps the rows, so the click can be repeated.
+  setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "unreadable" }] }));
+  more.fire("click");
+  await flush();
+  assert.equal(rows().length, 1300);
+  assert.equal(more.hidden, false);
+
+  // When a file changed in between, every row is drawn again.
+  total = 1500;
+  setResponder((call) => {
+    const page = answer(call);
+    page.result.matches[0].excerpt = "deploy edited";
+    return page;
+  });
+  more.fire("click");
+  await flush();
+  assert.equal(rows().length, 1500);
+  assert.match(text(rows()[0]), /deploy edited/);
+  assert.equal(more.hidden, true, "nothing is left to ask for");
+  assert.match(text(view), /Showing all 1,500 matches\./);
+
+  total = 7;
+  setResponder(answer);
+  await search("rare");
+  assert.equal(rows().length, 7);
+  assert.doesNotMatch(text(view), /Showing/, "a complete list needs no note");
+  total = 0;
+  await search("absent");
+  assert.match(text(view), /No matches\./);
+  setResponder();
+}
+
+async function testFindContextIgnoresAnswersThatComeTooLate() {
+  const pending = [];
+  const answer = (call) => {
+    const params = new URLSearchParams(call.path.split("?")[1]);
+    const text = params.get("text");
+    return { ok: true, diagnostics: [], cli: `muster why ${text} --limit ${params.get("limit")}`, result: {
+      total: 500, matches: Array.from({ length: Number(params.get("limit")) }, (_, i) => ({ file: `/${text}/${i}`, line: 1, agents: [], excerpt: text })),
+    } };
+  };
+  const hold = () => setResponder((call) => (call.path.startsWith("why?")
+    ? new Promise((resolve) => pending.push(() => resolve(answer(call))))
+    : { ok: true, diagnostics: [], result: {} }));
+  const release = async () => {
+    pending.shift()();
+    await flush();
+  };
+  const rows = () => view.querySelector("tbody").children;
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const search = (query) => {
+    view.querySelector("input").value = query;
+    liveButton("Search").fire("click");
+  };
+  const leave = async () => {
+    await sandbox.show("machines");
+    await flush();
+    const footer = need("cli").textContent;
+    await release();
+    assert.equal(need("cli").textContent, footer, "the footer belongs to the view on screen");
+    assert.doesNotMatch(footer, /why/);
+  };
+
+  // The first search answers after the user left.
+  hold();
+  await sandbox.show("why");
+  search("alpha");
+  await flush();
+  await leave();
+
+  // "Show more matches" answers after the user left.
+  await sandbox.show("why");
+  search("alpha");
+  await flush();
+  await release();
+  assert.equal(need("cli").textContent, "muster why alpha --limit 100");
+  liveButton("Show more matches").fire("click");
+  await flush();
+  await leave();
+
+  // It answers after a newer search did.
+  await sandbox.show("why");
+  search("alpha");
+  await flush();
+  await release();
+  liveButton("Show more matches").fire("click");
+  await flush();
+  view.querySelector("input").value = "beta";
+  view.querySelector("input").fire("keydown", { key: "Enter" });
+  await flush();
+  const late = pending.shift();
+  await release();
+  late();
+  await flush();
+  assert.equal(rows().length, 100);
+  assert.match(text(rows()[0]), /beta/);
+  assert.equal(need("cli").textContent, "muster why beta --limit 100");
+  setResponder();
+}
+
 async function testMcpPreviewIgnoresStaleResponse() {
   tabs.find((t) => t.dataset.view === "profiles").fire("click");
   await flush();
@@ -505,7 +860,7 @@ async function testMcpEditClearsPreviewAndGuardsSave() {
   setResponder((call) => {
     if (call.path === "mcp-servers") return { ok: true, result: { servers }, diagnostics: [] };
     if (call.path === "profiles") return { ok: true, result: { profiles: [] }, diagnostics: [] };
-    if (call.path === "plan") return { ok: true, result: { agents: [] }, diagnostics: [] };
+    if (call.path === "plan?unchanged=0") return { ok: true, result: { agents: [] }, diagnostics: [] };
     return { ok: true, result: {}, diagnostics: [], cli: "muster" };
   });
   tabs.find((t) => t.dataset.view === "profiles").fire("click");
@@ -724,7 +1079,7 @@ async function testSecretPolicyDialogThreeStatesAndExactChange() {
 
 async function testDashboardAgentsSummaryIsHonest() {
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true, diagnostics: [],
         result: {
@@ -758,6 +1113,78 @@ async function testDashboardAgentsSummaryIsHonest() {
   assert.match(rendered, /Pending approvals \(1\)/, "pending secret approvals count towards attention");
   assert.match(rendered, /native:\/\/app\/api\s+for claude/, "the pending approval names reference and agent");
   assert.ok(liveButton("Review secret approvals"), "attention links to the Secrets view");
+  setResponder();
+}
+
+async function testDashboardIsDrawnBeforeTheFullStatus() {
+  const machines = [{ name: "box", platform: "linux-x86_64", version: "0.1.0", status: "current", is_current: true, last_sync: null }];
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const load = async () => {
+    let finish;
+    const full = new Promise((resolve) => { finish = resolve; });
+    setResponder((call) => (call.path === "status" ? full
+      : { ok: true, diagnostics: [], result: call.path === "status?quick=true" ? { machines, sync: null } : {} }));
+    // Not awaited: the page must be drawn while the full status is running.
+    sandbox.show("dashboard");
+    await flush();
+    return async (answer) => { finish(answer); await flush(); };
+  };
+  const checkingSaysSo = () => {
+    assert.match(text(view), /box/, "the machines are drawn without the full status");
+    assert.match(text(view), /Needs attention Checking Comparing this machine with the shared setup/);
+    assert.match(text(view), /Still checking whether this machine matches/);
+    assert.doesNotMatch(text(view), /Nothing needs attention|converged/i, "an unfinished check never says all is well");
+  };
+
+  let finish = await load();
+  checkingSaysSo();
+  const typed = allElements.filter((node) => node.attributes["aria-label"] === "Minutes between syncs").at(-1);
+  typed.value = "15";
+  await finish({ ok: true, diagnostics: [{ severity: "warning", code: "skill_drift", message: "A skill changed" }], result: { machines, sync: null } });
+  assert.match(text(view), /Needs attention 1 1 diagnostic/);
+  assert.match(text(view), /A skill changed.*Fleet/, "the diagnostics go above the fleet");
+  assert.doesNotMatch(text(view), /checking/i);
+  assert.equal(allElements.filter((node) => node.attributes["aria-label"] === "Minutes between syncs").at(-1), typed, "the form is not drawn again");
+  assert.equal(typed.value, "15");
+
+  finish = await load();
+  checkingSaysSo();
+  await finish({ ok: true, diagnostics: [], result: { machines, sync: null } });
+  assert.match(text(view), /Needs attention 0 Fleet converged/);
+  assert.match(text(view), /Nothing needs attention/);
+
+  // A check that fails is a problem to show, not a clean result.
+  finish = await load();
+  await finish({ ok: false, diagnostics: [{ severity: "error", code: "io", message: "unreadable file" }], result: null });
+  assert.match(text(view), /box/);
+  assert.match(text(view), /unreadable file/);
+  assert.doesNotMatch(text(view), /Nothing needs attention|converged/i);
+
+  // Nor is a reply that was cut off, is not an envelope, or fails without a reason.
+  const announcer = byId("status-announcer") || seed("p", "status-announcer");
+  for (const [answer, reason] of [
+    [{ __cut: true }, /cut off or could not be read/],
+    [null, /cut off or could not be read/],
+    [{ ok: false, diagnostics: [] }, /failed without giving a reason/],
+    [{ ok: false, diagnostics: [{ severity: "warning", code: "w", message: "minor" }], result: { machines, sync: null } }, /failed without giving a reason/],
+  ]) {
+    finish = await load();
+    await finish(answer);
+    assert.match(text(view), /box/, "what the quick status said stays");
+    assert.match(text(view), reason);
+    assert.match(announcer.textContent, /^The check failed\. /);
+    assert.doesNotMatch(text(view) + announcer.textContent, /Nothing needs attention|converged|Check finished/i);
+  }
+  finish = await load();
+  await finish({ ok: true, diagnostics: [], result: { machines, sync: null } });
+  assert.equal(announcer.textContent, "Check finished. Fleet converged.");
+
+  // An answer that arrives after the user left changes nothing.
+  finish = await load();
+  await sandbox.show("history");
+  const history = text(view);
+  await finish({ ok: true, diagnostics: [{ severity: "error", code: "late", message: "late" }], result: { machines, sync: null } });
+  assert.equal(text(view), history);
   setResponder();
 }
 
@@ -955,6 +1382,45 @@ async function testCliFooterNotOverwrittenByBackgroundFetch() {
   setResponder();
 }
 
+async function testLeavingAViewGivesUpItsRequestsOnly() {
+  const original = sandbox.fetch;
+  const open = {};
+  let announced = [];
+  sandbox.fetch = (path, options) => {
+    const name = path.replace(/^\/api\//, "");
+    if (name === "onboarding") announced.push(options.headers["X-Muster-Load"]);
+    if (name !== "doctor" && name !== "skills/files?name=mine") return original(path, options);
+    return new Promise((resolve, reject) => {
+      open[name] = { signal: options.signal, headers: options.headers, resolve };
+      if (options.signal) options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  };
+  try {
+    setResponder((call) => ({ ok: true, diagnostics: [], result: call.path === "machines" ? { machines: [], pending: [] } : {} }));
+    await sandbox.show("machines");
+    // Asked for by a dialog, not by a view that loads: it stays.
+    const editing = vm.runInContext('api("skills/files?name=mine")', sandbox);
+    announced = [];
+    const left = sandbox.show("doctor");
+    await flush();
+    assert.equal(open.doctor.signal.aborted, false);
+    const [page, number] = open.doctor.headers["X-Muster-Load"].split("/");
+    await sandbox.show("machines");
+    await left;
+    assert.equal(open.doctor.signal.aborted, true, "the view left behind gives up its request");
+    assert.equal(vm.runInContext("reconnecting", sandbox), false, "giving up a request is not a lost connection");
+    assert.equal(view.getAttribute("aria-busy"), "false");
+    assert.deepEqual(announced, [`${page}/${number}`, `${page}/${Number(number) + 1}`], "the next load outnumbers it");
+    assert.equal(open["skills/files?name=mine"].signal, undefined);
+    assert.equal(open["skills/files?name=mine"].headers, undefined);
+    open["skills/files?name=mine"].resolve({ status: 200, json: async () => ({ ok: true, result: { files: [] } }) });
+    assert.equal((await editing).ok, true);
+  } finally {
+    sandbox.fetch = original;
+    setResponder();
+  }
+}
+
 async function testUsageShowsUnusedItemsAsText() {
   setResponder((call) => ({ ok: true, diagnostics: [], result: call.path === "usage" ? { unused: [{ kind: "skill", name: "<unsafe>", suggestion: "muster disable skill:<unsafe>" }] } : { skills: [] } }));
   await sandbox.show("skills");
@@ -1068,7 +1534,7 @@ async function testSkillsViewRendersUnmanagedSectionAndEscapesNames() {
 
 async function testApiDistinguishes401From403AndPreservesSession() {
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         __status: 403,
         ok: false,
@@ -1095,7 +1561,7 @@ async function testApiDistinguishes401From403AndPreservesSession() {
   assert.match(rendered403, /muster trust resign/, "403 must include suggestion");
 
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return { __status: 401, ok: false, error: "unauthorized" };
     }
     return { ok: true, diagnostics: [], result: {} };
@@ -1109,7 +1575,7 @@ async function testApiDistinguishes401From403AndPreservesSession() {
 
 async function testDashboardShowsOnboardingAndPendingMachines() {
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return { ok: true, diagnostics: [], result: { machines: [], sync: null } };
     }
     return { ok: true, diagnostics: [], result: {} };
@@ -1123,7 +1589,7 @@ async function testDashboardShowsOnboardingAndPendingMachines() {
   assert.doesNotMatch(emptyDash, /muster enroll/, "Empty dashboard does not split joining into a second command");
 
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -1426,7 +1892,7 @@ async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
             },
       };
     }
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -1450,7 +1916,7 @@ async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
   await flush();
 
   // Must not hit fleet endpoints that return HTTP 500 when uninitialized.
-  assert.equal(callSince(mark, "status"), undefined, "uninitialized dashboard must not call /api/status");
+  assert.equal(callSince(mark, "status?quick=true"), undefined, "uninitialized dashboard must not call /api/status");
   assert.equal(callSince(mark, "machines"), undefined, "uninitialized dashboard must not call /api/machines");
   assert.equal(callSince(mark, "skills"), undefined, "uninitialized dashboard must not call /api/skills");
   assert.equal(callSince(mark, "effective"), undefined, "uninitialized dashboard must not call /api/effective");
@@ -1482,7 +1948,7 @@ async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
   const retryMark = baseline();
   liveButton("Check again").fire("click");
   await flush();
-  assert.ok(callSince(retryMark, "status"), "Check again reloads live status after init");
+  assert.ok(callSince(retryMark, "status?quick=true"), "Check again reloads live status after init");
   assert.match(renderText(view), /laptop/, "transitions to live Dashboard with enrolled machine");
   assert.match(renderText(view), /Get started/, "shows setup checklist right after init");
   setResponder();
@@ -1505,7 +1971,7 @@ async function testSoloDashboardChecklistUpdatesDismissesAndHidesWhenComplete() 
   };
   setResponder((call) => {
     if (call.path === "onboarding") return { ok: true, diagnostics: [], result: obState };
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -1655,7 +2121,7 @@ async function testTeamSoloModeCalloutAndActionableEmptyStates() {
     }
     if (call.path === "profiles") return { ok: true, diagnostics: [], result: { profiles: [] } };
     if (call.path === "mcp-servers") return { ok: true, diagnostics: [], result: { servers: [] } };
-    if (call.path === "plan") return { ok: true, diagnostics: [], result: { agents: [] } };
+    if (call.path === "plan?unchanged=0") return { ok: true, diagnostics: [], result: { agents: [] } };
     if (call.path === "effective") return { ok: true, diagnostics: [], result: { layers: [], totals: {}, extra_on_disk: {} } };
     if (call.path === "providers") return { ok: true, diagnostics: [], result: { providers: [], subscriptions: [] } };
     return { ok: true, diagnostics: [], result: {} };
@@ -1878,6 +2344,7 @@ const tests = {
   testSkillToggleControls,
   testMcpToggleShowsOnlyValidAction,
   testCliFooterNotOverwrittenByBackgroundFetch,
+  testLeavingAViewGivesUpItsRequestsOnly,
   testUsageShowsUnusedItemsAsText,
   testUsageShowsCoverageActiveAndUnusedItems,
   testUsageWithoutSessionsExplainsNoCoverage,
@@ -1885,10 +2352,15 @@ const tests = {
   testProvidersViewListsReferencesAndAddsAndRemoves,
   testSecretPolicyDialogThreeStatesAndExactChange,
   testDashboardAgentsSummaryIsHonest,
+  testDashboardIsDrawnBeforeTheFullStatus,
   testHistoryShowsEventActor,
   testHistoryDrawsOnePageAndShowsOlderOnRequest,
   testProfileSaveIsGatedOnPreview,
+  testPlanPreviewDrawsChangesAndCountsTheRest,
+  testPlanPreviewShowsAndAppliesOnePlan,
   testMcpFormUsesJsonArrayValues,
+  testFindContextDrawsTheFirstMatchesAndShowsMoreOnRequest,
+  testFindContextIgnoresAnswersThatComeTooLate,
   testMcpPreviewIgnoresStaleResponse,
   testMcpEditClearsPreviewAndGuardsSave,
   testApiDistinguishes401From403AndPreservesSession,

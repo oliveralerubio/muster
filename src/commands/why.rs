@@ -39,6 +39,14 @@ pub const SPEC: CommandSpec = CommandSpec {
             required: false,
             positional: false,
         },
+        ParamSpec {
+            name: "limit",
+            about: "Return only the first matches, and add `total` with how many there are \
+                    (default: every match)",
+            kind: ParamKind::Int,
+            required: false,
+            positional: false,
+        },
     ],
 };
 
@@ -50,6 +58,15 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             "search text is too long (max {MAX_PATTERN_BYTES} bytes)"
         )));
     }
+    let limit = params
+        .get_int("limit")
+        .map(|n| {
+            usize::try_from(n)
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| MusterError::Usage("--limit must be a positive number".into()))
+        })
+        .transpose()?;
     let pattern = if params.get_bool("regex") {
         query.to_owned()
     } else {
@@ -205,6 +222,7 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     search_roots.push(roots.base(adapters::Base::XdgConfig));
     search_roots.push(roots.base(adapters::Base::Home));
     let mut matches = Vec::new();
+    let mut total = 0;
     for (file, (kind, layer, agents, canonical)) in files {
         if !safe_file(&file, &search_roots) {
             continue;
@@ -223,11 +241,18 @@ fn why(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
                 continue;
             }
             if re.is_match(line) {
-                matches.push(json!({"file": file, "line": index + 1, "excerpt": line.trim(), "kind": kind, "layer": layer, "agents": agents, "managed": managed}));
+                total += 1;
+                if limit.is_none_or(|limit| total <= limit) {
+                    matches.push(json!({"file": file, "line": index + 1, "excerpt": line.trim(), "kind": kind, "layer": layer, "agents": agents, "managed": managed}));
+                }
             }
         }
     }
-    Ok(json!({"query": query, "matches": matches}))
+    let mut result = json!({"query": query, "matches": matches});
+    if limit.is_some() {
+        result["total"] = json!(total);
+    }
+    Ok(result)
 }
 
 /// Searchable file? Screens the name of secret material (the path inside a

@@ -162,6 +162,14 @@ commit_change "$repo" assets/skills/muster/SKILL.md
 next_version_in "$repo"
 assert_eq "a change to assets/ (embedded in the binary) is releasable" "$out" "0.2.1"
 
+for path in .cargo/config.toml crates/muster-alloc/src/lib.rs; do
+    repo="$(new_repo "allocator-${path//\//-}" 0.2.0)"
+    git -C "$repo" tag v0.2.0
+    commit_change "$repo" "$path"
+    next_version_in "$repo"
+    assert_eq "a change to $path (allocator of the static build) is releasable" "$out" "0.2.1"
+done
+
 repo="$(new_repo installer-change 0.2.0)"
 git -C "$repo" tag v0.2.0
 commit_change "$repo" install.sh

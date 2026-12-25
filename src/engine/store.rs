@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::Roots;
 use crate::adapters::FileFormat;
@@ -116,6 +117,13 @@ impl Record {
             sha256: None,
             byte_len,
         }
+    }
+
+    pub(super) fn set_contents(&mut self, text: String) {
+        self.byte_len = Some(text.len());
+        self.contents = text;
+        self.sha256 = None;
+        self.snapshot_path = None;
     }
 
     /// Fast equality check against `text` without opening the snapshot file
@@ -265,6 +273,11 @@ fn wrong_roots() -> MusterError {
 
 fn root(state_dir: &Path) -> PathBuf {
     state_dir.join(DIR)
+}
+
+/// Where generation `n` keeps its metadata.
+pub(super) fn metadata_path(state_dir: &Path, n: u64) -> PathBuf {
+    root(state_dir).join(n.to_string()).join(META)
 }
 
 /// Committed generation numbers, ascending.
@@ -482,13 +495,14 @@ impl Pending {
         Ok(())
     }
 
-    /// Write deduplicated content-addressed blobs + metadata and publish the generation.
+    /// Write deduplicated content-addressed blobs + metadata and publish the
+    /// generation. Returns its number and the SHA-256 of its metadata.
     pub fn commit(
         self,
         kind: &str,
         rollback_of: Option<u64>,
         state: &State,
-    ) -> Result<u64, MusterError> {
+    ) -> Result<(u64, [u8; 32]), MusterError> {
         let blobs_dir = self.state_dir.join(BLOBS);
         create_private_dir(&blobs_dir)?;
         let mut seen_blobs = std::collections::HashSet::with_capacity(state.files.len());
@@ -540,7 +554,7 @@ impl Pending {
         write_private(&self.dir.join(META), &text)?;
         let final_dir = root(&self.state_dir).join(self.number.to_string());
         crate::platform::fs::rename(&self.dir, &final_dir).map_err(|e| io_error(&final_dir, e))?;
-        Ok(self.number)
+        Ok((self.number, Sha256::digest(&text).into()))
     }
 }
 
@@ -808,11 +822,13 @@ mod preapproved_tests {
         let g1 = begin(state_dir)
             .unwrap()
             .commit("sync", None, &state)
-            .unwrap();
+            .unwrap()
+            .0;
         let g2 = begin(state_dir)
             .unwrap()
             .commit("sync", None, &state)
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(g1, 1);
         assert_eq!(g2, 2);
 

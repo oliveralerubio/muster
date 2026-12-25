@@ -30,6 +30,7 @@ function showCli(cli) {
 // A failed view shows the problem instead of empty tables, which would
 // wrongly read as "nothing configured".
 let loadAttempt = { failure: null };
+const pageId = Math.random().toString(36).slice(2);
 
 // While the server is unreachable (restarting, laptop asleep) the panel shows
 // a "Reconnecting" banner and probes with exponential backoff; once the server
@@ -118,17 +119,26 @@ async function api(path, body, quiet) {
     ? {}
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   const attempt = loadAttempt;
+  // What a view asks for while it loads is given up when the user leaves it. The
+  // number tells the server, which cannot see that this page closed a request.
+  if (attempt.abort && body === undefined && (!quiet || path === "onboarding")) {
+    options.signal = attempt.abort.signal;
+    options.headers = { "X-Muster-Load": `${pageId}/${attempt.number}` };
+  }
   let response;
   try {
     response = await fetch("/api/" + path, options);
   } catch (err) {
+    if (options.signal && options.signal.aborted) return { ok: false, diagnostics: [] };
     attempt.failure = "Muster is not reachable. Is `muster ui` still running? (" + err.message + ")";
     startReconnect();
     return { ok: false, error: attempt.failure, diagnostics: [] };
   }
   // Any answer means the server is back: stop reconnecting and drop the banner.
   stopReconnect();
-  const data = await response.json().catch(() => ({ ok: false, diagnostics: [] }));
+  const reply = await response.json().catch(() => null);
+  const data = reply && typeof reply === "object" ? reply
+    : { ok: false, error: "The reply from Muster was cut off or could not be read.", diagnostics: [] };
   if (response.status === 401) {
     attempt.failure = "Session expired. Reopen the panel with `muster ui`.";
     setConnBanner(attempt.failure);
@@ -201,7 +211,8 @@ async function busy(node, run, gate) {
     if (wasFocused) {
       const lost = document.activeElement === document.body || !document.activeElement;
       if (lost && node.isConnected && !node.disabled && typeof node.focus === "function") {
-        node.focus();
+        // Without scrolling: rows added above the button must stay in sight.
+        node.focus({ preventScroll: true });
       } else if (lost && !node.isConnected) {
         const main = $("#main");
         if (main) main.focus();
@@ -293,6 +304,126 @@ function historyTable(list, result, headers, row, empty) {
 // Diff rendering shared by the plan preview and every edit preview.
 function diffPre(diff) {
   return el("pre", { class: "diff" }, diff || "(no changes)");
+}
+
+// The plan preview: what applying would do, and per agent a count of the files
+// that stay as they are. An account has thousands of those, so they are asked
+// for and drawn only on request: as many again as are already shown, up to a
+// limit. Every reply is a new plan, so all of the preview is drawn from it.
+const UNCHANGED_PAGE = 100;
+const UNCHANGED_PAGE_MAX = 500;
+
+const touched = (f) => f.changed || f.drift;
+
+// The agents of a plan, and the managed files that belong to no agent.
+function planOwners(plan) {
+  const own = plan.files || [];
+  const files = own.length || plan.unchanged
+    ? [{ id: "Managed files", status: own.some(touched) ? "planned" : "unchanged", files: own, unchanged: plan.unchanged }]
+    : [];
+  return [...(plan.agents || []), ...files];
+}
+
+// What the plan would do, to tell whether two plans are the same.
+function planEffect(plan) {
+  return JSON.stringify([plan.installs || [], plan.approvals || [],
+    planOwners(plan).map((o) => [o.id, o.status, (o.files || []).filter(touched)])]);
+}
+
+function planPreview(first) {
+  const token = navToken;
+  const box = el("div", { class: "plan-preview" });
+  // Unchanged files asked for, by owner.
+  const wanted = {};
+  let drawn = first;
+  let requests = 0;
+  let controls = {};
+  const ask = () => api(`plan?unchanged=${Math.max(0, ...Object.values(wanted))}`);
+
+  const owner = (o) => {
+    const files = (list, empty) => table(["File", "Action", "Drift", "Diff"], list.map((f) => [
+      f.path, f.action, f.drift ? "yes" : "no",
+      f.diff ? diffPre(f.diff) : (f.private ? "private (redacted)" : ""),
+    ]), empty);
+    const total = o.unchanged || 0;
+    const blocks = [
+      el("h2", {}, `${o.id} (${o.status})`),
+      files((o.files || []).filter(touched), total ? "No changes." : "No files in this plan."),
+    ];
+    if (!total) return blocks;
+    const shown = (o.files || []).filter((f) => !touched(f)).slice(0, wanted[o.id] || 0);
+    const note = el("span", { class: "muted", role: "status", tabindex: "-1" }, !shown.length ? countFiles(total)
+      : shown.length < total ? `Showing the first ${shown.length.toLocaleString()} of ${countFiles(total)}.`
+        : `Showing all ${countFiles(total)}.`);
+    const more = shown.length < total ? button("Show unchanged files", () => showMore(o.id, shown.length)) : null;
+    if (more) more.setAttribute("aria-label", `Show unchanged files for ${o.id}`);
+    controls[o.id] = more || note;
+    return [...blocks, shown.length ? files(shown) : null, el("div", { class: "actions table-more" }, note, more)];
+  };
+
+  const draw = (data) => {
+    const plan = data.result || {};
+    drawn = data;
+    controls = {};
+    const also = [
+      ...(plan.installs || []).map((i) => ["Install", i.agent, i.version]),
+      ...(plan.approvals || []).map((a) => ["Needs approval", a.name, a.detail]),
+    ];
+    box.replaceChildren(...[
+      el("p", {}, `${plan.changes || 0} change(s) planned for ${plan.target || "global"}.`),
+      also.length ? table(["Kind", "Name", "Detail"], also) : null,
+      planOwners(plan).map(owner),
+      diagnostics(data),
+    ].flat(Infinity).filter(Boolean));
+    syncScrollRegions();
+  };
+
+  const showMore = async (id, shown) => {
+    wanted[id] = shown + Math.min(shown || UNCHANGED_PAGE, UNCHANGED_PAGE_MAX);
+    const request = requests += 1;
+    const data = await ask();
+    // A later request asked for these files too, and its plan is newer.
+    if (token !== navToken || request !== requests) return;
+    if (!data.result) {
+      wanted[id] = shown;
+      toast(failMessage(data));
+      return;
+    }
+    const changed = planEffect(data.result) !== planEffect(drawn.result || {});
+    const scrollers = [document.scrollingElement, $("#main")].filter(Boolean).map((node) => [node, node.scrollTop]);
+    draw(data);
+    for (const [node, top] of scrollers) node.scrollTop = top;
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (lost && controls[id]) controls[id].focus({ preventScroll: true });
+    if (changed) toast("The plan changed since it was shown. This is the new one.", "info");
+  };
+
+  // Apply what was on screen when the button was pressed, or nothing.
+  const apply = () => {
+    const seen = planEffect(drawn.result || {});
+    return act("Apply this plan now?", "sync", undefined, undefined, async () => {
+      const request = requests += 1;
+      const data = await ask();
+      const same = Boolean(data.result) && planEffect(data.result) === seen;
+      const here = token === navToken;
+      // A request made since then may have drawn another plan, or be about to.
+      const newest = request === requests;
+      if (same && here && newest) return true;
+      if (here && newest && data.result) draw(data);
+      toast(!data.result ? failMessage(data)
+        : !here ? "Nothing was applied, because you left the plan before it was checked."
+          : !newest ? "Nothing was applied, because the plan was loaded again meanwhile. Review it and apply it again."
+            : "The plan changed after it was shown, so nothing was applied. Review the new plan and apply it again.", "error", true);
+      return false;
+    });
+  };
+
+  draw(first);
+  return { box, apply };
+}
+
+function countFiles(n) {
+  return `${n.toLocaleString()} unchanged ${n === 1 ? "file" : "files"}`;
 }
 
 function failMessage(data) {
@@ -522,7 +653,8 @@ async function startConnect(service, id) {
 }
 
 // Run a state-changing command after an explicit confirmation, then reload.
-async function act(question, path, body, trigger) {
+// `check` runs once the user has confirmed; when it answers false nothing is sent.
+async function act(question, path, body, trigger, check) {
   const ctx = trigger ? { node: trigger } : triggerCtx;
   triggerCtx = null;
   if (ctx && !trigger) ctx.claimed = true;
@@ -530,6 +662,7 @@ async function act(question, path, body, trigger) {
   const label = ctx && ctx.node.textContent ? ctx.node.textContent.trim() : "";
   if (!(await askConfirm(question, label || undefined, label || undefined))) return;
   const run = async () => {
+    if (check && !(await check())) return undefined;
     const data = await api(path, Object.assign({ confirm: true }, body || {}));
     if (!data.ok) toast(failMessage(data));
     await show(current);
@@ -842,39 +975,66 @@ function machineIdentity(m, current) {
     el("code", { class: "data muted" }, sub));
 }
 
+// A common word can match tens of thousands of lines, so Find context draws the
+// first ones and adds the rest on request: as many again as it already shows,
+// up to a limit.
+const WHY_PAGE = 100;
+const WHY_PAGE_MAX = 500;
+
+// The matches of one search. While there are more than it shows, a line under
+// the table says how many of the total are shown. `search` repeats the search
+// with another limit; `stale` tells that its answer came too late to show.
+function whyMatches(data, search, stale) {
+  const matchesOf = (page) => (page.result || {}).matches || [];
+  const draw = (list) => table(["File", "Line", "Layer", "Agents", "Excerpt"], list.map((m) => [
+    el("code", {}, m.file || ""), String(m.line || ""), m.layer || m.kind || "",
+    (m.agents || []).join(", "), el("code", {}, m.excerpt || "")]),
+  data.ok ? "No matches." : "");
+  let shown = matchesOf(data);
+  let total = (data.result || {}).total || 0;
+  const wrap = draw(shown);
+  if (total <= shown.length) return wrap;
+  const note = el("span", { class: "muted", role: "status", tabindex: "-1" });
+  const describe = () => note.replaceChildren(total > shown.length
+    ? `Showing the first ${shown.length.toLocaleString()} of ${total.toLocaleString()} matches.`
+    : `Showing all ${shown.length.toLocaleString()} matches.`);
+  const more = button("Show more matches", async () => {
+    const page = await search(shown.length + Math.min(shown.length, WHY_PAGE_MAX));
+    if (stale()) return;
+    if (!page.ok) return toast(failMessage(page));
+    const before = shown;
+    shown = matchesOf(page);
+    total = page.result.total;
+    // Only the new rows are added, so the page does not move. When a file
+    // changed in between, the rows on screen are out of date: draw them all.
+    if (JSON.stringify(shown.slice(0, before.length)) === JSON.stringify(before)) {
+      if (shown.length > before.length) wrap.querySelector("tbody").append(...draw(shown.slice(before.length)).querySelector("tbody").children);
+    } else {
+      wrap.replaceChildren(...draw(shown).children);
+    }
+    describe();
+    if (page.cli) showCli(page.cli);
+    syncScrollRegions();
+    if (total <= shown.length) {
+      more.hidden = true;
+      note.focus({ preventScroll: true });
+    }
+  });
+  describe();
+  return [wrap, el("div", { class: "actions table-more" }, note, more)];
+}
+
 const views = {
   async dashboard(token, ob) {
-    const [data, schedule, agentsData] = await Promise.all([api("status"), api("schedule"), api("agents")]);
+    // The full status plans every agent's files, which can take seconds. The
+    // quick one has all the page shows except the diagnostics of that plan, so
+    // it is drawn first and says that the check is still running.
+    const [data, schedule, agentsData] = await Promise.all([api("status?quick=true"), api("schedule"), api("agents")]);
     if (token !== undefined && token !== navToken) return;
     // Both fetches race to set the footer hint; the dashboard's own command wins.
     showCli("muster status");
     const r = data.result || {};
     const machines = r.machines || [];
-    const pendingMembers = (r.pending && r.pending.members) || [];
-    const pendingMachines = (r.pending && r.pending.machines) || [];
-    const pendingSecrets = r.pending_secret_approvals || [];
-    const pendingRows = [
-      ...pendingMembers.map((p) => ["Member", el("code", {}, typeof p === "string" ? p : p.name)]),
-      ...pendingMachines.map((p) => [
-        "Machine",
-        typeof p === "string"
-          ? el("code", {}, p)
-          : el("span", {},
-            el("code", {}, p.name),
-            p.approvals_required ? ` (${(p.approvals || []).length}/${p.approvals_required} approvals)` : ""),
-      ]),
-      ...pendingSecrets.map((p) => [
-        "Secret",
-        el("span", {},
-          el("code", {}, p.reference),
-          ` for ${p.agent}`),
-      ]),
-    ];
-    const drift = r.drift || {};
-    const driftCount = (drift.members || []).length + (drift.machines || []).length;
-    const diags = [...collectDiagnostics(data), ...collectDiagnostics(schedule)];
-    const flagged = diags.filter((d) => d.severity === "warning" || d.severity === "error").length;
-    const attentionCount = pendingRows.length + driftCount + flagged;
     const s = schedule.result || {};
     const defaultInterval = s.interval_minutes || 60;
     const interval = el("input", { type: "number", min: "1", value: String(defaultInterval), "aria-label": "Minutes between syncs" });
@@ -935,11 +1095,83 @@ const views = {
     const fleetSub = machines.length
       ? Object.entries(byStatus).map(([status, count]) => `${count} ${status}`).join(", ")
       : "None enrolled";
-    const attentionSub = attentionCount
-      ? [pendingRows.length ? `${pendingRows.length} pending` : null,
-        driftCount ? "Drift detected" : null,
-        flagged ? `${flagged} ${flagged === 1 ? "diagnostic" : "diagnostics"}` : null].filter(Boolean).join(", ")
-      : "Fleet converged";
+    // What needs a decision, from the quick status while `checking` the rest
+    // and then from the full one.
+    const attention = (status, checking) => {
+      const r = status.result || {};
+      const pendingMembers = (r.pending && r.pending.members) || [];
+      const pendingMachines = (r.pending && r.pending.machines) || [];
+      const pendingSecrets = r.pending_secret_approvals || [];
+      const pendingRows = [
+        ...pendingMembers.map((p) => ["Member", el("code", {}, typeof p === "string" ? p : p.name)]),
+        ...pendingMachines.map((p) => [
+          "Machine",
+          typeof p === "string"
+            ? el("code", {}, p)
+            : el("span", {},
+              el("code", {}, p.name),
+              p.approvals_required ? ` (${(p.approvals || []).length}/${p.approvals_required} approvals)` : ""),
+        ]),
+        ...pendingSecrets.map((p) => [
+          "Secret",
+          el("span", {},
+            el("code", {}, p.reference),
+            ` for ${p.agent}`),
+        ]),
+      ];
+      const drift = r.drift || {};
+      const driftCount = (drift.members || []).length + (drift.machines || []).length;
+      const found = collectDiagnostics(status);
+      // A failed check is a problem to show even when it does not say why.
+      if (!status.ok && !found.some((d) => d.severity === "error")) {
+        found.push({ severity: "error", code: "check_failed", message: "The check failed without giving a reason.", suggestion: "Open Dashboard again to repeat it." });
+      }
+      const diags = [...found, ...collectDiagnostics(schedule)];
+      const flagged = diags.filter((d) => d.severity === "warning" || d.severity === "error").length;
+      const attentionCount = pendingRows.length + driftCount + flagged;
+      const attentionSub = attentionCount
+        ? [pendingRows.length ? `${pendingRows.length} pending` : null,
+          driftCount ? "Drift detected" : null,
+          flagged ? `${flagged} ${flagged === 1 ? "diagnostic" : "diagnostics"}` : null].filter(Boolean).join(", ")
+        : "Fleet converged";
+
+      const driftRows = [
+        ...(drift.members || []).map((d) => [sentenceCase("member"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
+        ...(drift.machines || []).map((d) => [sentenceCase("machine"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
+      ];
+      const attentionBlocks = [
+        pendingRows.length
+          ? [el("h3", {}, `Pending approvals (${pendingRows.length})`),
+            table(["Kind", "Name"], pendingRows, null, "narrow"),
+            pendingMachines.length ? el("p", {}, button("Review machines", () => show("machines"))) : null,
+            pendingSecrets.length ? el("p", {}, button("Review secret approvals", () => show("secrets"))) : null]
+          : null,
+        driftCount
+          ? table(["Kind", "Name", "Reason"], driftRows, null, "narrow drift-table")
+          : null,
+        diags.length
+          ? [el("h3", {}, `Diagnostics (${diags.length})`), diagnosticsTable(diags)]
+          : null,
+      ].filter(Boolean);
+
+      const attentionSection = el("section", { class: "attention", "aria-labelledby": "attention-title" },
+        sectionHead("Needs attention", "attention-title",
+          attentionCount ? el("span", { class: "badge warning count", "aria-label": `${attentionCount} items` }, String(attentionCount)) : null),
+        el("p", { class: "section-desc" }, attentionBlocks.length ? "Drift, pending approvals and diagnostics that need a decision." : "Pending approvals, drift and diagnostics appear here."),
+        attentionBlocks.length
+          ? attentionBlocks
+          : el("p", { class: "quiet", role: "status" }, checking
+            ? "Still checking whether this machine matches the shared setup."
+            : "Nothing needs attention: no pending approvals, no drift and no diagnostics."));
+      const figure = attentionCount || !checking ? String(attentionCount) : "Checking";
+      const sub = !checking ? attentionSub : attentionCount ? `${attentionSub}, still checking` : "Comparing this machine with the shared setup";
+      return {
+        count: attentionCount,
+        sub,
+        section: attentionSection,
+        plate: plate("Needs attention", figure, sub, attentionCount > 0, checking && !attentionCount),
+      };
+    };
 
     const hasRemote = machines.some((m) => !m.is_current);
     const fleet = machines.length
@@ -994,32 +1226,6 @@ const views = {
         : s.interval_minutes === 60 ? "Checks for changes every hour"
           : `Checks for changes ${everyText(s.interval_minutes)}`;
 
-    const driftRows = [
-      ...(drift.members || []).map((d) => [sentenceCase("member"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
-      ...(drift.machines || []).map((d) => [sentenceCase("machine"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
-    ];
-    const attentionBlocks = [
-      pendingRows.length
-        ? [el("h3", {}, `Pending approvals (${pendingRows.length})`),
-          table(["Kind", "Name"], pendingRows, null, "narrow"),
-          pendingMachines.length ? el("p", {}, button("Review machines", () => show("machines"))) : null,
-          pendingSecrets.length ? el("p", {}, button("Review secret approvals", () => show("secrets"))) : null]
-        : null,
-      driftCount
-        ? table(["Kind", "Name", "Reason"], driftRows, null, "narrow drift-table")
-        : null,
-      diags.length
-        ? [el("h3", {}, `Diagnostics (${diags.length})`), diagnosticsTable(diags)]
-        : null,
-    ].filter(Boolean);
-
-    const attentionSection = el("section", { class: "attention", "aria-labelledby": "attention-title" },
-        sectionHead("Needs attention", "attention-title",
-          attentionCount ? el("span", { class: "badge warning count", "aria-label": `${attentionCount} items` }, String(attentionCount)) : null),
-        el("p", { class: "section-desc" }, attentionBlocks.length ? "Drift, pending approvals and diagnostics that need a decision." : "Pending approvals, drift and diagnostics appear here."),
-        attentionBlocks.length
-          ? attentionBlocks
-          : el("p", { class: "quiet", role: "status" }, "Nothing needs attention: no pending approvals, no drift and no diagnostics."));
     const manualDesc = hasRemote
       ? "Get the latest shared setup, apply it to this machine and sync reachable fleet machines over SSH."
       : "Get the latest shared setup and apply it to this machine now.";
@@ -1027,14 +1233,19 @@ const views = {
       ? "Sync this machine and reachable fleet machines now? Muster will apply the latest shared setup here and over SSH."
       : "Sync this machine now? Muster will get the latest shared setup and apply it.";
     const checklist = buildOnboardingChecklist(ob, Boolean(s.enabled));
+    const checking = data.ok;
+    let shown = attention(data, checking);
+    const plates = (state) => [
+      plate("Machines", String(machines.length), fleetSub),
+      state.plate,
+      plate("Last sync", syncFigure, syncSub, false, !r.sync)];
+    const plateList = el("dl", { class: "plates", "aria-label": "Fleet status" }, plates(shown));
+    const fleetHead = sectionHead("Fleet");
     render("Dashboard", [],
-      el("dl", { class: "plates", "aria-label": "Fleet status" },
-        plate("Machines", String(machines.length), fleetSub),
-        plate("Needs attention", String(attentionCount), attentionSub, attentionCount > 0),
-        plate("Last sync", syncFigure, syncSub, false, !r.sync)),
+      plateList,
       checklist,
-      attentionCount > 0 ? attentionSection : null,
-      sectionHead("Fleet"),
+      shown.count > 0 ? shown.section : null,
+      fleetHead,
       fleet,
       agentsSection,
       sectionHead("Automatic sync", "ops-title"),
@@ -1054,8 +1265,25 @@ const views = {
             el("div", { class: "ops-controls" },
               enableBtn,
               s.enabled ? button("Turn off", () => act("Turn off automatic sync? This machine will only sync when you click Sync now.", "schedule/disable")) : "")))),
-      attentionCount > 0 ? null : attentionSection);
+      shown.count > 0 ? null : shown.section);
     setCount(`${machines.length} ${machines.length === 1 ? "machine" : "machines"}`);
+    if (!checking) return;
+    // Not awaited: the page is usable while the check runs. Only the attention
+    // plate and section change when it ends, so nothing typed here is lost.
+    api("status").then((full) => {
+      if (token !== undefined && token !== navToken) return;
+      const before = shown;
+      const focused = document.activeElement;
+      const key = focused && before.section.contains(focused) ? focusKey() : null;
+      shown = attention(Object.assign({}, full, { result: full.result || data.result }), false);
+      plateList.replaceChildren(...plates(shown));
+      before.section.remove();
+      viewEl.insertBefore(shown.section, shown.count > 0 ? fleetHead : null);
+      syncScrollRegions();
+      if (key) restoreFocus(key);
+      const announcer = $("#status-announcer");
+      if (announcer) announcer.textContent = `${full.ok ? "Check finished" : "The check failed"}. ${shown.sub}.`;
+    });
   },
 
   async providers(token) {
@@ -1692,9 +1920,9 @@ const views = {
   },
 
   async profiles(token) {
-    const [planData, listData, mcpData] = await Promise.all([api("plan"), api("profiles"), api("mcp-servers")]);
+    const [planData, listData, mcpData] = await Promise.all([api("plan?unchanged=0"), api("profiles"), api("mcp-servers")]);
     if (token !== undefined && token !== navToken) return;
-    const plan = planData.result || {};
+    const preview = planPreview(planData);
     const profiles = (listData.result && listData.result.profiles) || [];
     const servers = (mcpData.result && mcpData.result.servers) || [];
     const usage = (u) => {
@@ -1705,16 +1933,9 @@ const views = {
       if (used.machines && used.machines.length) parts.push(`machines: ${used.machines.join(", ")}`);
       return parts.join("; ") || "unused";
     };
-    const planBlocks = (plan.agents || []).flatMap((agent) => [
-      el("h2", {}, `${agent.id} (${agent.status})`),
-      table(["File", "Action", "Drift", "Diff"], (agent.files || []).map((f) => [
-        f.path, f.action, f.drift ? "yes" : "no",
-        f.diff ? diffPre(f.diff) : (f.private ? "private (redacted)" : ""),
-      ]), "No files in this plan."),
-    ]);
     render("Profiles & diff preview", [
       button("New profile", () => openProfileEdit(null), "primary"),
-      button("Apply (sync)", () => act("Apply this plan now?", "sync")),
+      button("Apply (sync)", preview.apply),
       button("Refresh", () => show("profiles")),
     ],
       el("p", {}, "Agent profiles and MCP servers declared in muster.toml. Every edit shows its diff before saving."),
@@ -1759,9 +1980,7 @@ const views = {
       el("p", { id: "mcp-error", class: "form-error", role: "alert" }),
       diagnostics(mcpData),
       el("h2", {}, "Plan preview"),
-      el("p", {}, `${plan.changes || 0} change(s) planned for ${plan.target || "global"}.`),
-      planBlocks,
-      diagnostics(planData));
+      preview.box);
   },
 
   async history(token) {
@@ -1825,21 +2044,28 @@ const views = {
     const query = textInput("Text to find", { placeholder: "text or regular expression" });
     const regex = el("input", { type: "checkbox", "aria-label": "Regular expression" });
     const results = el("div", { class: "why-results" }, el("p", { class: "quiet" }, "Enter text to find where agents get it from."));
+    let searches = 0;
     const run = async () => {
       const text = query.value.trim();
       if (!text) return;
+      // An answer is dropped when the user left the view or searched again.
+      const view = navToken;
+      const number = searches += 1;
+      const stale = () => view !== navToken || number !== searches;
       const params = new URLSearchParams({ text });
       if (regex.checked) params.set("regex", "true");
-      const data = await api("why?" + params.toString());
+      const search = (limit) => {
+        params.set("limit", String(limit));
+        return api("why?" + params.toString());
+      };
+      const data = await search(WHY_PAGE);
+      if (stale()) return;
       showCli(data.cli || `muster why ${text}`);
-      const matches = ((data.result || {}).matches) || [];
       results.replaceChildren(...[
         data.ok ? null : el("p", { class: "form-error", role: "alert" }, failMessage(data)),
-        table(["File", "Line", "Layer", "Agents", "Excerpt"], matches.map((m) => [
-          el("code", {}, m.file || ""), String(m.line || ""), m.layer || m.kind || "",
-          (m.agents || []).join(", "), el("code", {}, m.excerpt || "")]),
-        data.ok ? "No matches." : ""),
-      ].filter(Boolean));
+        whyMatches(data, search, stale),
+      ].flat().filter(Boolean));
+      syncScrollRegions();
     };
     query.addEventListener("keydown", (event) => { if (event.key === "Enter") run(); });
     if (token !== undefined && token !== navToken) return;
@@ -2039,7 +2265,9 @@ async function show(name, opts) {
   const destName = destTab && destTab.textContent ? destTab.textContent.trim() : "";
   const titleEl = $("#title");
   if (destName && titleEl) titleEl.textContent = destName;
-  const attempt = loadAttempt = { failure: null };
+  if (loadAttempt.abort) loadAttempt.abort.abort();
+  const attempt = loadAttempt = { failure: null, number: token,
+    abort: typeof AbortController === "function" ? new AbortController() : null };
   const title = tabs.find((tab) => tab.dataset.view === name);
   const failed = (message) => render(title ? title.textContent.trim() : name, [],
     el("div", { class: "load-error", role: "alert" },
@@ -2065,6 +2293,8 @@ async function show(name, opts) {
   } catch (err) {
     if (token !== navToken) return;
     failed("Failed to load: " + err.message);
+  } finally {
+    attempt.abort = null;
   }
   if (token === navToken) { viewEl.setAttribute("aria-busy", "false"); actionsEl.setAttribute("aria-busy", "false"); viewEl.inert = false; actionsEl.inert = false; }
 }

@@ -17,6 +17,8 @@ mod test_adapter_definitions;
 mod test_adapters;
 #[path = "../test_agent_contract.rs"]
 mod test_agent_contract;
+#[path = "../test_agent_files.rs"]
+mod test_agent_files;
 #[path = "../test_agent_import.rs"]
 mod test_agent_import;
 #[path = "../test_agent_sync_approvals.rs"]
@@ -31,6 +33,8 @@ mod test_cli_base;
 mod test_cli_ux;
 #[path = "../test_cloud_api_surface.rs"]
 mod test_cloud_api_surface;
+#[path = "../test_cloud_push.rs"]
+mod test_cloud_push;
 #[path = "../test_cloud_rate_limit.rs"]
 mod test_cloud_rate_limit;
 #[path = "../test_cloud_reader.rs"]
@@ -65,6 +69,8 @@ mod test_generation_sharing;
 mod test_git_main_branch;
 #[path = "../test_git_pending_operation.rs"]
 mod test_git_pending_operation;
+#[path = "../test_git_silence_limits.rs"]
+mod test_git_silence_limits;
 #[path = "../test_hardening.rs"]
 mod test_hardening;
 #[path = "../test_hub_invite.rs"]
@@ -103,6 +109,8 @@ mod test_onboarding_join;
 mod test_optional_secret_providers;
 #[path = "../test_pi_adapter.rs"]
 mod test_pi_adapter;
+#[path = "../test_pinned_agent_cache.rs"]
+mod test_pinned_agent_cache;
 #[path = "../test_providers.rs"]
 mod test_providers;
 #[path = "../test_remote_mcp.rs"]
@@ -119,6 +127,8 @@ mod test_secrets;
 mod test_security_properties;
 #[path = "../test_self_update.rs"]
 mod test_self_update;
+#[path = "../test_shared_agent_files.rs"]
+mod test_shared_agent_files;
 #[path = "../test_skill_customization.rs"]
 mod test_skill_customization;
 #[path = "../test_skill_import.rs"]
@@ -131,10 +141,16 @@ mod test_skill_shorthand_discovery;
 mod test_skills;
 #[path = "../test_skills_lifecycle.rs"]
 mod test_skills_lifecycle;
+#[path = "../test_stat_cache.rs"]
+mod test_stat_cache;
 #[path = "../test_subagents.rs"]
 mod test_subagents;
 #[path = "../test_support_host_path.rs"]
 mod test_support_host_path;
+#[path = "../test_sync_fetch_lock.rs"]
+mod test_sync_fetch_lock;
+#[path = "../test_sync_push_skip.rs"]
+mod test_sync_push_skip;
 #[path = "../test_sync_recovery.rs"]
 mod test_sync_recovery;
 #[path = "../test_teams.rs"]

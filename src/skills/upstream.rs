@@ -393,7 +393,9 @@ pub trait UpstreamFetcher {
     fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError>;
 }
 
-/// Shallow git checkouts in `$XDG_CACHE_HOME/muster/skill-sources/<sha256(url)[..16]>`.
+/// Shallow git checkouts in `$XDG_CACHE_HOME/muster/skill-sources/`, one
+/// directory per URL and ref: fetching one ref never changes the files that
+/// were checked out for another.
 pub struct GitFetcher {
     pub cache_dir: PathBuf,
 }
@@ -405,14 +407,18 @@ impl GitFetcher {
         })
     }
 
-    pub fn checkout_dir(&self, url: &str) -> PathBuf {
-        self.cache_dir.join(&sha256_hex(url.as_bytes())[..16])
+    pub fn checkout_dir(&self, url: &str, git_ref: Option<&str>) -> PathBuf {
+        let key = match git_ref {
+            None => url.to_string(),
+            Some(git_ref) => format!("{url}\0{git_ref}"),
+        };
+        self.cache_dir.join(&sha256_hex(key.as_bytes())[..16])
     }
 }
 
 impl UpstreamFetcher for GitFetcher {
     fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
-        let dir = self.checkout_dir(&remote.url);
+        let dir = self.checkout_dir(&remote.url, remote.git_ref.as_deref());
         let commit = crate::git::shallow_fetch(&remote.url, remote.git_ref.as_deref(), &dir)?;
         Ok(Checkout { dir, commit })
     }

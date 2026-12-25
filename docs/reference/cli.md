@@ -728,6 +728,7 @@ Changes state: no.
 |---|---|---|---|
 | `--project` | `string` | no | Apply the project layer in DIR/.muster/muster.toml to DIR's project files |
 | `--explain` | `bool` | no | Also report the layer precedence and the layers that apply |
+| `--unchanged` | `int` | no | List at most this many unchanged files per agent, and add `unchanged` with how many there are (default: list them all). Changed and drifted files are always listed |
 
 ## `profile`
 
@@ -1380,7 +1381,9 @@ Show fleet status and this machine's membership.
 
 Changes state: no.
 
-Parameters: none.
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--quick` | `bool` | no | Do not check whether this machine matches the shared setup: leaves out `convergence` and the diagnostics of that check |
 
 ## `sync`
 
@@ -1508,3 +1511,4 @@ Changes state: no.
 | `--project` | `string` | no | Apply the project layer in DIR/.muster/muster.toml to DIR's project files |
 | `--agent` | `string` | no | Limit to one agent |
 | `--regex` | `bool` | no | Interpret text as a regular expression |
+| `--limit` | `int` | no | Return only the first matches, and add `total` with how many there are (default: every match) |

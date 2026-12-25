@@ -41,6 +41,10 @@ pub struct Context {
     /// The signed files as this mutating command found them; `trust::commit`
     /// restores them when the change cannot be signed.
     pub(crate) signed_snapshot: Option<crate::trust::Snapshot>,
+    /// What `sync` downloaded before it took the mutation lock. Taken by the
+    /// pull of the same run.
+    #[cfg(feature = "native")]
+    pub(crate) prefetched: Option<crate::git::Prefetched>,
     /// `--expect-signer`: full 256-bit fingerprint or full public key the fleet state's first
     /// signer must have when this machine pins it for the first time.
     pub expect_signer: Option<String>,
@@ -68,6 +72,9 @@ pub struct Context {
     /// the next apply needs no confirmation when everything it would ask
     /// about is exactly that code. Taken by the first `sync` apply.
     pub vouched: Option<crate::engine::ApprovalDigests>,
+    /// The cached answer the last apply left true, for `sync` to save.
+    #[cfg(feature = "native")]
+    pub(crate) repeated: Option<crate::engine::repeat::Repeated>,
     diagnostics: Vec<Diagnostic>,
     failed: bool,
 }
@@ -95,6 +102,8 @@ impl Context {
             recovery_signer: None,
             expect_signer: None,
             vouched: None,
+            #[cfg(feature = "native")]
+            repeated: None,
             sync_cloud_pull: false,
             read_only: false,
             expect_state: None,
@@ -102,6 +111,8 @@ impl Context {
             governance_pending: false,
             fleet_state_invalid: false,
             signed_snapshot: None,
+            #[cfg(feature = "native")]
+            prefetched: None,
             diagnostics: Vec::new(),
             failed: false,
         })
@@ -276,6 +287,8 @@ mod tests {
             recovery_signer: None,
             expect_signer: None,
             vouched: None,
+            #[cfg(feature = "native")]
+            repeated: None,
             sync_cloud_pull: false,
             read_only: false,
             expect_state: None,
@@ -283,6 +296,8 @@ mod tests {
             governance_pending: false,
             fleet_state_invalid: false,
             signed_snapshot: None,
+            #[cfg(feature = "native")]
+            prefetched: None,
             diagnostics: Vec::new(),
             failed: false,
         }

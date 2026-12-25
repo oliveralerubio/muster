@@ -12,10 +12,13 @@ regular expression (case-insensitive).
   on disk, and the merged instructions text with its source layer.
 - Project layer: `--project DIR` applies `DIR/.muster/muster.toml`; project MCP servers with the
   same name replace global ones, reported as `overridden` instead of duplicated.
-- `muster why <text> [--agent ID] [--regex] [--project DIR]`: matches in instructions, overlays and
-  native files, with the file path, source layer and agent ids per hit.
+- `muster why <text> [--agent ID] [--regex] [--project DIR] [--limit N]`: matches in instructions,
+  overlays and native files, with the file path, source layer and agent ids per hit. `--limit` returns
+  the first N and adds `total`; without it every match is returned.
 - Panel: the "Effective" tab renders `GET /api/effective`; `GET /api/why` and `GET /api/effective`
-  are read-only routes with no `confirm`.
+  are read-only routes with no `confirm`. "Find context" asks for `why?text=...&limit=100`; when there
+  are more matches, a line under the table says how many of the total are shown, next to a "Show more
+  matches" button.
 - MCP: the same commands are exposed as read-only tools `effective` and `why` (with `--project`
   hidden from agents).
 
@@ -72,7 +75,7 @@ with `overridden_layers` listing the replaced layer kinds (observed with the see
 - `why` output is empty (not an error) when the text matches nothing; exit is still 0.
 - `--regex` is always case-insensitive and capped at 1024 bytes of pattern; an invalid regex fails
   with a usage error (exit 2).
-- Web routes: `GET /api/why?text=...&agent=...&regex=true` and `GET /api/effective?agent=...`
+- Web routes: `GET /api/why?text=...&agent=...&regex=true&limit=...` and `GET /api/effective?agent=...`
   (query parameters, not POST bodies); `project` IS accepted as a query parameter on both routes
   (`effective` takes `--project` via the shared PROJECT_PARAM, and only MCP agents and the panel
   hide it — the CLI keeps it).

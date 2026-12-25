@@ -3,15 +3,29 @@
 //! file's metadata `(dev, ino, mtime, size, mode)` is unchanged.
 //!
 //! Safety invariants:
+//! - Agents pinned in `muster.lock` are the one exception to the list below: the
+//!   cache is written and used while each is installed as the pinned artifact,
+//!   which every run checks (`engine::pinned`).
 //! - Never bypasses `trust::guard` (Ed25519 signature, governance digest, and
 //!   vault hashes still run in full before this cache is consulted).
 //! - Only written for Global target runs that converged with 0 changes, 0
 //!   approvals, 0 installs, no pinned agent binaries in `muster.lock`, and no
 //!   dynamic external secret providers (`env://`, `op://`, `bws://`, etc.).
+//! - Everything a plan reads is part of the key: the files below, sources the
+//!   manifest places elsewhere, what a symlink points to, and what comes from
+//!   `PATH` (the agent executables, whose version decides the layout of their
+//!   files, and how the built-in MCP server is started).
+//! - Describes the files as the plan read them: nothing is cached when one of
+//!   them changed or went away after the plan started.
 //! - Uses a Git-style racy-clean guard: 50ms separation on nanosecond
 //!   filesystems and 1-second separation on coarse-second filesystems.
+//! - Files that recent and known all the same (written by the sync that kept the
+//!   cache, see [`super::repeat`], or changed right before the plan) are
+//!   checked by digest.
 //! - Contains zero secret values (only redacted JSON plan output, diagnostics,
-//!   and path stat tuples).
+//!   path stat tuples and digests).
+//! - A file its agent saves too (`engine::agent_files`) may differ in anything
+//!   but the keys Muster owns.
 
 #[cfg(not(feature = "native"))]
 use std::path::PathBuf;
@@ -20,6 +34,8 @@ use serde_json::Value;
 
 #[cfg(not(feature = "native"))]
 use crate::context::Context;
+#[cfg(not(feature = "native"))]
+use crate::engine::agent_files::OwnedKeys;
 #[cfg(not(feature = "native"))]
 use crate::errors::MusterError;
 use crate::output::Diagnostic;
@@ -35,7 +51,19 @@ pub(crate) fn try_load(_ctx: &Context, _dry_run: bool) -> Option<FastHit> {
     None
 }
 
+/// The moment a plan starts, before it reads anything.
 #[cfg(not(feature = "native"))]
+pub(crate) struct Started;
+
+#[cfg(not(feature = "native"))]
+impl Started {
+    pub(crate) fn now(_ctx: &Context) -> Self {
+        Self
+    }
+}
+
+#[cfg(not(feature = "native"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save(
     _ctx: &Context,
     _generation: u64,
@@ -44,28 +72,34 @@ pub(crate) fn save(
     _apply_diagnostics: &[Diagnostic],
     _target_paths: &[PathBuf],
     _extra_watched: &[PathBuf],
+    _agent_files: &[OwnedKeys],
+    _started: &Started,
 ) -> Result<(), MusterError> {
     Ok(())
 }
 
 #[cfg(feature = "native")]
 mod native {
+    use std::collections::{HashMap, HashSet};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::Value;
+    use sha2::{Digest, Sha256};
 
     use crate::context::Context;
     use crate::errors::MusterError;
     use crate::output::Diagnostic;
 
     use super::FastHit;
+    use crate::engine::agent_files::OwnedKeys;
     use crate::engine::{store, Roots};
 
-    /// Format version. `02` added the Muster binary to the watched paths, so
-    /// caches written before then are dropped once.
-    const MAGIC: &[u8; 8] = b"MSTRSC02";
+    /// Format version. `02` added the Muster binary to the watched paths and
+    /// `03` the inputs from `PATH`, `04` the digests and `05` those of the
+    /// files agents save, so older caches are dropped once.
+    const MAGIC: &[u8; 8] = b"MSTRSC05";
     const CACHE_FILE: &str = "converged-cache.bin";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +144,125 @@ mod native {
         fn read(_path: &Path) -> Option<Self> {
             None
         }
+
+        fn is_symlink(&self) -> bool {
+            self.mode & 0o170_000 == 0o120_000
+        }
+
+        /// Whether both are a regular file with the same mode, which keeps other
+        /// users out: a sync has to close any other one after every save.
+        fn same_private_file(&self, other: &Self) -> bool {
+            let private = self.mode & 0o170_077 == 0o100_000;
+            self.exists && private && self.mode == other.mode
+        }
+    }
+
+    /// The moment a plan starts, before it reads anything.
+    pub(crate) struct Started {
+        ms: i64,
+        environment: String,
+        /// Files changed around or after that moment whose contents are known.
+        known: HashMap<PathBuf, (FileStamp, Sha)>,
+        /// Those among them that a sync wrote after this plan read its files.
+        written: HashSet<PathBuf>,
+        /// What the config repo's folder holds.
+        names: Option<Sha>,
+    }
+
+    impl Started {
+        pub(crate) fn now(ctx: &Context) -> Self {
+            let mut started = Self {
+                ms: now_unix_ms(),
+                environment: environment(),
+                known: HashMap::new(),
+                written: HashSet::new(),
+                names: digest(&ctx.config_dir),
+            };
+            // A pull right before this plan leaves sources this recent.
+            for path in source_paths(ctx).unwrap_or_default() {
+                if started.unchanged(&path).is_none() {
+                    let stamp = FileStamp::read(&path);
+                    if let Some((stamp, sha256)) = stamp.zip(digest(&path)) {
+                        started.known.insert(path, (stamp, sha256));
+                    }
+                }
+            }
+            started
+        }
+
+        /// Muster just wrote `path`: whether it holds what has this SHA-256.
+        pub(crate) fn wrote(&mut self, path: &Path, sha256: Sha) -> bool {
+            match FileStamp::read(path) {
+                Some(stamp) if !stamp.is_symlink() && digest(path) == Some(sha256) => {
+                    self.written.insert(path.to_path_buf());
+                    self.known.insert(path.to_path_buf(), (stamp, sha256));
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// Muster replaced a file in `config_dir`: whether that added or
+        /// removed nothing else.
+        pub(crate) fn kept_names(&mut self, config_dir: &Path) -> bool {
+            let known = FileStamp::read(config_dir).zip(self.names);
+            let same = known.is_some() && digest(config_dir) == self.names;
+            self.known
+                .extend(known.map(|known| (config_dir.to_path_buf(), known)));
+            same
+        }
+
+        /// Current stamp of `path`, unless it changed since then. The ctime
+        /// tells: no program can set it back.
+        fn unchanged(&self, path: &Path) -> Option<FileStamp> {
+            if let Some((stamp, _)) = self.known.get(path) {
+                return Some(stamp.clone());
+            }
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                use std::os::unix::fs::MetadataExt;
+                let coarse = if meta.ctime_nsec() == 0 { 1000 } else { 50 };
+                let ms = meta.ctime() * 1000 + meta.ctime_nsec() / 1_000_000;
+                if ms + coarse >= self.ms {
+                    return None;
+                }
+            }
+            FileStamp::read(path)
+        }
+    }
+
+    type Sha = [u8; 32];
+
+    /// Bytes of a regular file; `None` for anything else: reading a FIFO, say,
+    /// would wait for a writer.
+    pub(crate) fn read_regular(path: &Path) -> Option<Vec<u8>> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // Opening a FIFO waits too, and it may take the file's place at any time.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let mut file = options.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// SHA-256 of a regular file's bytes or of a folder's entry names.
+    fn digest(path: &Path) -> Option<Sha> {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            let mut names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+            names.sort();
+            let mut hasher = Sha256::new();
+            for name in names {
+                hasher.update(name.as_encoded_bytes());
+                hasher.update([0]);
+            }
+            return Some(hasher.finalize().into());
+        }
+        read_regular(path).map(|bytes| Sha256::digest(bytes).into())
     }
 
     struct WatchedEntry {
@@ -126,6 +279,20 @@ mod native {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
+    }
+
+    /// Plan inputs that come from `PATH` instead of from watched files.
+    fn environment() -> String {
+        use crate::adapters::definitions::{binary_name, executable};
+        let mut text = crate::engine::builtin_mcp_command().unwrap_or_default();
+        for adapter in crate::adapters::ADAPTERS {
+            let exe = executable(&binary_name(adapter));
+            let stamp = exe
+                .as_deref()
+                .and_then(|exe| FileStamp::read(&std::fs::canonicalize(exe).ok()?));
+            text.push_str(&format!("\n{exe:?} {stamp:?}"));
+        }
+        text
     }
 
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -188,15 +355,25 @@ mod native {
             self.take(len)
         }
 
+        fn digests(&mut self) -> Option<HashMap<&'a Path, &'a [u8]>> {
+            let count = self.u32()?;
+            (0..count)
+                .map(|_| Some((Path::new(self.str()?), self.take(32)?)))
+                .collect()
+        }
+
         fn str(&mut self) -> Option<&'a str> {
             std::str::from_utf8(self.bytes()?).ok()
         }
     }
 
-    fn collect_tree_paths(dir: &Path, out: &mut Vec<PathBuf>) {
+    /// `dir` and everything below it. False when an entry is a symlink to
+    /// another folder: Muster may read what is in there (an overlay, say), and
+    /// neither the link nor that folder changes with an edit to a file in it.
+    fn collect_tree_paths(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
         out.push(dir.to_path_buf());
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return true;
         };
         let mut children: Vec<(PathBuf, bool)> = Vec::new();
         for entry in entries.flatten() {
@@ -207,14 +384,61 @@ mod native {
         children.sort_by(|a, b| a.0.cmp(&b.0));
         for (path, is_dir) in children {
             if is_dir {
-                collect_tree_paths(&path, out);
+                if !collect_tree_paths(&path, out) {
+                    return false;
+                }
+            } else if path.is_dir() {
+                return false;
             } else {
                 out.push(path);
             }
         }
+        true
+    }
+
+    /// The symlinks among the folders that `paths` go through, however many
+    /// lead to one another, and the folders inside `config_dir`. Switching one
+    /// of them puts another file, maybe an old one, at the same path.
+    fn folders_on_the_way(paths: &[PathBuf], config_dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut passed = std::collections::HashSet::new();
+        let mut todo: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .collect();
+        todo.dedup();
+        while let Some(folder) = todo.pop() {
+            for dir in folder.ancestors() {
+                if !passed.insert(dir.to_path_buf()) {
+                    break;
+                }
+                let link = std::fs::read_link(dir).ok();
+                if link.is_some() || (dir != config_dir && dir.starts_with(config_dir)) {
+                    found.push(dir.to_path_buf());
+                }
+                todo.extend(link.map(|to| dir.parent().unwrap_or(dir).join(to)));
+            }
+        }
+        found
     }
 
     pub(crate) fn try_load(ctx: &Context, dry_run: bool) -> Option<FastHit> {
+        let latest_gen = store::numbers(&ctx.state_dir).ok()?.last().copied()?;
+        load(ctx, dry_run, latest_gen, None)
+    }
+
+    /// The answer stored for generation `base`, whatever changed since, for a
+    /// plan that `started` with the same agents and `PATH`.
+    pub(crate) fn last_answer(ctx: &Context, base: u64, started: &Started) -> Option<FastHit> {
+        load(ctx, false, base, Some(started))
+    }
+
+    fn load(
+        ctx: &Context,
+        dry_run: bool,
+        latest_gen: u64,
+        unchecked: Option<&Started>,
+    ) -> Option<FastHit> {
         let raw = std::fs::read(cache_path(&ctx.state_dir)).ok()?;
         let mut r = Reader::new(&raw);
         if r.take(8)? != MAGIC {
@@ -226,8 +450,8 @@ mod native {
         let cfg_str = r.str()?;
         let home_str = r.str()?;
         let xdg_str = r.str()?;
+        let environment_str = r.str()?;
 
-        let latest_gen = store::numbers(&ctx.state_dir).ok()?.last().copied()?;
         if latest_gen != generation {
             return None;
         }
@@ -239,6 +463,7 @@ mod native {
         if ctx.config_dir.to_str()? != cfg_str
             || roots.home.to_str()? != home_str
             || roots.xdg_config.to_str()? != xdg_str
+            || unchecked.map_or_else(environment, |s| s.environment.clone()) != environment_str
         {
             return None;
         }
@@ -246,7 +471,13 @@ mod native {
         let plan_bytes = r.bytes()?;
         let plan_diags_bytes = r.bytes()?;
         let apply_diags_bytes = r.bytes()?;
-        let count = r.u32()? as usize;
+        let agent_files: Vec<OwnedKeys> = serde_json::from_slice(r.bytes()?).ok()?;
+        let digests = r.digests()?;
+        let count = if unchecked.is_some() {
+            0
+        } else {
+            r.u32()? as usize
+        };
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let path = PathBuf::from(r.str()?);
@@ -280,7 +511,14 @@ mod native {
                 return false;
             };
             if cur != entry.stamp {
-                return false;
+                // Saved by its agent: only Muster's keys in it have to hold.
+                return cur.same_private_file(&entry.stamp)
+                    && agent_files
+                        .iter()
+                        .any(|file| file.is_for(&entry.path) && file.hold());
+            }
+            if let Some(sha256) = digests.get(entry.path.as_path()) {
+                return digest(&entry.path).is_some_and(|now| now[..] == **sha256);
             }
             if cur.exists {
                 if cur.mtime_nsec == 0 {
@@ -336,6 +574,43 @@ mod native {
         })
     }
 
+    /// What a global plan reads at fixed places; `None` when that cannot be
+    /// told (see [`collect_tree_paths`]).
+    fn source_paths(ctx: &Context) -> Option<Vec<PathBuf>> {
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(256);
+        paths.push(ctx.config_dir.clone());
+        paths.push(ctx.config_dir.join(crate::manifest::FILE_NAME));
+        paths.push(ctx.config_dir.join(crate::skills::lock::FILE_NAME));
+        paths.push(ctx.config_dir.join("AGENTS.md"));
+        paths.push(ctx.config_dir.join("muster.lock"));
+        paths.push(ctx.config_dir.join("fleet.state.json"));
+        for adapter in crate::adapters::ADAPTERS {
+            paths.push(ctx.config_dir.join(format!("AGENTS.{}.md", adapter.id)));
+        }
+        paths.push(ctx.state_dir.join("machine"));
+        paths.push(ctx.state_dir.join("codex-hook-trust.json"));
+        paths.push(ctx.state_dir.join("adapter-definitions.json"));
+        paths.push(ctx.state_dir.join("adapter-definitions-status.json"));
+        paths.push(ctx.state_dir.join(store::PREAPPROVED));
+        paths.push(ctx.state_dir.join(store::PREAPPROVED_CARRIED));
+        for sub in [
+            "skills",
+            "skill-overlays",
+            "subagents",
+            "files",
+            "vault",
+            "layers",
+        ] {
+            if !collect_tree_paths(&ctx.config_dir.join(sub), &mut paths) {
+                return None;
+            }
+        }
+        // A new Muster binary may render the same inputs differently.
+        paths.extend(std::env::current_exe());
+        Some(paths)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save(
         ctx: &Context,
         generation: u64,
@@ -344,6 +619,8 @@ mod native {
         apply_diagnostics: &[Diagnostic],
         target_paths: &[PathBuf],
         extra_watched: &[PathBuf],
+        agent_files: &[OwnedKeys],
+        started: &Started,
     ) -> Result<(), MusterError> {
         let Some(exe) = std::env::current_exe()
             .ok()
@@ -361,46 +638,30 @@ mod native {
             return Ok(());
         };
 
-        let mut paths: Vec<PathBuf> = Vec::with_capacity(target_paths.len() + 256);
-        paths.push(ctx.config_dir.clone());
-        paths.push(ctx.config_dir.join(crate::manifest::FILE_NAME));
-        paths.push(ctx.config_dir.join(crate::skills::lock::FILE_NAME));
-        paths.push(ctx.config_dir.join("AGENTS.md"));
-        paths.push(ctx.config_dir.join("muster.lock"));
-        paths.push(ctx.config_dir.join("fleet.state.json"));
-        for adapter in crate::adapters::ADAPTERS {
-            paths.push(ctx.config_dir.join(format!("AGENTS.{}.md", adapter.id)));
+        // The plan read what was there before.
+        if extra_watched.iter().any(|p| started.written.contains(p)) {
+            return Ok(());
         }
-        paths.push(ctx.state_dir.join("machine"));
-        paths.push(ctx.state_dir.join("codex-hook-trust.json"));
-        paths.push(ctx.state_dir.join("adapter-definitions.json"));
-        paths.push(ctx.state_dir.join("adapter-definitions-status.json"));
-        paths.push(ctx.state_dir.join(store::PREAPPROVED));
-        paths.push(ctx.state_dir.join(store::PREAPPROVED_CARRIED));
-        paths.push(
-            ctx.state_dir
-                .join("generations")
-                .join(generation.to_string())
-                .join("generation.json"),
-        );
-        for sub in [
-            "skills",
-            "skill-overlays",
-            "subagents",
-            "files",
-            "vault",
-            "layers",
-        ] {
-            collect_tree_paths(&ctx.config_dir.join(sub), &mut paths);
+        let Some(mut paths) = source_paths(ctx) else {
+            return Ok(());
+        };
+        paths.push(store::metadata_path(&ctx.state_dir, generation));
+        for path in extra_watched {
+            if ctx.config_dir.starts_with(path) {
+                paths.push(path.clone());
+            } else if !collect_tree_paths(path, &mut paths) {
+                return Ok(());
+            }
         }
-        // A new Muster binary may render the same inputs differently.
-        paths.push(PathBuf::from(&exe));
-        paths.extend(extra_watched.iter().cloned());
         paths.extend(target_paths.iter().cloned());
         paths.sort();
         paths.dedup();
 
-        let cache_written_ms = now_unix_ms();
+        // Racy files are told by when the plan started, not by when it ended.
+        let cache_written_ms = started.ms;
+        if now_unix_ms() < cache_written_ms {
+            return Ok(());
+        }
         let mut stamps: Vec<Option<FileStamp>> = vec![None; paths.len()];
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().min(6))
@@ -413,14 +674,49 @@ mod native {
                 {
                     s.spawn(move || {
                         for (p, slot) in p_chunk.iter().zip(s_chunk.iter_mut()) {
-                            *slot = FileStamp::read(p);
+                            *slot = started.unchanged(p);
                         }
                     });
                 }
             });
         } else {
             for (p, slot) in paths.iter().zip(stamps.iter_mut()) {
-                *slot = FileStamp::read(p);
+                *slot = started.unchanged(p);
+            }
+        }
+
+        // A plan that finds nothing to do read every installed file.
+        let targets: std::collections::HashSet<_> = target_paths.iter().collect();
+        let gone = |stamp: &Option<FileStamp>| stamp.as_ref().is_none_or(|s| !s.exists);
+        if paths
+            .iter()
+            .zip(&stamps)
+            .any(|(path, stamp)| gone(stamp) && targets.contains(path))
+        {
+            return Ok(());
+        }
+        // The stamp of a symlink is its own: watch what it points to as well.
+        let mut next = 0;
+        while let Some(path) = paths.get(next) {
+            if stamps[next].as_ref().is_some_and(FileStamp::is_symlink) {
+                let Ok(target) = std::fs::read_link(path) else {
+                    return Ok(());
+                };
+                let target = path.parent().unwrap_or(path).join(target);
+                if started.written.contains(&target) {
+                    return Ok(());
+                }
+                if !paths.contains(&target) {
+                    stamps.push(started.unchanged(&target).filter(|s| s.exists));
+                    paths.push(target);
+                }
+            }
+            next += 1;
+        }
+        for folder in folders_on_the_way(&paths, &ctx.config_dir) {
+            if !paths.contains(&folder) {
+                stamps.push(started.unchanged(&folder).filter(|s| s.exists));
+                paths.push(folder);
             }
         }
 
@@ -430,6 +726,8 @@ mod native {
             .map_err(|e| MusterError::Operational(format!("serialize stat cache diags: {e}")))?;
         let apply_diags_bytes = serde_json::to_vec(apply_diagnostics)
             .map_err(|e| MusterError::Operational(format!("serialize stat cache diags: {e}")))?;
+        let agent_files_bytes = serde_json::to_vec(agent_files)
+            .map_err(|e| MusterError::Operational(format!("serialize stat cache keys: {e}")))?;
 
         let mut buf = Vec::with_capacity(
             plan_bytes.len() + plan_diags_bytes.len() + apply_diags_bytes.len() + paths.len() * 96,
@@ -441,9 +739,19 @@ mod native {
         put_bytes(&mut buf, cfg.as_bytes());
         put_bytes(&mut buf, home.as_bytes());
         put_bytes(&mut buf, xdg.as_bytes());
+        put_bytes(&mut buf, started.environment.as_bytes());
         put_bytes(&mut buf, &plan_bytes);
         put_bytes(&mut buf, &plan_diags_bytes);
         put_bytes(&mut buf, &apply_diags_bytes);
+        put_bytes(&mut buf, &agent_files_bytes);
+        put_u32(&mut buf, started.known.len() as u32);
+        for (path, (_, sha256)) in &started.known {
+            let Some(path) = path.to_str() else {
+                return Ok(());
+            };
+            put_bytes(&mut buf, path.as_bytes());
+            buf.extend_from_slice(sha256);
+        }
 
         let mut valid_count = 0u32;
         for (p, st) in paths.iter().zip(stamps.iter()) {
@@ -499,7 +807,7 @@ mod native {
         else {
             return false;
         };
-        if r.str().is_none() || r.str().is_none() {
+        if r.str().is_none() || r.str().is_none() || r.str().is_none() {
             return false;
         }
         let Some(latest_gen) = store::numbers(&ctx.state_dir)
@@ -522,10 +830,10 @@ mod native {
         let Some(plan_bytes) = r.bytes() else {
             return false;
         };
-        if r.bytes().is_none() || r.bytes().is_none() {
+        if r.bytes().is_none() || r.bytes().is_none() || r.bytes().is_none() {
             return false;
         }
-        let Some(count) = r.u32() else {
+        let (Some(digests), Some(count)) = (r.digests(), r.u32()) else {
             return false;
         };
         #[derive(serde::Deserialize)]
@@ -581,6 +889,13 @@ mod native {
             if cur != expected {
                 return false;
             }
+            if let Some(sha256) = digests.get(Path::new(path_str)) {
+                if digest(Path::new(path_str)).is_none_or(|now| now[..] != **sha256) {
+                    return false;
+                }
+                checked += 1;
+                continue;
+            }
             if cur.exists {
                 if cur.mtime_nsec == 0 {
                     if cur.mtime_sec >= cache_written_ms / 1000 {
@@ -600,7 +915,7 @@ mod native {
 }
 
 #[cfg(feature = "native")]
-pub(crate) use native::{is_skills_clean, save, try_load};
+pub(crate) use native::{is_skills_clean, last_answer, read_regular, save, try_load, Started};
 
 #[cfg(not(feature = "native"))]
 pub(crate) fn is_skills_clean(_ctx: &crate::context::Context) -> bool {

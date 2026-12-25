@@ -1610,8 +1610,9 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
 
     let mut providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
     let mut resolved: BTreeMap<String, SecretValue> = BTreeMap::new();
-    for reference in &unique_refs {
-        let secret = providers.resolve_ref(reference)?;
+    // Everything was authorized above. Each read is on record before the next
+    // one is looked at.
+    providers.resolve_in_order(&unique_refs, |reference, secret| {
         if let Some(actor) = &actor {
             crate::audit::record_with_actor(
                 &ctx.state_dir,
@@ -1623,7 +1624,8 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
             crate::audit::record(&ctx.state_dir, "secret.run", reference.as_str())?;
         }
         resolved.insert(reference.as_str().to_owned(), secret);
-    }
+        Ok(())
+    })?;
     // The command may run for hours: keep only the values it asked for.
     drop(providers);
     drop(lease_guard);
@@ -1722,13 +1724,14 @@ pub(crate) fn exec_with_secrets(ctx: &mut Context, params: &Params) -> Result<i3
 
     let mut providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
     let mut resolved = BTreeMap::new();
-    for reference in references {
-        let secret = providers.resolve_ref(reference)?;
+    let wanted: Vec<_> = references.into_iter().cloned().collect();
+    providers.resolve_in_order(&wanted, |reference, secret| {
         if let Some(agent) = &actor {
             crate::audit::record_with_actor(&ctx.state_dir, EXEC.name, reference.as_str(), agent)?;
         }
-        resolved.insert(reference, secret);
-    }
+        resolved.insert(reference.clone(), secret);
+        Ok(())
+    })?;
     let mut command = Command::new(program);
     command.args(args);
     for (var, reference) in &bindings {

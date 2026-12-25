@@ -5,12 +5,14 @@
 //! (exit 4). Stderr is classified into typed provider errors (unauthorized,
 //! not found, rate-limited) without ever leaking secret values.
 
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use secrecy::zeroize::Zeroize;
 
-use super::{Description, Provider, ProviderError, ProviderErrorKind};
+use super::{Description, Each, Provider, ProviderError, ProviderErrorKind};
 use crate::errors::MusterError;
 use crate::secrets::{Scheme, SecretRef, SecretValue};
 
@@ -22,6 +24,47 @@ pub struct CliSpec {
     pub args: fn(&SecretRef) -> Vec<String>,
     /// Turns the CLI's stdout (one trailing newline removed) into the value.
     pub extract: fn(&SecretRef, String) -> Result<String, ProviderError>,
+    /// Whether the vendor CLI tolerates other copies of itself running.
+    pub parallel: bool,
+}
+
+/// Most copies of one vendor CLI running at the same time.
+const MAX_PARALLEL: usize = 8;
+
+/// Most bytes of `op inject` template in one call: small enough for a pipe to
+/// take before the CLI reads it.
+const MAX_TEMPLATE: usize = 16 * 1024;
+
+/// How many of `references`, from the first on, `op inject` can answer in one
+/// call. Templates expand `$VAR` and unescape quotes, and `?attribute=otp`
+/// asks for a code that changes: only the plain documented characters go in.
+/// https://www.1password.dev/cli/secrets-template-syntax/
+fn injectable(references: &[SecretRef]) -> usize {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_. ".contains(c);
+    let mut bytes = 0;
+    references
+        .iter()
+        .take_while(|r| {
+            // The mark and the braces around each reference count too.
+            bytes += r.as_str().len() + 64;
+            r.scheme() == Scheme::Op
+                && bytes <= MAX_TEMPLATE
+                && r.segments()
+                    .iter()
+                    .all(|s| s.trim() == s && s.chars().all(plain))
+        })
+        .count()
+}
+
+/// Drop a single trailing newline common in CLI output.
+fn without_newline(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
 }
 
 fn plain(_: &SecretRef, stdout: String) -> Result<String, ProviderError> {
@@ -35,6 +78,7 @@ pub static OP: CliSpec = CliSpec {
     check_args: &["--version"],
     args: |r| vec!["read".into(), "--no-newline".into(), r.as_str().into()],
     extract: plain,
+    parallel: true,
 };
 
 pub static BWS: CliSpec = CliSpec {
@@ -52,6 +96,7 @@ pub static BWS: CliSpec = CliSpec {
         ]
     },
     extract: bws_field,
+    parallel: true,
 };
 
 /// `bws secret get -o json` prints the whole secret object; pick the field
@@ -158,6 +203,7 @@ pub static DOPPLER: CliSpec = CliSpec {
         ]
     },
     extract: plain,
+    parallel: true,
 };
 
 /// `infisical://<project-id>/<environment>/[<folder>/...]<NAME>`.
@@ -191,6 +237,10 @@ pub static INFISICAL: CliSpec = CliSpec {
         ]
     },
     extract: infisical_value,
+    // For a signed-in user every read rewrites a shared backup file in place,
+    // and offline reads are served from it (`WriteBackupSecrets`):
+    // https://github.com/Infisical/cli/blob/main/packages/util/secrets.go
+    parallel: false,
 };
 
 /// JSON preserves empty/multiline values. The CLI represents missing names
@@ -226,6 +276,8 @@ fn infisical_value(reference: &SecretRef, mut stdout: String) -> Result<String, 
     })
 }
 
+type SecretResult = Result<SecretValue, ProviderError>;
+
 pub struct Cli {
     spec: &'static CliSpec,
 }
@@ -247,22 +299,173 @@ impl Cli {
         })
     }
 
+    fn fetch(&self, reference: &SecretRef) -> SecretResult {
+        self.read(reference, self.start(&(self.spec.args)(reference), "")?)
+    }
+
+    fn read(&self, reference: &SecretRef, child: Child) -> SecretResult {
+        let stdout = self.finish(child)?;
+        Ok(SecretValue::new((self.spec.extract)(reference, stdout)?))
+    }
+
+    /// Fetch `references` with up to [`MAX_PARALLEL`] CLIs running and deliver
+    /// them in order. Ends early after a failure other than a missing secret
+    /// (session expired, throttled, no more processes). Returns how many were
+    /// delivered, or `None` when `each` asked to stop.
+    fn fetch_together(&self, references: &[SecretRef], each: &mut Each) -> Option<usize> {
+        let mut waiting = references.iter();
+        let mut running = VecDeque::new();
+        let mut start_more = true;
+        let mut delivered = 0;
+        let go_on = loop {
+            while start_more && running.len() < MAX_PARALLEL {
+                let Some(reference) = waiting.next() else {
+                    break;
+                };
+                match self.start(&(self.spec.args)(reference), "") {
+                    Ok(child) => running.push_back((reference, child)),
+                    Err(_) => start_more = false,
+                }
+            }
+            let Some((reference, child)) = running.pop_front() else {
+                break true;
+            };
+            let result = self.read(reference, child);
+            if matches!(&result, Err(e) if e.kind != ProviderErrorKind::NotFound) {
+                break true;
+            }
+            delivered += 1;
+            if !each(reference, result.map_err(MusterError::from)) {
+                break false;
+            }
+        };
+        // Let the others end by themselves, with someone reading: closing their
+        // output would kill a CLI in the middle of its own work.
+        for (_, child) in running {
+            if let Ok(mut output) = child.wait_with_output() {
+                output.stdout.zeroize();
+                output.stderr.zeroize();
+            }
+        }
+        go_on.then_some(delivered)
+    }
+
+    /// The values of `references` from one `op inject` call. It fills a template
+    /// read from standard input, writes each value "exactly as it's stored" and
+    /// fails as a whole when one reference does. The template is
+    /// `mark {{ reference }} mark ... mark`: no value can contain a mark made
+    /// after it was stored. An answer that is not certain is an error.
+    /// https://www.1password.dev/cli/reference/commands/inject/
+    fn inject(&self, references: &[SecretRef]) -> Result<Vec<SecretValue>, ProviderErrorKind> {
+        let unusable = ProviderErrorKind::Unavailable;
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).map_err(|_| unusable)?;
+        let mark: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let mut template = mark.clone();
+        for reference in references {
+            template.push_str(&format!("{{{{ {reference} }}}}{mark}"));
+        }
+        let mut stdout = self
+            .start(&["inject".into()], &template)
+            .and_then(|child| self.finish(child))
+            .map_err(|e| e.kind)?;
+        let parts: Vec<_> = stdout.split(mark.as_str()).collect();
+        let values = match parts.as_slice() {
+            ["", values @ .., ""] if values.len() == references.len() => {
+                let pairs = references.iter().zip(values);
+                pairs
+                    .map(|(reference, value)| {
+                        // A tag left as it was, or bytes that are not text.
+                        let uncertain = value.is_empty()
+                            || value.contains(reference.as_str())
+                            || value.contains('\u{FFFD}');
+                        let text = || SecretValue::new(without_newline((*value).to_owned()));
+                        (!uncertain).then(text)
+                    })
+                    .collect()
+            }
+            _ => None,
+        };
+        stdout.zeroize();
+        values.ok_or(unusable)
+    }
+
+    /// Deliver `references` in order once a call has succeeded, with as few
+    /// calls as possible. Returns like [`Cli::fetch_together`].
+    fn fetch_rest(&self, references: &[SecretRef], each: &mut Each) -> Option<usize> {
+        let mut done = 0;
+        while done < references.len() {
+            let rest = &references[done..];
+            let mut count = injectable(rest);
+            if count > 1 {
+                match self.inject(&rest[..count]) {
+                    Ok(values) => {
+                        let mut pairs = rest.iter().zip(values);
+                        if !pairs.all(|(reference, value)| each(reference, Ok(value))) {
+                            return None;
+                        }
+                        done += count;
+                        continue;
+                    }
+                    // More calls at once would only make these worse.
+                    Err(ProviderErrorKind::Unauthorized | ProviderErrorKind::RateLimited) => break,
+                    Err(_) => {}
+                }
+            } else {
+                // Up to where the next template begins.
+                count = (1..rest.len())
+                    .find(|i| injectable(&rest[*i..]) > 1)
+                    .unwrap_or(rest.len());
+            }
+            let delivered = self.fetch_together(&rest[..count], each)?;
+            done += delivered;
+            if delivered < count {
+                break;
+            }
+        }
+        Some(done)
+    }
+
     fn run(&self, args: &[String]) -> Result<String, ProviderError> {
+        self.finish(self.start(args, "")?)
+    }
+
+    fn start(&self, args: &[String], input: &str) -> Result<Child, ProviderError> {
         let exe = self.which()?;
-        let mut output = Command::new(&exe)
+        let mut child = Command::new(&exe)
             .args(args)
-            .stdin(Stdio::null())
-            .output()
+            .stdin(if input.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 ProviderError::new(
                     ProviderErrorKind::Unavailable,
                     format!("cannot run {}: {e}", exe.display()),
                 )
             })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // A CLI that ended early says why in its exit code and output.
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        Ok(child)
+    }
+
+    fn finish(&self, child: Child) -> Result<String, ProviderError> {
+        let mut output = child.wait_with_output().map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Unavailable,
+                format!("cannot run {}: {e}", self.spec.binary),
+            )
+        })?;
         if output.status.success() {
             output.stderr.zeroize();
             let text = String::from_utf8(std::mem::take(&mut output.stdout));
-            let mut text = text.map_err(|e| {
+            let text = text.map_err(|e| {
                 let mut bytes = e.into_bytes();
                 bytes.zeroize();
                 ProviderError::new(
@@ -270,14 +473,7 @@ impl Cli {
                     format!("{} returned a value that is not UTF-8", self.spec.binary),
                 )
             })?;
-            // Drop a single trailing newline common in CLI output.
-            if text.ends_with('\n') {
-                text.pop();
-                if text.ends_with('\r') {
-                    text.pop();
-                }
-            }
-            return Ok(text);
+            return Ok(without_newline(text));
         }
 
         output.stdout.zeroize();
@@ -365,9 +561,33 @@ impl Provider for Cli {
     }
 
     fn resolve(&mut self, reference: &SecretRef) -> Result<SecretValue, MusterError> {
-        let args = (self.spec.args)(reference);
-        let stdout = self.run(&args)?;
-        Ok(SecretValue::new((self.spec.extract)(reference, stdout)?))
+        Ok(self.fetch(reference)?)
+    }
+
+    /// One call at a time until one succeeds: the first may ask the user to
+    /// unlock the vendor's app, and only after that do the others reuse the
+    /// session instead of each opening a prompt of its own. The rest then go
+    /// in one call or run together. An access or availability error is reported
+    /// only from a call for that one reference with nothing running beside it.
+    fn resolve_each(&mut self, references: &[SecretRef], each: &mut Each) -> bool {
+        let mut tried_rest = !self.spec.parallel;
+        let mut next = 0;
+        while let Some(reference) = references.get(next) {
+            let result = self.fetch(reference);
+            let ok = result.is_ok();
+            next += 1;
+            if !each(reference, result.map_err(MusterError::from)) {
+                return false;
+            }
+            if ok && !tried_rest {
+                tried_rest = true;
+                match self.fetch_rest(&references[next..], each) {
+                    Some(delivered) => next += delivered,
+                    None => return false,
+                }
+            }
+        }
+        true
     }
 }
 

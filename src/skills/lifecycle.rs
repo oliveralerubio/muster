@@ -130,6 +130,12 @@ pub fn remotes(manifest: &Manifest) -> Vec<SkillRemote> {
         .unwrap_or_default()
 }
 
+/// Sources fetched at once. A fetch waits for the network, so the number of
+/// cores does not matter. Sources often share one host, and OpenSSH starts to
+/// refuse connections at 10 pending logins (`MaxStartups`): stay below that.
+#[cfg(feature = "native")]
+const MAX_PARALLEL_FETCHES: usize = 8;
+
 /// Fetch each source at most once.
 pub struct Sources<'a> {
     remotes: Vec<SkillRemote>,
@@ -174,8 +180,7 @@ impl<'a> Sources<'a> {
     }
 
     /// Pre-fetch a batch of origins in parallel (deduplicated by repository URL
-    /// and git ref so concurrent threads never race on the same shallow checkout
-    /// directory, and multiple origins pointing to the same repo fetch only once).
+    /// and git ref, so multiple origins pointing to the same repo fetch only once).
     pub fn prefetch_parallel(&mut self, origins: &[&str], fetcher: &(dyn UpstreamFetcher + Sync)) {
         let mut by_key: BTreeMap<(String, Option<String>), (SkillRemote, Vec<String>)> =
             BTreeMap::new();
@@ -197,41 +202,33 @@ impl<'a> Sources<'a> {
         }
         #[cfg(feature = "native")]
         let results: Vec<(Vec<String>, Result<Checkout, String>)> = {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(1)
-                .min(work.len());
-            if workers <= 1 || work.len() <= 1 {
-                work.into_iter()
-                    .map(|(remote, names)| {
-                        (names, fetcher.fetch(&remote).map_err(|e| e.to_string()))
-                    })
-                    .collect()
-            } else {
-                let chunk_size = work.len().div_ceil(workers);
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = work
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            s.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|(remote, names)| {
-                                        (
-                                            names.clone(),
-                                            fetcher.fetch(remote).map_err(|e| e.to_string()),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..MAX_PARALLEL_FETCHES.min(work.len()))
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut done = Vec::new();
+                            while let Some((remote, names)) =
+                                work.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                match fetcher.fetch(remote) {
+                                    // Git could not start: too many open files or
+                                    // processes. `checkout` tries again, alone.
+                                    Err(MusterError::Unavailable(_)) => {}
+                                    fetched => done
+                                        .push((names.clone(), fetched.map_err(|e| e.to_string()))),
+                                }
+                            }
+                            done
                         })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().expect("skill fetch worker panicked"))
-                        .collect()
-                })
-            }
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().expect("skill fetch worker panicked"))
+                    .collect()
+            })
         };
         #[cfg(not(feature = "native"))]
         let results: Vec<(Vec<String>, Result<Checkout, String>)> = work
@@ -252,12 +249,17 @@ impl<'a> Sources<'a> {
             .remote(origin)
             .cloned()
             .ok_or_else(|| format!("source '{origin}' is no longer declared in muster.toml"))?;
-        let fetcher = self.fetcher;
-        let fetched = self
-            .fetched
-            .entry(origin.to_string())
-            .or_insert_with(|| fetcher.fetch(&remote).map_err(|e| e.to_string()));
-        fetched.clone().map(|c| (remote, c))
+        if !self.fetched.contains_key(origin) {
+            let fetched = self.fetcher.fetch(&remote).map_err(|e| e.to_string());
+            // Origins with the same URL and ref share the checkout directory:
+            // a second fetch could change the files under the first one.
+            for same in &self.remotes {
+                if same.url == remote.url && same.git_ref == remote.git_ref {
+                    self.fetched.insert(same.name.clone(), fetched.clone());
+                }
+            }
+        }
+        self.fetched[origin].clone().map(|c| (remote, c))
     }
 }
 
@@ -1063,5 +1065,32 @@ mod tests {
         );
         // Subsequent checkouts hit the cache and do not re-fetch.
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+    }
+
+    /// Too many open files or processes for parallel fetches: one at a time
+    /// still works, so the source is not reported as unreachable.
+    #[test]
+    fn a_fetch_that_could_not_start_in_parallel_is_tried_again_alone() {
+        struct OnlyOn(std::thread::ThreadId);
+        impl UpstreamFetcher for OnlyOn {
+            fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
+                if std::thread::current().id() != self.0 {
+                    return Err(MusterError::Unavailable("cannot run git".into()));
+                }
+                Ok(Checkout {
+                    dir: PathBuf::from("/tmp/fake"),
+                    commit: remote.name.clone(),
+                })
+            }
+        }
+        let text = "version = 1\n[agents.skills]\nsource = \"skills\"\n\
+            [[agents.skills.remote]]\nname = \"a\"\nurl = \"https://example.com/a\"\n\
+            [[agents.skills.remote]]\nname = \"b\"\nurl = \"https://example.com/b\"\n";
+        let manifest = Manifest::parse(text, "muster.toml").unwrap();
+        let fetcher = OnlyOn(std::thread::current().id());
+        let mut sources = Sources::new(&manifest, &fetcher);
+        sources.prefetch_parallel(&["a", "b"], &fetcher);
+        assert_eq!(sources.checkout("a").unwrap().1.commit, "a");
+        assert_eq!(sources.checkout("b").unwrap().1.commit, "b");
     }
 }

@@ -151,6 +151,15 @@ pub fn render(envelope: &Envelope, format: Format, quiet: bool) {
                             item["excerpt"].as_str().unwrap_or_default()
                         );
                     }
+                    // `--limit` never cuts the list silently.
+                    let total = envelope.result["total"].as_u64().unwrap_or_default();
+                    let hidden = total.saturating_sub(matches.len() as u64);
+                    if hidden > 0 {
+                        let _ = writeln!(
+                            stdout,
+                            "{hidden} more matches hidden; run it without --limit to list them all."
+                        );
+                    }
                 }
             } else if envelope.command == "skill.add"
                 && envelope.result["skills"].as_array().is_some_and(|skills| {

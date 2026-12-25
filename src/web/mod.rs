@@ -19,12 +19,18 @@
 //!   the same slot from stdin via `--value-stdin`) and the normal `secret.add` /
 //!   `secret.rotate` handler runs; it never reaches ordinary parameters, the
 //!   `cli` footer, responses or history.
+//! - Two threads answer. The loop checks every request, reads its body and
+//!   answers what is quick and only reads (assets, sign-in and `QUICK`).
+//!   Everything else runs on one worker, one command at a time and in the order
+//!   it came (`Queue`), so a slow command never holds up a quick read. A request
+//!   sent behind an unanswered one of its own connection waits its turn there
+//!   too, whatever it is: the loop never writes behind another reply.
 
+use std::collections::{HashSet, VecDeque};
 use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
@@ -42,6 +48,12 @@ const STYLE_CSS: &str = include_str!("assets/style.css");
 const APP_JS: &str = include_str!("assets/app.js");
 
 const COOKIE: &str = "muster_session";
+/// `<page>/<number>`: which view load of which open page asks. A page that
+/// sends a higher number has given up what its earlier loads asked for.
+const LOAD_HEADER: &str = "X-Muster-Load";
+/// Open pages remembered, and the longest name one may have.
+const MAX_PAGES: usize = 64;
+const MAX_PAGE_NAME: usize = 32;
 const MAX_BODY: u64 = 64 * 1024;
 /// `POST /api/skills/file` carries a whole file (up to 256 KB, JSON-escaped).
 const MAX_FILE_BODY: u64 = 600 * 1024;
@@ -224,6 +236,39 @@ const ROUTES: &[Route] = &[
         ..post("disable", "disable")
     },
 ];
+/// The reads answered while a command runs. Each one was checked: it is quick
+/// (`history` grows with its log), changes no file, asks no secret manager,
+/// waits for no lock, and the guard does not verify the fleet state for it.
+/// Every other route waits its turn on the worker.
+const QUICK: &[&str] = &[
+    "agents",
+    "machines",
+    "members",
+    "groups",
+    "profiles",
+    "profile",
+    "mcp-servers",
+    "schedule",
+    "history",
+    "proposals",
+    "connections",
+    "connection/providers",
+    "skills/files",
+    "skills/file",
+];
+
+/// Reads, and apart from them changes, that may wait for the worker. A read past
+/// that is refused; a change never is: the loop itself waits. One browser holds
+/// about six requests open, so it cannot get there.
+const MAX_WAITING: usize = 64;
+/// Largest result kept for equal reads that wait: with the limit above, all the
+/// ones kept at once take less than 64 MB.
+const MAX_SHARED: usize = 2 * 1024 * 1024;
+/// Stack of the threads that run commands: what the main thread of a CLI run gets.
+const STACK: usize = 8 * 1024 * 1024;
+/// How long the end of the panel waits for the last replies to be read.
+const LAST_REPLIES: Duration = Duration::from_secs(2);
+
 /// Reference schemes the panel may reveal. `env://` is excluded: it would read
 /// the panel process's own environment.
 const REVEAL_SCHEMES: &[&str] = &["native", "op", "bws", "doppler", "infisical"];
@@ -277,34 +322,76 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
         open_browser(&url);
     }
 
+    #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+    muster_alloc::return_freed_memory_at_once();
     let server = Arc::new(server);
-    let stop = Arc::new(AtomicBool::new(false));
+    let queue = Arc::new(Queue::default());
     if std::io::stdin().is_terminal() {
-        // Ctrl-D ends the session like Ctrl-C does.
-        let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
+        // Ctrl-D ends the session like Ctrl-C does, once the running command ends.
+        let end = End(Arc::clone(&server), Arc::clone(&queue));
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            stop.store(true, Ordering::SeqCst);
-            server.unblock();
+            drop(end);
         });
     }
 
-    let mut ui = Ui {
+    let api = Arc::new(Api {
         config_dir: ctx.config_dir.clone(),
         state_dir: ctx.state_dir.clone(),
+        attempts: Arc::default(),
+    });
+    let mut ui = Ui {
         port,
         token: Some(token),
         sessions: load_sessions(&ctx.state_dir),
-        attempts: Arc::default(),
+        api: Arc::clone(&api),
+        queue: Arc::clone(&queue),
     };
-    while !stop.load(Ordering::SeqCst) {
-        match server.recv() {
-            Ok(request) => ui.handle(request),
-            Err(_) => break,
+    start("commands", &server, &queue, move |_, queue| {
+        queue.work(&api);
+    })?;
+    start("requests", &server, &queue, move |server, queue| {
+        while let (Ok(request), false) = (server.recv(), queue.stopped()) {
+            ui.handle(request);
         }
-    }
+    })?;
+    let ended = queue.wait_until_over();
+    // The clients still waiting see the panel go away when the process ends.
+    // Dropped here, each request would get an empty reply, which a view shows as
+    // no data, and a client that does not read could hold up the end.
+    std::mem::forget((server, queue));
     let _ = std::fs::remove_file(ctx.state_dir.join(INSTANCE_FILE));
-    Ok(Value::Null)
+    ended.map(|()| Value::Null)
+}
+
+/// Ends the panel when dropped: a thread of it finished, or the user is done.
+struct End(Arc<tiny_http::Server>, Arc<Queue>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.1.stop();
+        self.0.unblock();
+    }
+}
+
+/// Run `body` on a thread of its own; the panel ends when it does.
+fn start(
+    name: &str,
+    server: &Arc<tiny_http::Server>,
+    queue: &Arc<Queue>,
+    body: impl FnOnce(&tiny_http::Server, &Queue) + Send + 'static,
+) -> Result<(), MusterError> {
+    let end = End(Arc::clone(server), Arc::clone(queue));
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let run = std::panic::AssertUnwindSafe(|| body(&end.0, &end.1));
+            let panicked = std::panic::catch_unwind(run).is_err();
+            end.1.finished(panicked);
+        })
+        .map(|_| ())
+        .map_err(|e| MusterError::Operational(format!("cannot start a thread: {e}")))
 }
 
 /// Print the login line (`url` alone as text, standard envelope as JSON).
@@ -405,13 +492,20 @@ fn load_sessions(state_dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// What only the loop touches: who may ask, and where the request goes.
 struct Ui {
-    config_dir: PathBuf,
-    state_dir: PathBuf,
     port: u16,
     /// The one-time login token; `None` once used.
     token: Option<String>,
     sessions: Vec<String>,
+    api: Arc<Api>,
+    queue: Arc<Queue>,
+}
+
+/// Runs commands, for the loop and for the worker.
+struct Api {
+    config_dir: PathBuf,
+    state_dir: PathBuf,
     /// OAuth connection attempts started from the panel, by attempt id:
     /// `{"state": "pending"}` until the browser comes back, then the outcome.
     attempts: Arc<Mutex<Vec<(String, Value)>>>,
@@ -424,7 +518,6 @@ struct Reply {
     status: u16,
     content_type: &'static str,
     body: String,
-    cookie: Option<String>,
 }
 
 impl Reply {
@@ -437,7 +530,6 @@ impl Reply {
             status,
             content_type,
             body: body.into(),
-            cookie: None,
         }
     }
 
@@ -446,44 +538,362 @@ impl Reply {
     }
 }
 
-impl Ui {
-    fn handle(&mut self, mut request: Request) {
-        let reply = self.reply(&mut request);
-        let mut response = Response::from_string(reply.body)
-            .with_status_code(reply.status)
-            .with_header(header("Content-Type", reply.content_type))
-            .with_header(header("Cache-Control", "no-store"))
-            .with_header(header("X-Content-Type-Options", "nosniff"))
-            .with_header(header("X-Frame-Options", "DENY"))
-            .with_header(header("Referrer-Policy", "no-referrer"))
-            .with_header(header(
-                "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data:; connect-src 'self'; \
-                 frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-            ));
-        if let Some(cookie) = reply.cookie {
-            response = response.with_header(header("Set-Cookie", &cookie));
+/// What a checked request asks for.
+enum Work {
+    /// Nothing more: the reply is known.
+    Reply(Reply),
+    Onboarding,
+    Attempt(Map<String, Value>),
+    Command(Call),
+    Reveal(Map<String, Value>),
+    Connect(Map<String, Value>),
+    /// The result of an equal read that ran while this one waited.
+    Shared(Arc<Reply>),
+    /// Not looked into yet: it waits behind an unanswered request of its own
+    /// connection, and nothing it needs is read or kept before its turn.
+    Later,
+}
+
+impl From<Reply> for Work {
+    fn from(reply: Reply) -> Self {
+        Self::Reply(reply)
+    }
+}
+
+struct Call {
+    route: &'static Route,
+    params: Vec<(String, Value)>,
+    flags: Flags,
+    secret: Option<SecretValue>,
+}
+
+impl Work {
+    /// Whether the loop may answer it while a command runs.
+    fn is_quick(&self) -> bool {
+        match self {
+            Self::Reply(_) | Self::Onboarding | Self::Attempt(_) => true,
+            Self::Command(call) => !call.route.post && QUICK.contains(&call.route.path),
+            Self::Reveal(_) | Self::Connect(_) | Self::Shared(_) | Self::Later => false,
         }
-        let _ = request.respond(response);
     }
 
-    fn reply(&mut self, request: &mut Request) -> Reply {
-        if !self.host_allowed(request) {
-            return Reply::error(403, "unexpected Host header");
+    /// Whether one run answers both: the same GET with the same parameters.
+    fn is_same_read(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Command(a), Self::Command(b))
+            if !a.route.post && !b.route.post
+                && a.route.path == b.route.path && a.params == b.params && a.flags == b.flags)
+    }
+}
+
+/// A request, what it asks for and the session cookie its reply sets.
+struct Job {
+    work: Work,
+    request: Request,
+    cookie: Option<String>,
+    /// An equal read started while this one waited: its result will do.
+    same_runs: bool,
+}
+
+impl Job {
+    fn client(&self) -> Client {
+        client(&self.request)
+    }
+
+    /// Whether it may change something.
+    fn is_change(&self) -> bool {
+        *self.request.method() == Method::Post
+    }
+}
+
+/// The connection a request came on. Replies leave it in the order of its
+/// requests: writing one waits until every earlier one is written.
+type Client = Option<SocketAddr>;
+
+fn client(request: &Request) -> Client {
+    request.remote_addr().copied()
+}
+
+/// What waits for the worker: first in, first out.
+#[derive(Default)]
+struct Queue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct QueueState {
+    jobs: VecDeque<Job>,
+    /// A command runs now.
+    running: bool,
+    /// Whose reply the worker computes or writes now.
+    answering: Vec<Client>,
+    /// The open pages and the newest view load each has asked for, the page that
+    /// asked last at the end.
+    pages: VecDeque<(String, u64)>,
+    stopped: bool,
+    /// Threads of the panel that ended, and whether one panicked.
+    ended: usize,
+    panicked: bool,
+}
+
+impl QueueState {
+    /// Whether an earlier request of `client` waits for the worker's answer.
+    fn owes(&self, client: Client) -> bool {
+        self.answering.contains(&client) || self.jobs.iter().any(|j| j.client() == client)
+    }
+}
+
+impl Queue {
+    fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(&self, state: MutexGuard<'a, QueueState>) -> MutexGuard<'a, QueueState> {
+        self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether an earlier request of `client` is not answered yet. Only the loop
+    /// adds work, so on the loop a `false` stays true until it does.
+    fn owes(&self, client: Client) -> bool {
+        self.lock().owes(client)
+    }
+
+    /// Nothing runs and nothing waits; stays true like [`Queue::owes`].
+    fn idle(&self) -> bool {
+        let state = self.lock();
+        state.answering.is_empty() && state.jobs.is_empty()
+    }
+
+    fn stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
+    /// Add `job` at the end, or give it back when the loop can answer it now.
+    ///
+    /// When too many wait, a read is refused. A change makes the loop wait, and
+    /// so does a read behind an unanswered request of its own connection, where
+    /// the refusal could not leave either.
+    fn push(&self, mut job: Job) -> Option<Job> {
+        let mut state = self.lock();
+        loop {
+            let behind = state.owes(job.client());
+            if job.work.is_quick() && !behind {
+                return Some(job);
+            }
+            let alike = |j: &&Job| j.is_change() == job.is_change();
+            if state.stopped || state.jobs.iter().filter(alike).count() < MAX_WAITING {
+                break;
+            }
+            if job.is_change() || behind {
+                state = self.wait(state);
+            } else {
+                job.work = Reply::error(503, "too many requests are waiting; try again").into();
+            }
         }
-        let (path, query) = split_url(request.url());
-        let method = request.method().clone();
+        state.jobs.push_back(job);
+        self.changed.notify_all();
+        None
+    }
+
+    /// The next job, once there is one; `None` after [`Queue::stop`].
+    fn next(&self) -> Option<Job> {
+        let mut state = self.lock();
+        loop {
+            if state.stopped {
+                return None;
+            }
+            if let Some(job) = state.jobs.pop_front() {
+                // Not past a change: a read behind one must show it.
+                let reads = state.jobs.iter_mut().take_while(|j| !j.is_change());
+                for read in reads.filter(|read| read.work.is_same_read(&job.work)) {
+                    read.same_runs = true;
+                }
+                state.running = !matches!(job.work, Work::Later);
+                state.answering = vec![job.client()];
+                self.changed.notify_all();
+                return Some(job);
+            }
+            state = self.wait(state);
+        }
+    }
+
+    /// Run the jobs one after another until [`Queue::stop`].
+    fn work(&self, api: &Api) {
+        while let Some(mut job) = self.next() {
+            if matches!(job.work, Work::Later) {
+                // A client may never send its body: nothing runs meanwhile, and
+                // the end of the panel does not wait for it.
+                job.work = api.route(&mut job.request);
+                let mut state = self.lock();
+                state.running = !state.stopped;
+                if state.stopped {
+                    std::mem::forget(job);
+                    return;
+                }
+            }
+            let reply = match job.work {
+                Work::Shared(reply) => reply,
+                work => Arc::new(api.run(work, false)),
+            };
+            self.ran(&reply);
+            respond(job.request, &reply, job.cookie.as_deref());
+            self.lock().answering.clear();
+        }
+    }
+
+    /// The command that ran gave `reply`. The equal reads that waited when it
+    /// started get it too, each in its turn.
+    fn ran(&self, reply: &Arc<Reply>) {
+        let mut state = self.lock();
+        state.running = false;
+        for job in &mut state.jobs {
+            if std::mem::take(&mut job.same_runs) && reply.body.len() <= MAX_SHARED {
+                job.work = Work::Shared(Arc::clone(reply));
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// `page` asks for its view load `number`. Whether it has gone past that load
+    /// already: nobody would see the answer. Otherwise the reads it still waits
+    /// for from earlier loads are given up, except one behind another request of
+    /// its connection: its reply would have to wait. Never a change.
+    fn gone_past(&self, page: &str, number: u64) -> bool {
+        let mut state = self.lock();
+        let known = state.pages.iter().position(|(p, _)| p == page);
+        let newest = known
+            .and_then(|i| state.pages.remove(i))
+            .map_or(number, |(_, seen)| seen.max(number));
+        state.pages.push_back((page.to_owned(), newest));
+        if state.pages.len() > MAX_PAGES {
+            state.pages.pop_front();
+        }
+        if number < newest {
+            return true;
+        }
+        let mut owed: HashSet<Client> = state.answering.iter().copied().collect();
+        let (gone, kept): (Vec<Job>, _) =
+            std::mem::take(&mut state.jobs)
+                .into_iter()
+                .partition(|job| {
+                    let old = view_load(&job.request).is_some_and(|(p, n)| p == page && n < number);
+                    owed.insert(job.client()) && old && !job.is_change()
+                });
+        state.jobs = kept.into();
+        drop(state);
+        self.changed.notify_all();
+        for job in gone {
+            respond(job.request, &given_up(), job.cookie.as_deref());
+        }
+        false
+    }
+
+    /// Start nothing more.
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.changed.notify_all();
+    }
+
+    /// A thread of the panel ended.
+    fn finished(&self, panicked: bool) {
+        let mut state = self.lock();
+        state.ended += 1;
+        state.panicked |= panicked;
+        self.changed.notify_all();
+    }
+
+    /// Wait for [`Queue::stop`] and then for the running command, however long it
+    /// takes, but not for ever for a client that does not read its reply.
+    fn wait_until_over(&self) -> Result<(), MusterError> {
+        let mut state = self.lock();
+        while !state.stopped || (state.running && !state.panicked) {
+            state = self.wait(state);
+        }
+        let writing = |state: &mut QueueState| state.ended < 2;
+        let (state, _) = (self.changed)
+            .wait_timeout_while(state, LAST_REPLIES, writing)
+            .unwrap_or_else(|e| e.into_inner());
+        if state.panicked {
+            return Err(MusterError::Operational("the panel crashed".into()));
+        }
+        Ok(())
+    }
+}
+
+/// The page and view load a GET names in [`LOAD_HEADER`].
+fn view_load(request: &Request) -> Option<(&str, u64)> {
+    let mut headers = request.headers().iter();
+    let header = headers.find(|h| h.field.equiv(LOAD_HEADER))?;
+    let (page, number) = header.value.as_str().split_once('/')?;
+    if *request.method() != Method::Get || page.len() > MAX_PAGE_NAME {
+        return None;
+    }
+    Some((page, number.parse().ok()?))
+}
+
+/// The reply to a read that its page no longer waits for.
+fn given_up() -> Reply {
+    Reply::error(409, "the page has moved on to another view")
+}
+
+fn respond(request: Request, reply: &Reply, cookie: Option<&str>) {
+    let mut response = Response::from_string(reply.body.as_str())
+        .with_status_code(reply.status)
+        .with_header(header("Content-Type", reply.content_type))
+        .with_header(header("Cache-Control", "no-store"))
+        .with_header(header("X-Content-Type-Options", "nosniff"))
+        .with_header(header("X-Frame-Options", "DENY"))
+        .with_header(header("Referrer-Policy", "no-referrer"))
+        .with_header(header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; connect-src 'self'; \
+             frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ));
+    if let Some(cookie) = cookie {
+        response = response.with_header(header("Set-Cookie", cookie));
+    }
+    let _ = request.respond(response);
+}
+
+impl Ui {
+    fn handle(&mut self, mut request: Request) {
+        let (refusal, cookie) = self.admit(&request);
+        let work = match refusal {
+            Some(refusal) => refusal.into(),
+            None if self.queue.owes(client(&request)) => Work::Later,
+            None => self.api.route(&mut request),
+        };
+        let job = Job {
+            work,
+            request,
+            cookie,
+            same_runs: false,
+        };
+        if let Some(job) = self.queue.push(job) {
+            let reply = self.api.run(job.work, !self.queue.idle());
+            respond(job.request, &reply, job.cookie.as_deref());
+        }
+    }
+
+    /// The refusal of a request that may not ask, and the session cookie to set
+    /// when this one signed in.
+    fn admit(&mut self, request: &Request) -> (Option<Reply>, Option<String>) {
+        let refuse = |status, message: &str| (Some(Reply::error(status, message)), None);
+        if !self.host_allowed(request) {
+            return refuse(403, "unexpected Host header");
+        }
         let mut cookie = None;
         if !self.has_session(request) {
+            let (_, query) = split_url(request.url());
             let presented = query.iter().find(|(k, _)| k == "token").map(|(_, v)| v);
-            let valid =
-                method == Method::Get && presented.is_some_and(|given| self.take_token(given));
+            let valid = *request.method() == Method::Get
+                && presented.is_some_and(|given| self.take_token(given));
             if !valid {
-                return Reply::error(401, "unauthorized: open the URL printed by `muster ui`");
+                return refuse(401, "unauthorized: open the URL printed by `muster ui`");
             }
             let session = match random_hex() {
                 Ok(session) => session,
-                Err(e) => return Reply::error(500, &e.to_string()),
+                Err(e) => return refuse(500, &e.to_string()),
             };
             cookie = Some(format!(
                 "{COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_MAX_AGE}"
@@ -491,19 +901,18 @@ impl Ui {
             self.sessions.push(session);
             self.persist_sessions();
         }
-        let mut reply = self.route(request, &method, &path, &query);
-        reply.cookie = cookie;
-        reply
+        let late =
+            view_load(request).is_some_and(|(page, number)| self.queue.gone_past(page, number));
+        (late.then(given_up), cookie)
     }
+}
 
-    fn route(
-        &mut self,
-        request: &mut Request,
-        method: &Method,
-        path: &str,
-        query: &[(String, String)],
-    ) -> Reply {
-        match (method, path) {
+impl Api {
+    /// What an admitted request asks for; reads its body.
+    fn route(&self, request: &mut Request) -> Work {
+        let (path, query) = split_url(request.url());
+        let method = request.method().clone();
+        let reply = match (&method, path.as_str()) {
             (Method::Get, "/") | (Method::Get, "/index.html") => {
                 Reply::new(200, "text/html; charset=utf-8", INDEX_HTML)
             }
@@ -518,42 +927,43 @@ impl Ui {
                             .filter(|(k, _)| k != "token")
                             .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
                             .collect();
-                        self.api(&name, false, body)
+                        return self.work(&name, false, body);
                     }
-                    Method::Post => match read_json(
-                        request,
-                        if name == "skills/file" {
+                    Method::Post => {
+                        let max = if name == "skills/file" {
                             MAX_FILE_BODY
                         } else {
                             MAX_BODY
-                        },
-                    ) {
-                        Ok(body) => self.api(&name, true, body),
-                        Err(reply) => reply,
-                    },
+                        };
+                        match read_json(request, max) {
+                            Ok(body) => return self.work(&name, true, body),
+                            Err(reply) => reply,
+                        }
+                    }
                     _ => Reply::error(405, "method not allowed"),
                 }
             }
             _ => Reply::error(404, "not found"),
-        }
+        };
+        reply.into()
     }
 
-    fn api(&mut self, name: &str, post: bool, body: Map<String, Value>) -> Reply {
+    fn work(&self, name: &str, post: bool, body: Map<String, Value>) -> Work {
         if name == "onboarding" {
             return if !post {
-                self.onboarding()
+                Work::Onboarding
             } else {
-                Reply::error(405, "wrong method for /api/onboarding")
+                Reply::error(405, "wrong method for /api/onboarding").into()
             };
         }
         if name == "secret/reveal" && post {
-            return self.reveal(body);
+            return Work::Reveal(body);
         }
         if name == "connection/connect" && post {
-            return self.connect(body);
+            return Work::Connect(body);
         }
         if name == "connection/attempt" && !post {
-            return self.attempt(&body);
+            return Work::Attempt(body);
         }
         let Some(route) = ROUTES.iter().find(|r| r.path == name && r.post == post) else {
             let other = ROUTES.iter().any(|r| r.path == name);
@@ -561,24 +971,51 @@ impl Ui {
                 Reply::error(405, &format!("wrong method for /api/{name}"))
             } else {
                 Reply::error(404, &format!("unknown API route /api/{name}"))
-            };
+            }
+            .into();
         };
         let spec = registry::find(route.command).expect("routes map to registered commands");
         let mut body = body;
         let secret = match take_secret_input(spec, &mut body) {
             Ok(secret) => secret,
-            Err(reply) => return reply,
+            Err(reply) => return reply.into(),
         };
         let (mut params, flags) = match parse_params(spec, route.hidden, body) {
             Ok(parsed) => parsed,
-            Err(e) => return self.failure(spec, &cli_line(spec, &[], Flags::default()), e),
+            Err(e) => {
+                let cli = cli_line(spec, &[], Flags::default());
+                return self.failure(spec, &cli, e).into();
+            }
         };
         if secret.is_some() {
             // The footer shows the CLI equivalent, which reads the value on stdin.
             params.push(("value-stdin".into(), Value::Bool(true)));
         }
-        let hint = route.cli_hint;
-        self.execute_as(spec, &params, flags, secret, hint)
+        Work::Command(Call {
+            route,
+            params,
+            flags,
+            secret,
+        })
+    }
+
+    /// `beside`: the worker may be running another command meanwhile.
+    fn run(&self, work: Work, beside: bool) -> Reply {
+        match work {
+            Work::Reply(reply) => reply,
+            Work::Onboarding => self.onboarding(),
+            Work::Attempt(body) => self.attempt(&body),
+            Work::Command(call) => self.call(call, beside),
+            Work::Reveal(body) => self.reveal(body),
+            Work::Connect(body) => self.connect(body),
+            Work::Shared(_) | Work::Later => unreachable!("looked into before it runs"),
+        }
+    }
+
+    fn call(&self, call: Call, beside: bool) -> Reply {
+        let spec = registry::find(call.route.command).expect("routes map to registered commands");
+        let hint = call.route.cli_hint;
+        self.execute_as(spec, &call.params, call.flags, call.secret, hint, beside)
     }
 
     /// Run a command exactly like the CLI does (`cli::execute`, never prompting:
@@ -589,7 +1026,7 @@ impl Ui {
         params: &[(String, Value)],
         flags: Flags,
     ) -> Reply {
-        self.execute_as(spec, params, flags, None, None)
+        self.execute_as(spec, params, flags, None, None, false)
     }
 
     fn execute_as(
@@ -599,6 +1036,7 @@ impl Ui {
         flags: Flags,
         secret: Option<SecretValue>,
         cli_hint: Option<&str>,
+        beside: bool,
     ) -> Reply {
         let cli = cli_hint.map_or_else(|| cli_line(spec, params, flags), str::to_owned);
         let mut typed = Params::default();
@@ -618,7 +1056,11 @@ impl Ui {
             audit_actor: None,
             web_approval: flags.confirm,
         };
-        let (envelope, code) = crate::cli::execute(spec, globals, &typed, false);
+        let (envelope, code) = if beside {
+            crate::dispatch::execute_beside(spec, globals, &typed)
+        } else {
+            crate::cli::execute(spec, globals, &typed, false)
+        };
         // A command that ran but reported problems (e.g. doctor) keeps its result.
         let status = if code == 0 || !envelope.result.is_null() {
             200
@@ -726,7 +1168,7 @@ impl Ui {
         )
     }
 
-    fn reveal(&mut self, body: Map<String, Value>) -> Reply {
+    fn reveal(&self, body: Map<String, Value>) -> Reply {
         let spec = registry::find("secret.get").expect("secret.get is registered");
         let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
         let reference = if let Some((scheme, _)) = name.split_once("://") {
@@ -768,7 +1210,7 @@ impl Ui {
     /// The browser is sent to the returned `authorize_url`; the callback is
     /// awaited on a background thread so the panel stays responsive, and the
     /// outcome is read from `GET /api/connection/attempt?id=<attempt>`.
-    fn connect(&mut self, body: Map<String, Value>) -> Reply {
+    fn connect(&self, body: Map<String, Value>) -> Reply {
         let spec = registry::find("connection.add").expect("connection.add is registered");
         let mut params = Params::default();
         let mut shown = Vec::new();
@@ -789,7 +1231,7 @@ impl Ui {
             spec,
             globals,
             false,
-            (None, None, false, false),
+            (None, None, false, false, false),
             false,
             |ctx| {
                 let attempt = crate::commands::connection::start(ctx, &params)?;
@@ -873,7 +1315,9 @@ impl Ui {
             web_approval: false,
         }
     }
+}
 
+impl Ui {
     /// Consume a login token: the one printed at startup, or the one a second
     /// `muster ui` left in `ui-login-token` (fresh, single use).
     fn take_token(&mut self, given: &str) -> bool {
@@ -885,7 +1329,7 @@ impl Ui {
             self.token = None;
             return true;
         }
-        let path = self.state_dir.join(LOGIN_FILE);
+        let path = self.api.state_dir.join(LOGIN_FILE);
         let fresh = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
@@ -907,7 +1351,7 @@ impl Ui {
             self.sessions.drain(..excess);
         }
         let _ = write_private(
-            &self.state_dir.join(SESSIONS_FILE),
+            &self.api.state_dir.join(SESSIONS_FILE),
             &(self.sessions.join("\n") + "\n"),
         );
     }
@@ -946,7 +1390,7 @@ impl Ui {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Flags {
     confirm: bool,
     dry_run: bool,
@@ -1346,6 +1790,268 @@ fn scrub_remote_url(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request for `route` from the connection on `port`.
+    fn job(route: &str, post: bool, port: u16) -> Job {
+        job_from(route, post, port, "")
+    }
+
+    fn job_from(route: &str, post: bool, port: u16, load: &str) -> Job {
+        let route = ROUTES
+            .iter()
+            .find(|r| r.path == route && r.post == post)
+            .unwrap();
+        Job {
+            work: Work::Command(Call {
+                route,
+                params: Vec::new(),
+                flags: Flags::default(),
+                secret: None,
+            }),
+            request: tiny_http::TestRequest::new()
+                .with_method(if post { Method::Post } else { Method::Get })
+                .with_remote_addr(([127, 0, 0, 1], port).into())
+                .with_header(header(LOAD_HEADER, load))
+                .into(),
+            cookie: None,
+            same_runs: false,
+        }
+    }
+
+    /// Run everything that waits: each route, "+" when it got a shared result.
+    fn drain(queue: &Queue, result: usize) -> Vec<String> {
+        let mut runs = Vec::new();
+        while !queue.lock().jobs.is_empty() {
+            let job = queue.next().unwrap();
+            runs.push(match &job.work {
+                Work::Command(call) => call.route.path.to_owned(),
+                Work::Shared(_) => "+".to_owned(),
+                _ => unreachable!(),
+            });
+            queue.ran(&Arc::new(Reply::new(200, "", "x".repeat(result))));
+        }
+        runs
+    }
+
+    #[test]
+    fn waiting_reads_share_a_result_in_their_turn_but_never_across_a_change() {
+        let queue = Queue::default();
+        let sent = [
+            ("status", false),
+            ("plan", false),
+            ("status", false),
+            ("sync", true),
+            ("status", false),
+            ("sync", true),
+            ("sync", true),
+            ("plan", false),
+            ("plan", false),
+        ];
+        let push_all = || {
+            for (port, (route, post)) in (1..).zip(sent) {
+                assert!(queue.push(job(route, post, port)).is_none());
+            }
+        };
+        push_all();
+        let shared = [
+            "status", "plan", "+", "sync", "status", "sync", "sync", "plan", "+",
+        ];
+        assert_eq!(drain(&queue, 1), shared);
+        // A result too large to keep is not kept.
+        push_all();
+        assert_eq!(drain(&queue, MAX_SHARED + 1), sent.map(|(route, _)| route));
+    }
+
+    #[test]
+    fn a_read_that_already_runs_is_not_shared_with_a_later_one() {
+        let queue = Queue::default();
+        queue.push(job("status", false, 1));
+        queue.next().unwrap();
+        queue.push(job("status", false, 2));
+        queue.ran(&Arc::new(Reply::new(200, "", "")));
+        assert_eq!(drain(&queue, 1), ["status"]);
+    }
+
+    #[test]
+    fn a_page_that_moves_on_drops_only_the_reads_it_left() {
+        let queue = Queue::default();
+        for (route, post, port, load) in [
+            ("doctor", false, 1, "a/1"),
+            ("status", false, 2, "a/1"),
+            ("effective", false, 3, "b/1"),
+            ("sync", true, 4, "a/1"),
+            ("skills", false, 5, ""),
+            // Behind another request of its connection: it cannot go now.
+            ("usage", false, 5, "a/1"),
+            ("plan", false, 6, "a/2"),
+        ] {
+            assert!(queue.push(job_from(route, post, port, load)).is_none());
+        }
+        assert!(!queue.gone_past("a", 2));
+        assert_eq!(
+            drain(&queue, 1),
+            ["effective", "sync", "skills", "usage", "plan"]
+        );
+    }
+
+    #[test]
+    fn a_load_the_page_has_gone_past_is_known_and_the_memory_is_bounded() {
+        let queue = Queue::default();
+        assert!(!queue.gone_past("a", 2));
+        assert!(queue.gone_past("a", 1));
+        assert!(!queue.gone_past("a", 2), "the same load asks for more");
+        assert!(!queue.gone_past("b", 1), "another page counts for itself");
+        for page in 0..2 * MAX_PAGES {
+            queue.gone_past(&page.to_string(), 1);
+            queue.gone_past("a", 2);
+        }
+        assert_eq!(queue.lock().pages.len(), MAX_PAGES);
+        assert!(queue.gone_past("a", 1), "a page in use is not forgotten");
+    }
+
+    fn route_of(job: &Job) -> &'static str {
+        let Work::Command(call) = &job.work else {
+            unreachable!()
+        };
+        call.route.path
+    }
+
+    #[test]
+    fn commands_run_in_the_order_they_came() {
+        let queue = Queue::default();
+        assert!(queue.idle());
+        // Connection 1 sends several at once: its later change keeps its place.
+        let sent = [
+            ("status", false, 1),
+            ("profile/set", true, 1),
+            ("status", false, 2),
+            ("profile/rm", true, 3),
+        ];
+        for (route, post, port) in sent {
+            assert!(queue.push(job(route, post, port)).is_none());
+        }
+        for (route, _, _) in sent {
+            assert_eq!(route_of(&queue.next().unwrap()), route);
+        }
+        assert!(!queue.idle(), "the last one still runs");
+    }
+
+    #[test]
+    fn a_quick_read_waits_its_turn_only_behind_its_own_connection() {
+        let queue = Queue::default();
+        assert!(queue.push(job("machines", false, 1)).is_some(), "at once");
+        assert!(queue.push(job("status", false, 1)).is_none());
+        assert!(queue.push(job("sync", true, 2)).is_none());
+        assert!(queue.push(job("machines", false, 1)).is_none());
+        assert!(queue.push(job("agents", false, 3)).is_some(), "at once");
+        for route in ["status", "sync", "machines"] {
+            assert_eq!(route_of(&queue.next().unwrap()), route);
+        }
+    }
+
+    #[test]
+    fn past_the_limit_a_read_is_refused_and_what_cannot_be_refused_waits() {
+        let queue = Queue::default();
+        for _ in 0..MAX_WAITING {
+            assert!(queue.push(job("status", false, 1)).is_none());
+            assert!(queue.push(job("sync", true, 2)).is_none());
+        }
+        let refused = queue.push(job("plan", false, 3)).unwrap();
+        assert!(matches!(refused.work, Work::Reply(reply) if reply.status == 503));
+        assert!(
+            queue.push(job("agents", false, 3)).is_some(),
+            "still at once"
+        );
+        std::thread::scope(|scope| {
+            // A change, and a quick read behind its own connection. One place of
+            // each kind frees up: both get in, whenever their threads start.
+            let change = scope.spawn(|| queue.push(job("rollback", true, 4)).is_none());
+            let behind = scope.spawn(|| queue.push(job("machines", false, 1)).is_none());
+            assert_eq!(route_of(&queue.next().unwrap()), "status");
+            assert_eq!(route_of(&queue.next().unwrap()), "sync");
+            assert!(change.join().unwrap() && behind.join().unwrap());
+        });
+        let waiting: Vec<_> = queue.lock().jobs.iter().map(route_of).collect();
+        assert_eq!(waiting.len(), 2 * MAX_WAITING);
+        let last = &waiting[2 * MAX_WAITING - 2..];
+        assert!(last.contains(&"rollback") && last.contains(&"machines"));
+    }
+
+    #[test]
+    fn stopping_starts_nothing_that_waits() {
+        let queue = Queue::default();
+        queue.push(job("status", false, 1));
+        queue.push(job("sync", true, 2));
+        let _running = queue.next().unwrap();
+        queue.stop();
+        assert!(queue.next().is_none());
+    }
+
+    /// Why `execute_beside` may leave the guard out: apart from its crash
+    /// recovery it does nothing for a quick route, whatever the repo holds.
+    #[test]
+    fn the_guard_does_nothing_for_a_quick_route() {
+        let signed = [
+            ("config", crate::fleet_state::STATE_FILE),
+            ("state", crate::fleet_state::TRUST_FILE),
+        ];
+        // A repo from before signed fleet states, and one whose state is forged.
+        for forged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            for part in ["config", "state"] {
+                std::fs::create_dir(dir.path().join(part)).unwrap();
+            }
+            let manifest = dir.path().join("config").join(crate::manifest::FILE_NAME);
+            std::fs::write(&manifest, "version = 1\n").unwrap();
+            for (part, file) in signed.iter().filter(|_| forged) {
+                std::fs::write(dir.path().join(part).join(file), "forged").unwrap();
+            }
+            let files = || {
+                let mut found = Vec::new();
+                for part in ["config", "state"] {
+                    for entry in std::fs::read_dir(dir.path().join(part)).unwrap() {
+                        let path = entry.unwrap().path();
+                        found.push((path.clone(), std::fs::read(path).unwrap()));
+                    }
+                }
+                found.sort();
+                found
+            };
+            let context = || {
+                let mut ctx = Context::new(Globals::default()).unwrap();
+                ctx.config_dir = dir.path().join("config");
+                ctx.state_dir = dir.path().join("state");
+                ctx
+            };
+            let before = files();
+            for name in QUICK {
+                let route = ROUTES.iter().find(|r| r.path == *name && !r.post).unwrap();
+                let mut ctx = context();
+                crate::trust::guard(&mut ctx, route.command, false).unwrap();
+                assert!(ctx.diagnostics().is_empty(), "{name}");
+                assert!(ctx.signed_snapshot.is_none(), "{name}");
+                assert!(!ctx.governance_pending && !ctx.fleet_state_invalid);
+                assert_eq!(files(), before, "{name}");
+            }
+            // The same repo does stop a command that the guard verifies.
+            let status = crate::trust::guard(&mut context(), "status", false);
+            assert_eq!(status.is_err(), forged);
+        }
+    }
+
+    #[test]
+    fn quick_routes_only_read_and_need_no_verified_fleet_state() {
+        for name in QUICK {
+            let route = ROUTES.iter().find(|r| r.path == *name && !r.post);
+            let route = route.unwrap_or_else(|| panic!("{name} is not a GET route"));
+            let spec = registry::find(route.command).unwrap();
+            assert!(!spec.mutating, "{name} changes something");
+            assert!(
+                !crate::trust::SECURITY_CONSUMING.contains(&spec.name),
+                "{name} must run behind the guard"
+            );
+        }
+    }
 
     #[test]
     fn scrub_remote_url_strips_embedded_credentials() {
