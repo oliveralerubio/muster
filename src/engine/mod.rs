@@ -1446,6 +1446,14 @@ fn plan_adapter(
                 other => (other, false),
             },
         };
+        // The agent saves this file too: with nothing to change, keep its bytes
+        // instead of writing back a copy that may already be out of date.
+        let after = match (&before, after) {
+            (Some(before), Some(after)) if ownership::same_config(file.format, before, &after) => {
+                Some(before.clone())
+            }
+            (_, after) => after,
+        };
         entries.push(Entry {
             path,
             agents: vec![adapter.id],
@@ -1925,6 +1933,8 @@ impl Plan {
         if !self.cacheable_inputs
             || self.target != Target::Global
             || self.has_changes()
+            // Reported until a sync records it, and never after that.
+            || self.entries.iter().any(|e| e.drift)
             || !self.approvals.is_empty()
             || self.agents.values().any(Option::is_some)
             || (!include_apply && self.codex_hooks.is_some())
@@ -2180,6 +2190,13 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
             if record != base_state.files.get(path.as_ref()) {
+                if entry.private {
+                    if let Err(err) = make_private(&entry.path, confine) {
+                        fail(ctx, &mut plan.agents, &mut failed, entry, &err);
+                        restore_record(&mut next, &base_state, entry);
+                        continue;
+                    }
+                }
                 let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
                 interrupt_sync("staged");
                 change.ready()?;
@@ -2277,11 +2294,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             }
             Ok(Written::File) => {}
             Err(err) => {
-                for agent in &entry.agents {
-                    failed.insert(agent);
-                    ctx.diag(adapter_failure(agent, agent, &err.to_string()));
-                    plan.agents.insert(agent, Some(err.to_string()));
-                }
+                fail(ctx, &mut plan.agents, &mut failed, entry, &err);
                 restore_record(&mut next, &base_state, entry);
             }
         }
@@ -2317,6 +2330,21 @@ pub(crate) fn save_repeated(ctx: &mut Context) {
     interrupt_sync("before-cache-save");
     if let Some(repeated) = repeated.filter(|_| !ctx.failed()) {
         repeated.save(ctx);
+    }
+}
+
+/// Report that `entry` could not be written, for each of its agents.
+fn fail(
+    ctx: &mut Context,
+    agents: &mut BTreeMap<&'static str, Option<String>>,
+    failed: &mut BTreeSet<&'static str>,
+    entry: &Entry,
+    err: &MusterError,
+) {
+    for agent in &entry.agents {
+        failed.insert(agent);
+        ctx.diag(adapter_failure(agent, agent, &err.to_string()));
+        agents.insert(agent, Some(err.to_string()));
     }
 }
 
@@ -3642,6 +3670,23 @@ fn check_symlinks(path: &Path, confine: Option<&Path>) -> Result<(), MusterError
                 current.display(),
                 path.display()
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Take away other users' access to a file whose contents stay as they are. A
+/// user's symlink is left alone, like the file it points to; doctor reports it.
+fn make_private(path: &Path, confine: Option<&Path>) -> Result<(), MusterError> {
+    check_symlinks(path, confine)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = crate::platform::fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
+        let mode = meta.permissions().mode();
+        if meta.is_file() && mode & 0o077 != 0 {
+            let private = crate::platform::fs::Permissions::from_mode(mode & 0o700);
+            crate::platform::fs::set_permissions(path, private).map_err(|e| io_error(path, e))?;
         }
     }
     Ok(())

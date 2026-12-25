@@ -125,6 +125,8 @@ mod test_secrets;
 mod test_security_properties;
 #[path = "../test_self_update.rs"]
 mod test_self_update;
+#[path = "../test_shared_agent_files.rs"]
+mod test_shared_agent_files;
 #[path = "../test_skill_customization.rs"]
 mod test_skill_customization;
 #[path = "../test_skill_import.rs"]

@@ -1,0 +1,175 @@
+//! Files Muster shares with an agent (`~/.claude.json`, Codex's `config.toml`):
+//! Muster owns a few keys, and the agent saves the file whenever it likes.
+
+use crate::support;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use support::MusterEnv;
+
+fn manifest(env: &MusterEnv, agents: &str, servers: &[&str]) {
+    let mut text = format!("version = 1\n[agents]\nenabled = [{agents}]\n");
+    for server in servers {
+        text.push_str(&format!("[mcp.{server}]\ncommand = \"{server}\"\n"));
+    }
+    std::fs::create_dir_all(env.config_dir()).unwrap();
+    std::fs::write(env.config_dir().join("muster.toml"), text).unwrap();
+}
+
+fn sync(env: &MusterEnv) {
+    env.run_isolated(&["--yes", "sync"]).assert().success();
+}
+
+/// Atomic, like the agents: a new file renamed over the old one.
+fn save(path: &Path, text: &str) {
+    let tmp = path.with_extension("agent-tmp");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&tmp, text).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+fn read_json(path: &Path) -> Value {
+    std::fs::read_to_string(path)
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .unwrap_or_else(|_| json!({}))
+}
+
+#[cfg(unix)]
+fn inode(path: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_with_nothing_to_change_never_rewrites_an_agents_file() {
+    let env = MusterEnv::new();
+    manifest(
+        &env,
+        r#""claude", "codex", "opencode", "pi", "antigravity", "cursor", "copilot", "hermes""#,
+        &["one", "two"],
+    );
+    sync(&env);
+    let home = env.path();
+    let shared: Vec<PathBuf> = [
+        ".claude.json",
+        ".claude/settings.json",
+        ".codex/config.toml",
+        ".config/opencode/opencode.json",
+        ".cursor/mcp.json",
+        ".copilot/mcp-config.json",
+        ".pi/agent/mcp.json",
+        ".hermes/config.yaml",
+    ]
+    .iter()
+    .map(|path| home.join(path))
+    .collect();
+    let mut saved = Vec::new();
+    for path in &shared {
+        let text = std::fs::read_to_string(path).unwrap();
+        // The agent's own layout: no final newline, and compact JSON or CRLF.
+        let text = match path.extension().unwrap().to_str().unwrap() {
+            "json" => {
+                let mut value: Value = serde_json::from_str(&text).unwrap();
+                value["agentState"] = json!({"count": 1.0, "name": "é"});
+                value.to_string()
+            }
+            "toml" => format!("# mine\r\nagent_state = 1\r\n{}", text.trim_end()),
+            _ => format!("agent_state: 1\n{}", text.trim_end()),
+        };
+        save(path, &text);
+        saved.push((path, inode(path), text));
+    }
+
+    sync(&env);
+    for (path, inode_before, text) in saved {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            text,
+            "{}",
+            path.display()
+        );
+        assert_eq!(inode(path), inode_before, "{} replaced", path.display());
+    }
+}
+
+/// These files can hold credentials: adopting one closes it to other users,
+/// even when its contents are already right.
+#[cfg(unix)]
+#[test]
+fn an_adopted_file_becomes_private_without_being_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = MusterEnv::new();
+    manifest(&env, r#""claude""#, &["one"]);
+    let settings = env.path().join(".claude/settings.json");
+    save(&settings, r#"{"theme":"dark"}"#);
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&settings, open).unwrap();
+    let before = inode(&settings);
+    sync(&env);
+    let mode = std::fs::metadata(&settings).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(inode(&settings), before);
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        r#"{"theme":"dark"}"#
+    );
+}
+
+/// The cache of converged runs distrusts files changed just now.
+fn age(dir: &Path) {
+    date_back(dir);
+    // Nor files touched within 50 ms of the plan, whatever their date says.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+fn date_back(dir: &Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            date_back(&entry.path());
+        } else if kind.is_file() {
+            let file = std::fs::File::open(entry.path()).unwrap();
+            file.set_modified(then).unwrap();
+        }
+    }
+    let dir = std::fs::File::open(dir).unwrap();
+    dir.set_modified(then).unwrap();
+}
+
+#[test]
+fn a_plan_never_leaves_its_drift_warning_behind_for_later_runs() {
+    let env = MusterEnv::new();
+    manifest(&env, r#""cursor""#, &["one"]);
+    sync(&env);
+    let path = env.path().join(".cursor/mcp.json");
+    let mut state = read_json(&path);
+    state["mine"] = json!(1);
+    save(&path, &state.to_string());
+    age(&env.path());
+    let drift = |args: &[&str]| {
+        let (_, out) = env.run_json(args);
+        out.diagnostics().to_string().contains("\"drift\"")
+    };
+    assert!(drift(&["plan", "--format", "json"]));
+    assert!(drift(&["--yes", "sync", "--format", "json"]));
+    assert!(
+        !drift(&["plan", "--format", "json"]),
+        "the sync recorded it"
+    );
+}
+
+#[test]
+fn disabling_codex_keeps_the_bytes_of_a_config_without_muster_keys() {
+    let env = MusterEnv::new();
+    manifest(&env, r#""codex""#, &["one"]);
+    let config = env.path().join(".codex/config.toml");
+    save(&config, "model = \"m\"\n");
+    sync(&env);
+    let text = "model = \"m\"\r\n# mine";
+    save(&config, text);
+    manifest(&env, r#""claude""#, &["one"]);
+    sync(&env);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+}

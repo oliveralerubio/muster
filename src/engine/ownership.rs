@@ -148,12 +148,38 @@ pub fn prune(format: FileFormat, text: &str, keys: &[Vec<String>]) -> String {
             let Ok(mut doc) = text.parse::<toml_edit::DocumentMut>() else {
                 return text.to_string();
             };
+            let mut changed = false;
             for key in keys {
-                remove_toml(doc.as_table_mut(), key);
+                changed |= remove_toml(doc.as_table_mut(), key);
             }
-            doc.to_string()
+            if changed {
+                doc.to_string()
+            } else {
+                text.to_string()
+            }
         }
     }
+}
+
+/// Whether two texts hold the same settings. Layout, key order, comments and
+/// the final newline belong to whoever wrote the file.
+pub fn same_config(format: FileFormat, a: &str, b: &str) -> bool {
+    a == b
+        || match format {
+            FileFormat::Markdown | FileFormat::Text => false,
+            FileFormat::Json => matches!(
+                (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)),
+                (Ok(a), Ok(b)) if a == b
+            ),
+            FileFormat::Yaml => matches!(
+                (yaml::mapping(a, "YAML"), yaml::mapping(b, "YAML")),
+                (Ok(a), Ok(b)) if yaml::same_mapping(&a, &b)
+            ),
+            FileFormat::Toml => matches!(
+                (a.parse::<toml::Table>(), b.parse::<toml::Table>()),
+                (Ok(a), Ok(b)) if a == b
+            ),
+        }
 }
 
 // Provider entries own only the leaves they emit, not the whole endpoint.
@@ -181,18 +207,21 @@ fn toml_leaf_keys(item: &toml_edit::Item, prefix: Vec<String>, out: &mut Vec<Vec
     }
 }
 
-fn remove_toml(table: &mut dyn toml_edit::TableLike, key: &[String]) {
+fn remove_toml(table: &mut dyn toml_edit::TableLike, key: &[String]) -> bool {
     let Some((head, tail)) = key.split_first() else {
-        return;
+        return false;
     };
     if tail.is_empty() {
-        table.remove(head);
-    } else if let Some(children) = table.get_mut(head).and_then(|i| i.as_table_like_mut()) {
-        remove_toml(children, tail);
-        if children.is_empty() {
-            table.remove(head);
-        }
+        return table.remove(head).is_some();
     }
+    let Some(children) = table.get_mut(head).and_then(|i| i.as_table_like_mut()) else {
+        return false;
+    };
+    let removed = remove_toml(children, tail);
+    if children.is_empty() {
+        table.remove(head);
+    }
+    removed
 }
 
 fn remove_json(map: &mut serde_json::Map<String, Value>, key: &[String]) -> bool {
@@ -291,6 +320,35 @@ mod tests {
             &keys(&[&["model"], &["mcp_servers", "old"]]),
         );
         assert_eq!(pruned.trim_start(), "# user config\n[user]\nk = 1\n");
+    }
+
+    #[test]
+    fn same_config_ignores_layout_but_not_values() {
+        let same = |format, a, b| same_config(format, a, b);
+        assert!(same(
+            FileFormat::Json,
+            r#"{"a":1,"b":{}}"#,
+            "{\"b\": {}, \"a\": 1}\n"
+        ));
+        assert!(!same(FileFormat::Json, r#"{"a":1}"#, r#"{"a":2}"#));
+        assert!(!same(FileFormat::Json, "{", "{\n"));
+        assert!(same(
+            FileFormat::Toml,
+            "# mine\r\na = 1\r\n[t]\r\nb = { c = 1 }",
+            "a = 1\n[t.b]\nc = 1\n"
+        ));
+        assert!(!same(FileFormat::Toml, "a = 1", "a = 2\n"));
+        assert!(same(FileFormat::Yaml, "a: 1\nb: 2", "b: 2\na: 1\n"));
+        assert!(!same(FileFormat::Text, "a", "a\n"));
+    }
+
+    #[test]
+    fn pruning_absent_toml_keys_keeps_the_text() {
+        let text = "a = 1\r\n[t]\r\nb = 2";
+        assert_eq!(
+            prune(FileFormat::Toml, text, &keys(&[&["gone", "x"]])),
+            text
+        );
     }
 
     #[test]
