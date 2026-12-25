@@ -13,11 +13,14 @@
 //! - the applied plan with nothing left to do is equal to the last answer, and
 //!   the sync reported the same diagnostics, so no answer is ever made up;
 //! - each written file holds the planned text, and the only difference in the
-//!   manifest is the applied profile this machine records.
+//!   manifest is the applied profile this machine records;
+//! - nothing the plan read is, or links to, a file the sync wrote afterwards.
 //!
 //! In any other case nothing is kept and the next run computes a full plan.
 
 use std::path::PathBuf;
+
+use sha2::{Digest, Sha256};
 
 use super::{dotfiles, stat_cache, Action, Entry, Plan};
 use crate::adapters::{self, FileFormat};
@@ -27,6 +30,8 @@ use crate::manifest::{self, Manifest};
 /// The last answer, still true after an apply. Saved by [`Repeated::save`].
 pub(crate) struct Repeated {
     generation: u64,
+    /// SHA-256 of the metadata this process wrote for it.
+    metadata: [u8; 32],
     answer: stat_cache::FastHit,
     targets: Vec<PathBuf>,
     declared_sources: Vec<PathBuf>,
@@ -49,8 +54,14 @@ impl Entry {
 }
 
 impl Plan {
-    /// `generation`: the one this plan, applied without failures, recorded.
-    pub(super) fn repeated(mut self, ctx: &Context, generation: u64) -> Option<Repeated> {
+    /// `generation`: the one this plan, applied without failures, recorded,
+    /// and the SHA-256 of its metadata.
+    pub(super) fn repeated(
+        mut self,
+        ctx: &Context,
+        generation: u64,
+        metadata: [u8; 32],
+    ) -> Option<Repeated> {
         // An apply takes note of a drifted or released file, and the next plan
         // no longer reports it: that answer is a new one.
         let settled = |e: &Entry| e.managed && !e.drift;
@@ -70,7 +81,8 @@ impl Plan {
         }
         for entry in &mut self.entries {
             if entry.action() != Action::Unchanged {
-                if !started.wrote(&entry.path, entry.after.as_deref()?) {
+                let text = entry.after.as_deref()?;
+                if !started.wrote(&entry.path, Sha256::digest(text).into()) {
                     return None;
                 }
                 entry.before.clone_from(&entry.after);
@@ -81,6 +93,7 @@ impl Plan {
         }
         Some(Repeated {
             generation,
+            metadata,
             answer,
             targets: self.entries.into_iter().map(|e| e.path).collect(),
             declared_sources: self.declared_sources,
@@ -111,10 +124,10 @@ impl Repeated {
     /// when this machine last applied its profile (kept in the manifest).
     fn accept_bookkeeping(&mut self, ctx: &Context) -> Option<()> {
         let generation = super::store::metadata_path(&ctx.state_dir, self.generation);
-        let text = std::fs::read_to_string(&generation).ok()?;
         let path = ctx.config_dir.join(manifest::FILE_NAME);
-        let manifest = std::fs::read_to_string(&path).ok()?;
-        let mut current = Manifest::parse(&manifest, manifest::FILE_NAME).ok()?;
+        let manifest = stat_cache::read_regular(&path)?;
+        let text = std::str::from_utf8(&manifest).ok()?;
+        let mut current = Manifest::parse(text, manifest::FILE_NAME).ok()?;
         if current != self.manifest {
             let own = crate::machine::load_name(&ctx.state_dir)?;
             let planned = self.manifest.machines.get(&own)?;
@@ -125,8 +138,8 @@ impl Repeated {
             recorded.last_sync.clone_from(&planned.last_sync);
         }
         let accepted = current == self.manifest
-            && self.started.wrote(&generation, &text)
-            && self.started.wrote(&path, &manifest)
+            && self.started.wrote(&generation, self.metadata)
+            && self.started.wrote(&path, Sha256::digest(&manifest).into())
             && self.started.kept_names(&ctx.config_dir);
         accepted.then_some(())
     }

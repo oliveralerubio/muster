@@ -75,7 +75,7 @@ pub(crate) fn save(
 
 #[cfg(feature = "native")]
 mod native {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,8 +160,10 @@ mod native {
         environment: String,
         /// Files changed around or after that moment whose contents are known.
         known: HashMap<PathBuf, (FileStamp, Sha)>,
+        /// Those among them that a sync wrote after this plan read its files.
+        written: HashSet<PathBuf>,
         /// What the config repo's folder holds.
-        names: Sha,
+        names: Option<Sha>,
     }
 
     impl Started {
@@ -170,13 +172,14 @@ mod native {
                 ms: now_unix_ms(),
                 environment: environment(),
                 known: HashMap::new(),
+                written: HashSet::new(),
                 names: digest(&ctx.config_dir),
             };
             // A pull right before this plan leaves sources this recent.
             for path in source_paths(ctx).unwrap_or_default() {
                 if started.unchanged(&path).is_none() {
-                    if let Some(stamp) = FileStamp::read(&path) {
-                        let sha256 = digest(&path);
+                    let stamp = FileStamp::read(&path);
+                    if let Some((stamp, sha256)) = stamp.zip(digest(&path)) {
                         started.known.insert(path, (stamp, sha256));
                     }
                 }
@@ -184,11 +187,11 @@ mod native {
             started
         }
 
-        /// Muster just wrote `text` to `path`: whether that is what it holds.
-        pub(crate) fn wrote(&mut self, path: &Path, text: &str) -> bool {
-            let sha256 = Sha256::digest(text).into();
+        /// Muster just wrote `path`: whether it holds what has this SHA-256.
+        pub(crate) fn wrote(&mut self, path: &Path, sha256: Sha) -> bool {
             match FileStamp::read(path) {
-                Some(stamp) if !stamp.is_symlink() && digest(path) == sha256 => {
+                Some(stamp) if !stamp.is_symlink() && digest(path) == Some(sha256) => {
+                    self.written.insert(path.to_path_buf());
                     self.known.insert(path.to_path_buf(), (stamp, sha256));
                     true
                 }
@@ -199,9 +202,8 @@ mod native {
         /// Muster replaced a file in `config_dir`: whether that added or
         /// removed nothing else.
         pub(crate) fn kept_names(&mut self, config_dir: &Path) -> bool {
-            let stamp = FileStamp::read(config_dir);
-            let same = digest(config_dir) == self.names;
-            let known = stamp.map(|stamp| (stamp, self.names));
+            let known = FileStamp::read(config_dir).zip(self.names);
+            let same = known.is_some() && digest(config_dir) == self.names;
             self.known
                 .extend(known.map(|known| (config_dir.to_path_buf(), known)));
             same
@@ -228,9 +230,15 @@ mod native {
 
     type Sha = [u8; 32];
 
-    /// SHA-256 of a file's bytes or of a folder's entry names; all zeros when
-    /// it is neither or cannot be read.
-    fn digest(path: &Path) -> Sha {
+    /// Bytes of a regular file; `None` for anything else: reading a FIFO, say,
+    /// would wait for a writer.
+    pub(crate) fn read_regular(path: &Path) -> Option<Vec<u8>> {
+        let is_file = std::fs::metadata(path).ok()?.is_file();
+        is_file.then(|| std::fs::read(path).ok()).flatten()
+    }
+
+    /// SHA-256 of a regular file's bytes or of a folder's entry names.
+    fn digest(path: &Path) -> Option<Sha> {
         if let Ok(entries) = std::fs::read_dir(path) {
             let mut names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
             names.sort();
@@ -239,12 +247,9 @@ mod native {
                 hasher.update(name.as_encoded_bytes());
                 hasher.update([0]);
             }
-            return hasher.finalize().into();
+            return Some(hasher.finalize().into());
         }
-        match std::fs::read(path) {
-            Ok(bytes) => Sha256::digest(bytes).into(),
-            Err(_) => Sha::default(),
-        }
+        read_regular(path).map(|bytes| Sha256::digest(bytes).into())
     }
 
     struct WatchedEntry {
@@ -495,7 +500,7 @@ mod native {
                 return false;
             }
             if let Some(sha256) = digests.get(entry.path.as_path()) {
-                return digest(&entry.path)[..] == **sha256;
+                return digest(&entry.path).is_some_and(|now| now[..] == **sha256);
             }
             if cur.exists {
                 if cur.mtime_nsec == 0 {
@@ -614,6 +619,10 @@ mod native {
             return Ok(());
         };
 
+        // The plan read what was there before.
+        if extra_watched.iter().any(|p| started.written.contains(p)) {
+            return Ok(());
+        }
         let Some(mut paths) = source_paths(ctx) else {
             return Ok(());
         };
@@ -675,6 +684,9 @@ mod native {
                     return Ok(());
                 };
                 let target = path.parent().unwrap_or(path).join(target);
+                if started.written.contains(&target) {
+                    return Ok(());
+                }
                 if !paths.contains(&target) {
                     stamps.push(started.unchanged(&target).filter(|s| s.exists));
                     paths.push(target);
@@ -856,7 +868,7 @@ mod native {
                 return false;
             }
             if let Some(sha256) = digests.get(Path::new(path_str)) {
-                if digest(Path::new(path_str))[..] != **sha256 {
+                if digest(Path::new(path_str)).is_none_or(|now| now[..] != **sha256) {
                     return false;
                 }
                 checked += 1;
@@ -881,7 +893,7 @@ mod native {
 }
 
 #[cfg(feature = "native")]
-pub(crate) use native::{is_skills_clean, last_answer, save, try_load, Started};
+pub(crate) use native::{is_skills_clean, last_answer, read_regular, save, try_load, Started};
 
 #[cfg(not(feature = "native"))]
 pub(crate) fn is_skills_clean(_ctx: &crate::context::Context) -> bool {
