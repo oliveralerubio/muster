@@ -359,7 +359,7 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
 }
 
 /// Ends the panel when dropped: a thread of it finished, or the user is done.
-struct End(Arc<Server>, Arc<Queue>);
+struct End(Arc<tiny_http::Server>, Arc<Queue>);
 
 impl Drop for End {
     fn drop(&mut self) {
@@ -371,9 +371,9 @@ impl Drop for End {
 /// Run `body` on a thread of its own; the panel ends when it does.
 fn start(
     name: &str,
-    server: &Arc<Server>,
+    server: &Arc<tiny_http::Server>,
     queue: &Arc<Queue>,
-    body: impl FnOnce(&Server, &Queue) + Send + 'static,
+    body: impl FnOnce(&tiny_http::Server, &Queue) + Send + 'static,
 ) -> Result<(), MusterError> {
     let end = End(Arc::clone(server), Arc::clone(queue));
     std::thread::Builder::new()
@@ -648,7 +648,7 @@ impl Queue {
 
     /// The next request the loop can answer at once: every earlier one of its
     /// connection has its reply. `None` when the panel ends.
-    fn receive(&self, server: &Server) -> Option<Request> {
+    fn receive(&self, server: &tiny_http::Server) -> Option<Request> {
         loop {
             let mut state = self.lock();
             if state.stopped {
@@ -764,7 +764,7 @@ impl Queue {
     }
 
     /// Run the jobs one after another until [`Queue::stop`].
-    fn work(&self, server: &Server, api: &Api) {
+    fn work(&self, server: &tiny_http::Server, api: &Api) {
         while let Some(job) = self.next() {
             let reply = api.run(job.work);
             self.lock().running = false;
