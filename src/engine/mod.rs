@@ -2294,7 +2294,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
     }
     interrupt_sync("before-commit");
-    let generation = pending.commit(&next)?;
+    let (generation, metadata) = pending.commit(&next)?;
     if plan.target == Target::Global {
         // The generation now records them; a stale copy must not outlive it.
         if let Err(error) = store::prune_preapproved(&ctx.state_dir, &plan.approved) {
@@ -2305,7 +2305,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     let out = plan.to_json(false, true, Some(generation));
     #[cfg(feature = "native")]
     if failed.is_empty() {
-        ctx.repeated = plan.repeated(ctx, generation);
+        ctx.repeated = plan.repeated(ctx, generation, metadata);
     }
     Ok(out)
 }
@@ -2536,7 +2536,7 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
             None => crate::platform::fs::remove_file(path).map_err(|e| io_error(path, e))?,
         }
     }
-    let generation = pending.commit("rollback", Some(n), &wanted)?;
+    let (generation, _) = pending.commit("rollback", Some(n), &wanted)?;
     Ok(json!({
         "dry_run": false,
         "rollback_to": n,

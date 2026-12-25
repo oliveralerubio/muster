@@ -510,6 +510,81 @@ fn manifest(env: &MusterEnv, from: &str, to: &str) {
     fs::write(path, text.replacen(from, to, 1)).unwrap();
 }
 
+/// The sync records the applied profile in the manifest, so the copy it just
+/// planned is old.
+#[test]
+fn a_copy_of_the_manifest_is_planned_again() {
+    let env = MusterEnv::new();
+    env.run(&["init", "--yes"]).assert().success();
+    source(&env, "AGENTS.md", "Rule one\n");
+    let path = env.config_dir().join("muster.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let copy = "\n[files.\"sample/copy\"]\nsource = \"muster.toml\"\n";
+    fs::write(&path, text + copy).unwrap();
+    env.run(&["trust", "resign", "--yes"]).assert().success();
+    sync(&env);
+    converge(&env);
+    source(&env, "AGENTS.md", "Rule two\n");
+    assert_eq!(sync(&env)["applied"], true);
+    assert_ne!(changes(&env), 0, "the copy is out of date");
+    assert_same_answer(&env, "copy of the manifest");
+}
+
+#[test]
+fn a_link_to_a_file_the_sync_wrote_is_planned_again() {
+    let env = rich();
+    let (claude, codex) = (env.path().join(".claude/AGENTS.md"), env.path().join(RULES));
+    sync(&env);
+    fs::remove_file(&claude).unwrap();
+    symlink(&codex, &claude).unwrap();
+    converge(&env);
+    source(&env, "AGENTS.codex.md", "Only Codex\n");
+    assert_eq!(sync(&env)["applied"], true);
+    assert_ne!(changes(&env), 0, "Claude reads the text for Codex");
+    assert_same_answer(&env, "link to a written file");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_generation_damaged_after_the_sync_wrote_it_is_reported() {
+    let env = rich();
+    converge(&env);
+    source(&env, "AGENTS.md", "Rule two\n");
+    let latest = |env: &MusterEnv| cached_generation(env).1.unwrap().to_string();
+    assert!(sync_with_edit(&env, "before-cache-save", || {
+        let generations = env.path().join(".local/state/muster/generations");
+        let metadata = generations.join(latest(&env)).join("generation.json");
+        fs::write(metadata, "not JSON").unwrap();
+    }));
+    assert!(!kept(&env));
+    let out = env.run(&["plan"]).output().unwrap();
+    assert!(!out.status.success(), "the cache hid a corrupt generation");
+}
+
+/// Reading a FIFO waits for a writer.
+#[test]
+fn a_recent_fifo_among_the_sources_does_not_block() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = rich();
+    let fifo = env.config_dir().join("files/pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Always recent, whenever the plan starts.
+            while !done.load(Ordering::Relaxed) {
+                let mode = fs::Permissions::from_mode(0o600);
+                fs::set_permissions(&fifo, mode).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let out = env.run(&["plan"]).timeout(Duration::from_secs(60)).output();
+        done.store(true, Ordering::Relaxed);
+        assert!(out.unwrap().status.success(), "the plan never ended");
+    });
+}
+
 /// Found by the random test below: the answer kept from before the sync still
 /// reported the drift that the sync had just settled.
 #[test]

@@ -188,10 +188,10 @@ impl Applying {
         })
     }
 
-    pub(in crate::engine) fn commit(self, state: &State) -> Result<u64, MusterError> {
-        let number = self.generation.commit("sync", None, state)?;
+    pub(in crate::engine) fn commit(self, state: &State) -> Result<(u64, [u8; 32]), MusterError> {
+        let committed = self.generation.commit("sync", None, state)?;
         discard(&self.dir)?;
-        Ok(number)
+        Ok(committed)
     }
 }
 
