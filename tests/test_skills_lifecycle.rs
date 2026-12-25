@@ -1228,6 +1228,101 @@ fn sync_auto_update_warns_but_succeeds_when_upstream_is_unreachable() {
     );
 }
 
+/// `muster --format json <args>` on one CPU, as on a small VPS (Linux only:
+/// elsewhere on every CPU).
+fn json_on_one_cpu(env: &MusterEnv, args: &[&str]) -> (Output, Envelope) {
+    let mut full = vec!["--format", "json"];
+    full.extend_from_slice(args);
+    let muster = env.run(&full);
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return support::json(muster);
+    };
+    let allowed = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+        .expect("allowed CPUs");
+    let first = allowed.trim().split([',', '-']).next().unwrap();
+    let mut cmd = assert_cmd::Command::new("taskset");
+    cmd.args(["-c", first]).arg(muster.get_program());
+    cmd.args(muster.get_args());
+    for (key, value) in muster.get_envs() {
+        match value {
+            Some(value) => cmd.env(key, value),
+            None => cmd.env_remove(key),
+        };
+    }
+    support::json(cmd)
+}
+
+#[test]
+fn sync_downloads_eight_skill_sources_at_once_on_one_cpu() {
+    let sources = tempfile::TempDir::new().unwrap();
+    let env = initialized();
+    let names: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
+    for name in &names {
+        let repo = sources.path().join(name);
+        let skill = repo.join("skills").join(name);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), new_md(name)).unwrap();
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "--quiet", "-m", "one"]);
+        let url = format!("file://{}", repo.display());
+        ok(
+            &env,
+            &["skill", "add", "--url", &url, "--source-name", name],
+        );
+    }
+    ok(&env, &["skill", "auto-update", "on", "--yes"]);
+    // Every source has a new version, except two that cannot be reached.
+    for name in &names {
+        let repo = sources.path().join(name);
+        if name == "s2" || name == "s7" {
+            std::fs::remove_dir_all(&repo).unwrap();
+            continue;
+        }
+        let skill_md = format!("{}{name} v2.\n", new_md(name));
+        std::fs::write(repo.join("skills").join(name).join("SKILL.md"), skill_md).unwrap();
+        git(&repo, &["commit", "--quiet", "-am", "two"]);
+    }
+
+    let downloads = env.hold_source_downloads(8);
+    let (out, envelope) = json_on_one_cpu(&env, &["sync"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert!(
+        !downloads.join("gave-up").exists(),
+        "eight sources never downloaded at once: {}",
+        read(&downloads.join("counts"))
+    );
+    let counts: Vec<usize> = read(&downloads.join("counts"))
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    assert_eq!(counts.len(), 10, "one download per source: {counts:?}");
+    assert_eq!(counts.iter().max(), Some(&8), "{counts:?}");
+
+    // Each result went to its own source, reported in the usual order.
+    for name in &names {
+        let vendored = read(&skills_dir(&env).join(name).join("SKILL.md"));
+        let updated = vendored.ends_with(&format!("{name} v2.\n"));
+        assert_eq!(updated, name != "s2" && name != "s7", "{name}: {vendored}");
+    }
+    let unreachable: Vec<&str> = envelope
+        .diagnostics()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "skill_source_unreachable")
+        .map(|d| d["message"].as_str().unwrap())
+        .collect();
+    assert!(
+        unreachable.len() >= 2
+            && unreachable[0].contains("s2")
+            && unreachable.last().unwrap().contains("s7"),
+        "{unreachable:?}"
+    );
+}
+
 #[test]
 fn editing_an_own_skill_repins_it_but_subscribed_skills_are_not_pinned() {
     let up = engineering_upstream();

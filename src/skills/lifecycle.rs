@@ -130,6 +130,12 @@ pub fn remotes(manifest: &Manifest) -> Vec<SkillRemote> {
         .unwrap_or_default()
 }
 
+/// Sources fetched at once. A fetch waits for the network, so the number of
+/// cores does not matter. Sources often share one host, and OpenSSH starts to
+/// refuse connections at 10 pending logins (`MaxStartups`): stay below that.
+#[cfg(feature = "native")]
+const MAX_PARALLEL_FETCHES: usize = 8;
+
 /// Fetch each source at most once.
 pub struct Sources<'a> {
     remotes: Vec<SkillRemote>,
@@ -169,8 +175,7 @@ impl<'a> Sources<'a> {
     }
 
     /// Pre-fetch a batch of origins in parallel (deduplicated by repository URL
-    /// and git ref so concurrent threads never race on the same shallow checkout
-    /// directory, and multiple origins pointing to the same repo fetch only once).
+    /// and git ref, so multiple origins pointing to the same repo fetch only once).
     pub fn prefetch_parallel(&mut self, origins: &[&str], fetcher: &(dyn UpstreamFetcher + Sync)) {
         let mut by_key: BTreeMap<(String, Option<String>), (SkillRemote, Vec<String>)> =
             BTreeMap::new();
@@ -192,41 +197,32 @@ impl<'a> Sources<'a> {
         }
         #[cfg(feature = "native")]
         let results: Vec<(Vec<String>, Result<Checkout, String>)> = {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(1)
-                .min(work.len());
-            if workers <= 1 || work.len() <= 1 {
-                work.into_iter()
-                    .map(|(remote, names)| {
-                        (names, fetcher.fetch(&remote).map_err(|e| e.to_string()))
-                    })
-                    .collect()
-            } else {
-                let chunk_size = work.len().div_ceil(workers);
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = work
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            s.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|(remote, names)| {
-                                        (
-                                            names.clone(),
-                                            fetcher.fetch(remote).map_err(|e| e.to_string()),
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            // Every ref of a URL uses the same checkout directory: one worker
+            // fetches them all, in order.
+            let groups: Vec<_> = work.chunk_by(|a, b| a.0.url == b.0.url).collect();
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..MAX_PARALLEL_FETCHES.min(groups.len()))
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut done = Vec::new();
+                            while let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed))
+                            {
+                                for (remote, names) in *group {
+                                    let fetched = fetcher.fetch(remote);
+                                    done.push((names.clone(), fetched.map_err(|e| e.to_string())));
+                                }
+                            }
+                            done
                         })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().expect("skill fetch worker panicked"))
-                        .collect()
-                })
-            }
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().expect("skill fetch worker panicked"))
+                    .collect()
+            })
         };
         #[cfg(not(feature = "native"))]
         let results: Vec<(Vec<String>, Result<Checkout, String>)> = work
@@ -1058,5 +1054,83 @@ mod tests {
         );
         // Subsequent checkouts hit the cache and do not re-fetch.
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
+    }
+
+    /// Refs of one URL share a checkout directory: never fetched at once, and
+    /// always in the same order, while other URLs fill the rest of the limit.
+    #[test]
+    fn prefetch_parallel_keeps_refs_of_one_url_in_sequence() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+        #[derive(Default)]
+        struct Seen {
+            running: Vec<String>,
+            peak: usize,
+            overlap: bool,
+            refs: Vec<String>,
+        }
+        #[derive(Default)]
+        struct Waiting(Mutex<Seen>, Condvar);
+        impl UpstreamFetcher for Waiting {
+            fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
+                let mut seen = self.0.lock().unwrap();
+                seen.overlap |= seen.running.contains(&remote.url);
+                seen.running.push(remote.url.clone());
+                seen.peak = seen.peak.max(seen.running.len());
+                seen.refs.extend(remote.git_ref.clone());
+                self.1.notify_all();
+                // Wait for a full set of fetches, then a little for one too many.
+                let full = |s: &mut Seen| s.peak < MAX_PARALLEL_FETCHES;
+                let limit = Duration::from_secs(20);
+                seen = self.1.wait_timeout_while(seen, limit, full).unwrap().0;
+                let more = |s: &mut Seen| s.peak <= MAX_PARALLEL_FETCHES;
+                let grace = Duration::from_millis(50);
+                seen = self.1.wait_timeout_while(seen, grace, more).unwrap().0;
+                let at = seen.running.iter().position(|u| *u == remote.url).unwrap();
+                seen.running.remove(at);
+                if remote.name == "dead" {
+                    return Err(MusterError::Operational("network down".into()));
+                }
+                Ok(Checkout {
+                    dir: PathBuf::from("/tmp/fake"),
+                    commit: format!("commit-for-{}", remote.name),
+                })
+            }
+        }
+
+        let mut text = String::from("version = 1\n[agents.skills]\nsource = \"skills\"\n");
+        let mut names = Vec::new();
+        let mut source = |name: &str, url: &str, git_ref: &str| {
+            text += &format!(
+                "[[agents.skills.remote]]\nname = \"{name}\"\nurl = \"https://example.com/{url}\"\n{git_ref}\n"
+            );
+            names.push(name.to_string());
+        };
+        for i in 0..4 {
+            source(&format!("before-{i}"), &format!("a{i}"), "");
+        }
+        for r in ["v3", "v1", "v2"] {
+            source(r, "mono", &format!("ref = \"{r}\""));
+        }
+        source("dead", "n", "");
+        for i in 0..4 {
+            source(&format!("after-{i}"), &format!("z{i}"), "");
+        }
+        let manifest = Manifest::parse(&text, "muster.toml").unwrap();
+
+        let fetcher = Waiting::default();
+        let mut sources = Sources::new(&manifest, &fetcher);
+        let origins: Vec<&str> = names.iter().map(String::as_str).collect();
+        sources.prefetch_parallel(&origins, &fetcher);
+        for name in &names {
+            match sources.checkout(name) {
+                Ok((_, checkout)) => assert_eq!(checkout.commit, format!("commit-for-{name}")),
+                Err(why) => assert!(name == "dead" && why.contains("network down"), "{name}"),
+            }
+        }
+        let seen = fetcher.0.lock().unwrap();
+        assert_eq!(seen.peak, MAX_PARALLEL_FETCHES);
+        assert!(!seen.overlap, "two refs of one URL were fetched at once");
+        assert_eq!(seen.refs, ["v1", "v2", "v3"]);
     }
 }
