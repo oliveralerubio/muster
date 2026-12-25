@@ -241,7 +241,7 @@ pub(crate) fn lock_after_prefetch(
     };
     drop(lock);
     ctx.progress("Pulling config repo…");
-    ctx.prefetched = git::prefetch(&ctx.config_dir).transpose();
+    ctx.prefetched = git::prefetch(&ctx.config_dir);
     drop(alone);
     // Not worth throwing away for a command that is just finishing.
     crate::lock::acquire(&ctx.state_dir)
@@ -629,7 +629,7 @@ pub(crate) fn transport(
     let mut pulled = Value::Null;
     if do_pull {
         #[cfg(feature = "native")]
-        let prefetched = ctx.prefetched.take().transpose()?;
+        let prefetched = ctx.prefetched.take();
         #[cfg(not(feature = "native"))]
         let prefetched: Option<git::Prefetched> = None;
         if prefetched.is_none() {
@@ -640,7 +640,7 @@ pub(crate) fn transport(
         // machine's own scaffold (documented first join) or a fleet accepted
         // from elsewhere (antirollback boundary).
         let own_scaffold_pin = crate::trust::pin_covers_own_scaffold(ctx);
-        let pull_result = git::pull_after(prefetched.as_ref(), &ctx.config_dir)?;
+        let pull_result = git::pull_after(prefetched, &ctx.config_dir)?;
         // Refuse (and undo) a pull that rolls the fleet back, forges its vault or
         // changes its governance without a valid signature from an authorized signer.
         let joined = matches!(pull_result, Pulled::Joined { .. });

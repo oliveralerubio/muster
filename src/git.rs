@@ -487,12 +487,16 @@ pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
 
 /// [`pull`] that skips its fetch when [`Prefetched::found_nothing_new`].
 pub(crate) fn pull_after(
-    prefetched: Option<&Prefetched>,
+    prefetched: Option<Prefetched>,
     dir: &Path,
 ) -> Result<Pulled, MusterError> {
     require_remote(dir)?;
     ensure_no_pending_operation(dir)?;
-    if !prefetched.is_some_and(|p| p.found_nothing_new(dir)) {
+    let nothing_new = match prefetched {
+        Some(prefetched) => prefetched.found_nothing_new(dir)?,
+        None => false,
+    };
+    if !nothing_new {
         check(dir, &["fetch", "--quiet", REMOTE])?;
     }
     let branch = current_branch(dir)?;
@@ -579,24 +583,29 @@ pub(crate) fn pull_after(
     Ok(Pulled::Updated)
 }
 
-/// What a [`prefetch`] was asked for: the settings of the remote.
+/// What a [`prefetch`] asked and what it was told.
 #[cfg(feature = "native")]
-pub(crate) struct Prefetched(String);
+pub(crate) struct Prefetched {
+    /// [`remote_settings`] from before the download.
+    settings: String,
+    /// `<commit> <branch>` for each branch the remote served, from the
+    /// output of that very download: other processes can move its refs.
+    branches: Result<Vec<String>, MusterError>,
+}
 
 /// Downloads what a [`pull`] is about to ask for, without the mutation lock.
 /// It only adds objects and moves the refs below [`INCOMING`], so no command
 /// sees a difference, and the pull still fetches for itself unless
-/// [`Prefetched::found_nothing_new`]. `None` when it could not help. An error
-/// is the remote's: the pull would meet the same one.
+/// [`Prefetched::found_nothing_new`]. `None` when it could not help.
 #[cfg(feature = "native")]
-pub(crate) fn prefetch(dir: &Path) -> Result<Option<Prefetched>, MusterError> {
-    let settings = remote_settings(dir)?;
+pub(crate) fn prefetch(dir: &Path) -> Option<Prefetched> {
+    let settings = remote_settings(dir).ok()?;
     let mut refspecs = settings
         .split('\0')
         .filter_map(|entry| entry.strip_prefix("remote.origin.fetch\n"));
     let usual = "+refs/heads/*:refs/remotes/origin/*";
     if (refspecs.next(), refspecs.next()) != (Some(usual), None) {
-        return Ok(None);
+        return None;
     }
     let refspec = format!("+refs/heads/*:{INCOMING}*");
     let args = [
@@ -606,7 +615,10 @@ pub(crate) fn prefetch(dir: &Path) -> Result<Option<Prefetched>, MusterError> {
         "-c",
         "maintenance.auto=false",
         "fetch",
-        "--quiet",
+        "--porcelain",
+        "--verbose",
+        // Another command may be fetching right now, and that file is shared.
+        "--no-write-fetch-head",
         "--no-tags",
         "--prune",
         // Empty: the remote-tracking refs stay as they are.
@@ -614,36 +626,66 @@ pub(crate) fn prefetch(dir: &Path) -> Result<Option<Prefetched>, MusterError> {
         REMOTE,
         &refspec,
     ];
-    match check(dir, &args) {
-        Ok(()) => Ok(Some(Prefetched(settings))),
-        // Its own refs were in the way (a killed download still running).
-        Err(e) if e.to_string().contains(INCOMING) => Ok(None),
-        Err(e) => Err(e),
+    let out = run(dir, &args).ok()?;
+    // git before 2.41 refuses `--porcelain` before connecting.
+    if out.status.code() == Some(USAGE_ERROR) {
+        return None;
     }
+    let branches = served_branches(&out.stdout, INCOMING);
+    match succeeded(&args, out) {
+        // Its own refs were in the way (a killed download still running).
+        Err(e) if e.to_string().contains(INCOMING) => None,
+        done => Some(Prefetched {
+            settings,
+            branches: done.map(|()| branches),
+        }),
+    }
+}
+
+/// Exit code of git for an option it does not know.
+#[cfg(feature = "native")]
+const USAGE_ERROR: i32 = 129;
+
+/// The branches in the output of `git fetch --porcelain --verbose`, one
+/// `<flag> <old commit> <new commit> <local ref>` per line.
+#[cfg(feature = "native")]
+fn served_branches(porcelain: &[u8], prefix: &str) -> Vec<String> {
+    String::from_utf8_lossy(porcelain)
+        .lines()
+        // `-` was pruned and `!` refused.
+        .filter(|line| !line.starts_with(['-', '!']))
+        .filter_map(|line| {
+            let mut fields = line.get(2..)?.splitn(3, ' ').skip(1);
+            let commit = fields.next()?;
+            let branch = fields.next()?.strip_prefix(prefix)?;
+            Some(format!("{commit} {branch}"))
+        })
+        .collect()
 }
 
 #[cfg(feature = "native")]
 impl Prefetched {
     /// Whether the remote served exactly what this repository already had
     /// fetched, and still would be asked for the same: fetching again would
-    /// change nothing.
-    pub(crate) fn found_nothing_new(&self, dir: &Path) -> bool {
-        let branches = |prefix: &str| {
-            let format = "--format=%(objectname) %(refname)";
-            let out = run(dir, &["for-each-ref", format, prefix]).ok()?;
-            let text = String::from_utf8(out.stdout).ok()?;
-            let head = format!(" {prefix}HEAD");
-            out.status.success().then(|| {
-                text.lines()
-                    .filter(|line| !line.ends_with(&head))
-                    .map(|line| line.replacen(prefix, "", 1))
-                    .collect::<Vec<_>>()
-            })
-        };
-        let served = branches(INCOMING).unwrap_or_default();
-        !served.is_empty()
-            && Some(served) == branches(&format!("refs/remotes/{REMOTE}/"))
-            && remote_settings(dir).is_ok_and(|now| now == self.0)
+    /// change nothing. An error of the download is only the pull's own when
+    /// the remote is still the one that caused it.
+    fn found_nothing_new(self, dir: &Path) -> Result<bool, MusterError> {
+        if !remote_settings(dir).is_ok_and(|now| now == self.settings) {
+            return Ok(false);
+        }
+        let mut served = self.branches?;
+        let prefix = format!("refs/remotes/{REMOTE}/");
+        let format = "--format=%(objectname) %(refname)";
+        let out = run(dir, &["for-each-ref", format, &prefix])?;
+        let refs = String::from_utf8_lossy(&out.stdout);
+        let mut tracked: Vec<String> = refs
+            .lines()
+            .map(|line| line.replacen(&prefix, "", 1))
+            .filter(|line| !line.ends_with(" HEAD"))
+            .collect();
+        served.sort();
+        tracked.sort();
+        Ok(out.status.success() && !served.is_empty() && served == tracked)
     }
 }
 
@@ -653,8 +695,8 @@ pub(crate) enum Prefetched {}
 
 #[cfg(not(feature = "native"))]
 impl Prefetched {
-    fn found_nothing_new(&self, _: &Path) -> bool {
-        match *self {}
+    fn found_nothing_new(self, _: &Path) -> Result<bool, MusterError> {
+        match self {}
     }
 }
 
@@ -1224,7 +1266,10 @@ fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
 }
 
 fn check(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
-    let out = run(dir, args)?;
+    succeeded(args, run(dir, args)?)
+}
+
+fn succeeded(args: &[&str], out: Output) -> Result<(), MusterError> {
     if out.status.success() {
         Ok(())
     } else {
