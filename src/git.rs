@@ -463,7 +463,7 @@ pub fn push(dir: &Path) -> Result<(), MusterError> {
     }
     let branch = current_branch(dir)?;
     let refspec = format!("HEAD:refs/heads/{branch}");
-    check(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
+    check_network(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
 }
 
 /// Whether `error` is a [`push`] git refused because the remote gained commits
@@ -481,7 +481,7 @@ pub fn push_was_behind(error: &MusterError) -> bool {
 pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
     require_remote(dir)?;
     ensure_no_pending_operation(dir)?;
-    check(dir, &["fetch", "--quiet", REMOTE])?;
+    check_network(dir, &["fetch", "--quiet", REMOTE])?;
     let branch = current_branch(dir)?;
     let upstream = format!("{REMOTE}/{branch}");
     let upstream_ref = format!("refs/remotes/{upstream}");
@@ -587,7 +587,7 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
         let target = git_ref.unwrap_or("HEAD");
         let mut args = SOURCE_TRANSPORT.to_vec();
         args.extend(["fetch", "--quiet", "--depth", "1", "--", REMOTE, target]);
-        check(dest, &args)?;
+        check_network(dest, &args)?;
         check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
     } else {
         if crate::platform::exists(&dest) {
@@ -604,7 +604,7 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
             args.extend(["--branch", r]);
         }
         args.extend(["--", url, &dest_text]);
-        check(parent, &args)?;
+        check_network(parent, &args)?;
     }
     head_commit(dest)
 }
@@ -757,7 +757,7 @@ pub fn rebuild(dir: &Path, url: &str, aside: &Path) -> Result<(), MusterError> {
         .map_err(|e| MusterError::Operational(format!("{}: {e}", aside.display())))?;
     init_repo(dir)?;
     check(dir, &["remote", "add", REMOTE, url])?;
-    check(dir, &["fetch", "--quiet", REMOTE])?;
+    check_network(dir, &["fetch", "--quiet", REMOTE])?;
     let upstream = format!("{REMOTE}/{MAIN_BRANCH}");
     if run(dir, &["rev-parse", "--verify", "--quiet", &upstream])?
         .status
@@ -1110,21 +1110,95 @@ fn quoted_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
+    run_with(dir, args, &[])
+}
+
+fn run_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Output, MusterError> {
     // The WebAssembly build has no processes: an in-memory git interprets
     // the same arguments (see `platform::memgit`).
     #[cfg(not(feature = "native"))]
-    return Ok(crate::platform::memgit::run(dir, args));
+    {
+        let _ = env;
+        Ok(crate::platform::memgit::run(dir, args))
+    }
     #[cfg(feature = "native")]
     Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
+        .envs(env.iter().copied())
         .output()
         .map_err(|e| MusterError::Unavailable(format!("cannot run git: {e}")))
 }
 
 fn check(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
-    let out = run(dir, args)?;
+    succeeded(args, run(dir, args)?)
+}
+
+/// [`check`] for a command that talks to a remote: one that goes silent fails
+/// instead of blocking this machine for good.
+fn check_network(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
+    #[cfg(feature = "native")]
+    let limits = silence_limits(dir);
+    #[cfg(not(feature = "native"))]
+    let limits = [];
+    succeeded(args, run_with(dir, args, &limits)?)
+}
+
+/// Plain `ssh` plus the limits the user's ssh config leaves unset (`ssh -G`
+/// reads it without connecting). They measure silence, not duration: a slow
+/// link that still answers is never cut. A jump host's own handshake counts as
+/// connecting, so it gets longer. git appends the arguments.
+#[cfg(feature = "native")]
+const SSH_WITH_LIMITS: &str = r#"muster_ssh() {
+  set_=$(ssh -G "$@" </dev/null 2>/dev/null | tr '\n' ';')
+  wait_=30
+  case ";$set_" in
+    *";proxyjump none;"*|*";proxycommand none;"*) ;;
+    *";proxyjump "*|*";proxycommand "*) wait_=60 ;;
+  esac
+  case ";$set_" in *";serveraliveinterval 0;"*) set -- -o ServerAliveInterval=15 "$@" ;; esac
+  case ";$set_" in *";connecttimeout none;"*) set -- -o ConnectTimeout=$wait_ "$@" ;; esac
+  exec ssh "$@"
+}; muster_ssh"#;
+
+/// Environment that makes git give up on a remote that stays silent for about
+/// a minute. Whatever the user configured for ssh or http is left alone.
+#[cfg(feature = "native")]
+fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
+    let keys = r"^(core\.sshcommand|ssh\.variant|http\.(.*\.)?lowspeed(limit|time))$";
+    let configured = match run(dir, &["config", "--name-only", "--get-regexp", keys]) {
+        // Exit code 1: none of them is set.
+        Ok(out) if matches!(out.status.code(), Some(0 | 1)) => {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+        _ => return Vec::new(),
+    };
+    let set = |key: &str| std::env::var_os(key).is_some();
+    let own_http = configured.lines().any(|key| key.starts_with("http."));
+    let own_ssh = configured.lines().any(|key| !key.starts_with("http."))
+        || set("GIT_SSH")
+        || set("GIT_SSH_VARIANT")
+        // Plain `ssh` is what git runs by default.
+        || std::env::var_os("GIT_SSH_COMMAND").is_some_and(|command| command != "ssh");
+    let mut limits = Vec::new();
+    if !own_ssh {
+        limits.extend([
+            ("GIT_SSH_COMMAND", SSH_WITH_LIMITS),
+            ("GIT_SSH_VARIANT", "ssh"),
+        ]);
+    }
+    if !(own_http || set("GIT_HTTP_LOW_SPEED_LIMIT") || set("GIT_HTTP_LOW_SPEED_TIME")) {
+        // One byte per second: a server that is still working sends keepalives.
+        limits.extend([
+            ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
+            ("GIT_HTTP_LOW_SPEED_TIME", "60"),
+        ]);
+    }
+    limits
+}
+
+fn succeeded(args: &[&str], out: Output) -> Result<(), MusterError> {
     if out.status.success() {
         Ok(())
     } else {

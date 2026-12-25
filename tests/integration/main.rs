@@ -62,6 +62,8 @@ mod test_fleet_state;
 mod test_git_main_branch;
 #[path = "../test_git_pending_operation.rs"]
 mod test_git_pending_operation;
+#[path = "../test_git_silence_limits.rs"]
+mod test_git_silence_limits;
 #[path = "../test_hardening.rs"]
 mod test_hardening;
 #[path = "../test_hub_invite.rs"]
