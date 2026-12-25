@@ -249,7 +249,13 @@ impl Shell<'_> {
 
 fn copy_exe(to: &Path) -> std::path::PathBuf {
     fs::create_dir_all(to.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_muster"), to).unwrap();
+    // Not `fs::copy`: a command that another test starts meanwhile would keep
+    // the copy open for writing, and it could not run ("text file busy").
+    let copied = std::process::Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_muster"))
+        .arg(to)
+        .status();
+    assert!(copied.unwrap().success());
     fs::canonicalize(to).unwrap()
 }
 
