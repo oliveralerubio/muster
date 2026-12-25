@@ -1908,7 +1908,7 @@ fn checking_a_long_history_starts_no_more_git_processes_than_a_short_one() {
     let behind = |pins: &[Vec<u8>], n: usize| pins[pins.len() - 1 - n].clone();
     let expected = git_commands(&short, Some(&behind(&short_pins, 2)));
     assert!(
-        expected.iter().any(|c| c.contains("log --reverse")),
+        expected.iter().any(|c| c.contains(" log ")),
         "the history was not read: {expected:?}"
     );
     for (what, commands) in [
@@ -1931,37 +1931,43 @@ fn checking_a_long_history_starts_no_more_git_processes_than_a_short_one() {
     }
 }
 
-/// Git may die in the middle of the history or cut a reply short: the walk
-/// then reads the rest file by file. When that fails too, the state is
-/// refused; a shorter history is never taken as the whole one.
+/// Git may die while it answers the batch, cut its output short or answer
+/// nonsense: the history is then read file by file. When that fails too, the
+/// state is refused; a shorter history is never taken as the whole one.
 #[test]
 fn a_git_that_dies_while_reading_the_history_never_shortens_it() {
     let (env, pins) = long_history(6);
     let current = pins.last().unwrap();
     let trust = state_dir(&env).join("trust.json");
-    // The batch answers only the first request, then breaks in three ways.
-    let batch = |then: &str| {
-        format!(
-            "if [ \"$3 $4\" = 'cat-file --batch' ]; then\n\
-             read -r first; echo \"$first\" | \"$real\" \"$@\"\n\
-             read -r second; {then}; exit 1\nfi"
-        )
-    };
-    let breaks = [
-        ":",
-        "echo '0123 blob 5000'; echo cut",
-        "echo '0123 blob nonsense'",
-    ];
-    for then in breaks {
-        wrap_git(&env, &batch(then));
+    let log = env.path().join("git.log");
+    let run = |then: &str, more: &str| {
+        let script = format!("if [ \"$3 $4\" = 'cat-file --batch' ]; then\n{then}\nfi{more}");
+        wrap_git(&env, &script);
         std::fs::write(&trust, &pins[1]).unwrap();
+        std::fs::write(&log, "").unwrap();
+    };
+    // A git that reads every request before it answers is a working one.
+    run("all=$(cat); echo \"$all\" | \"$real\" \"$@\"; exit", "");
+    ok(&env, &["secret", "get", "native://team/s0"]);
+    assert_eq!(&std::fs::read(&trust).unwrap(), current);
+    assert!(!std::fs::read_to_string(&log).unwrap().contains(" show "));
+
+    for then in [
+        "exit 1",
+        "\"$real\" \"$@\"; exit 1",
+        "\"$real\" \"$@\" | head -c 1500; exit 0",
+        "\"$real\" \"$@\"; echo more; exit 0",
+        "cat > /dev/null; echo '0123 blob 5000'; echo cut; exit 0",
+        "cat > /dev/null; echo '0123 blob nonsense'; exit 0",
+        "kill -9 $$",
+    ] {
+        run(then, "");
         ok(&env, &["secret", "get", "native://team/s0"]);
         assert_eq!(&std::fs::read(&trust).unwrap(), current, "{then}");
-    }
-    for then in breaks {
-        let no_show = "\nif [ \"$3\" = show ]; then exit 128; fi";
-        wrap_git(&env, &(batch(then) + no_show));
-        std::fs::write(&trust, &pins[1]).unwrap();
+        let commands = std::fs::read_to_string(&log).unwrap();
+        assert!(commands.contains(" show "), "{then}: {commands}");
+
+        run(then, "\nif [ \"$3\" = show ]; then exit 128; fi");
         let (code, raw) = fail(&env, &["secret", "get", "native://team/s0"]);
         assert_eq!(code, 5, "{raw}");
         assert!(

@@ -897,6 +897,54 @@ fn verify_chain(
     state: &FleetState,
     manifest: &Manifest,
 ) -> Result<Chain, MusterError> {
+    let full = |min| history_chain(config_dir, min, state, manifest);
+    // The next epoch needs no history, so there is nothing to read quickly.
+    #[cfg(feature = "native")]
+    if state.payload.epoch != pin.epoch + 1 {
+        let quick = |min| recent_chain(config_dir, min, state, manifest, &crate::git::each_file_at);
+        return accepted_or(
+            |c: &Chain| c.outcome == Transition::Accepted,
+            |history| verify_chain_in(history, config_dir, pin, state, manifest),
+            &quick,
+            &full,
+        );
+    }
+    verify_chain_in(&full, config_dir, pin, state, manifest)
+}
+
+/// Signed states by epoch, each with the `muster.toml` committed with it.
+type History = BTreeMap<u64, (FleetState, Manifest)>;
+
+/// Reads the history from an epoch on.
+type ReadHistory<'a> = &'a dyn Fn(u64) -> Result<History, MusterError>;
+
+/// Decides on the history `quick` reads and keeps the decision only if it is
+/// `accepted`; every other one (refused, pending, nothing read) is taken again
+/// on the history `full` reads. `quick` must therefore check every signature,
+/// `prev` link and governance digest it hands on, as `full` does: with those
+/// an accepted chain proves the same whoever read it, and leaving something
+/// out can cost time but never change a decision.
+#[cfg(feature = "native")]
+fn accepted_or<T>(
+    accepted: impl Fn(&T) -> bool,
+    decide: impl Fn(ReadHistory) -> Result<T, MusterError>,
+    quick: ReadHistory,
+    full: ReadHistory,
+) -> Result<T, MusterError> {
+    match decide(quick) {
+        Ok(decision) if accepted(&decision) => Ok(decision),
+        _ => decide(full),
+    }
+}
+
+/// [`verify_chain`] on the history `history` reads.
+fn verify_chain_in(
+    history: ReadHistory,
+    config_dir: &Path,
+    pin: &TrustAnchor,
+    state: &FleetState,
+    manifest: &Manifest,
+) -> Result<Chain, MusterError> {
     if state.payload.epoch == pin.epoch + 1 {
         return Ok(Chain {
             outcome: check_transition(&pin.as_prior(), state, manifest)?,
@@ -916,7 +964,7 @@ fn verify_chain(
             state.payload.epoch
         )));
     }
-    let by_epoch = history_chain(config_dir, pin.epoch + 1, state, manifest)?;
+    let by_epoch = history(pin.epoch + 1)?;
     let mut prior = pin.as_prior();
     let mut outcome = Transition::Accepted;
     let mut accepted: Option<(FleetState, Manifest)> = None;
@@ -990,9 +1038,8 @@ pub(crate) fn history_chain(
     head_manifest: &Manifest,
 ) -> Result<BTreeMap<u64, (FleetState, Manifest)>, MusterError> {
     let mut candidates: BTreeMap<String, (FleetState, Manifest)> = BTreeMap::new();
-    let mut files = crate::git::FileReader::new(config_dir);
     for commit in crate::git::commits_touching_oldest_first(config_dir, STATE_FILE)? {
-        let Some(text) = files.file_at(&commit, STATE_FILE) else {
+        let Some(text) = crate::git::file_at(config_dir, &commit, STATE_FILE) else {
             continue;
         };
         let Ok(mut past) = serde_json::from_str::<FleetState>(&text) else {
@@ -1015,7 +1062,9 @@ pub(crate) fn history_chain(
             }
             continue;
         }
-        let Some(manifest_text) = files.file_at(&commit, crate::manifest::FILE_NAME) else {
+        let Some(manifest_text) =
+            crate::git::file_at(config_dir, &commit, crate::manifest::FILE_NAME)
+        else {
             continue;
         };
         let Ok(past_manifest) = Manifest::parse(&manifest_text, crate::manifest::FILE_NAME) else {
@@ -1042,6 +1091,72 @@ pub(crate) fn history_chain(
     Ok(chain)
 }
 
+/// Reads the file at each commit; see [`crate::git::each_file_at`].
+#[cfg(feature = "native")]
+type ReadFiles<'a> = &'a dyn Fn(&Path, &[&str], &str, &mut dyn FnMut(Option<String>)) -> Option<()>;
+
+/// The chain [`history_chain`] gives, read from the newest commits only and
+/// with three git processes in all. It keeps the newest version of each state
+/// instead of merging them and gives up on anything out of the ordinary, so
+/// only [`accepted_or`] may use it.
+#[cfg(feature = "native")]
+fn recent_chain(
+    config_dir: &Path,
+    min: u64,
+    head: &FleetState,
+    head_manifest: &Manifest,
+    read: ReadFiles,
+) -> Result<History, MusterError> {
+    let chain = || {
+        let steps = usize::try_from(head.payload.epoch.checked_sub(min)?).ok()?;
+        // Room for the commits that only add a co-signature.
+        let limit = steps.saturating_mul(4).saturating_add(8);
+        let commits = crate::git::commits_touching(config_dir, STATE_FILE, limit);
+        let commits: Vec<&str> = commits.iter().map(String::as_str).collect();
+        let mut newest: BTreeMap<String, (&str, FleetState)> = BTreeMap::new();
+        let mut at = commits.iter().copied();
+        read(config_dir, &commits, STATE_FILE, &mut |text| {
+            let past = text.and_then(|t| serde_json::from_str::<FleetState>(&t).ok());
+            let (Some(commit), Some(past)) = (at.next(), past) else {
+                return;
+            };
+            if (min..head.payload.epoch).contains(&past.payload.epoch) {
+                if let Ok(hash) = past.payload_hash() {
+                    newest.entry(hash).or_insert((commit, past));
+                }
+            }
+        })?;
+        // Not sized by `steps`: the epoch is whatever the repository claims.
+        let (mut commits, mut states) = (Vec::new(), Vec::new());
+        let mut want = head.payload.prev.clone();
+        for epoch in (min..head.payload.epoch).rev() {
+            let (commit, mut past) = newest.remove(want.as_ref()?)?;
+            if past.payload.epoch != epoch || past.verify_signature().is_err() {
+                return None;
+            }
+            past.retain_valid_cosignatures();
+            want = past.payload.prev.clone();
+            commits.push(commit);
+            states.push(past);
+        }
+        let mut chain = History::new();
+        chain.insert(head.payload.epoch, (head.clone(), head_manifest.clone()));
+        let mut states = states.into_iter();
+        let file = crate::manifest::FILE_NAME;
+        read(config_dir, &commits, file, &mut |text| {
+            let manifest = text.and_then(|t| Manifest::parse(&t, file).ok());
+            let (Some(past), Some(manifest)) = (states.next(), manifest) else {
+                return;
+            };
+            if governance_digest(&manifest).ok().as_ref() == Some(&past.payload.governance) {
+                chain.insert(past.payload.epoch, (past, manifest));
+            }
+        })?;
+        (chain.len() - 1 == steps).then_some(chain)
+    };
+    chain().ok_or_else(|| MusterError::Operational("no quick read of the history".into()))
+}
+
 /// A machine with no pin must not adopt authority from a history that was
 /// never accepted. The history is evaluated as one forward sequence of
 /// transitions from genesis (epoch 1, `prev` empty, signed by a key its own
@@ -1056,7 +1171,32 @@ fn bootstrap_hold(
     state: &FleetState,
     manifest: &Manifest,
     expect_state: Option<&str>,
-) -> Result<Option<(Transition, FleetState, Manifest)>, MusterError> {
+) -> Result<Option<Held>, MusterError> {
+    let full = |min| history_chain(config_dir, min, state, manifest);
+    #[cfg(feature = "native")]
+    {
+        let quick = |min| recent_chain(config_dir, min, state, manifest, &crate::git::each_file_at);
+        accepted_or(
+            Option::is_none,
+            |history| bootstrap_hold_in(history, config_dir, state, expect_state),
+            &quick,
+            &full,
+        )
+    }
+    #[cfg(not(feature = "native"))]
+    bootstrap_hold_in(&full, config_dir, state, expect_state)
+}
+
+/// The first outcome that was not accepted, with the newest accepted state.
+type Held = (Transition, FleetState, Manifest);
+
+/// [`bootstrap_hold`] on the history `history` reads.
+fn bootstrap_hold_in(
+    history: ReadHistory,
+    config_dir: &Path,
+    state: &FleetState,
+    expect_state: Option<&str>,
+) -> Result<Option<Held>, MusterError> {
     let epoch = state.payload.epoch;
     let refuse = |why: String| {
         MusterError::Security(format!(
@@ -1090,7 +1230,7 @@ fn bootstrap_hold(
             "its state is at epoch {epoch} but there is no git history to check the admin signatures              of its changes"
         )));
     }
-    let chain = history_chain(config_dir, 1, state, manifest)?;
+    let chain = history(1)?;
     // An origin named out of band is the only possible origin; otherwise the
     // forward chain starts at genesis.
     let origin = match &pinned_origin {
@@ -2953,6 +3093,28 @@ mod tests {
         );
     }
 
+    /// The epoch is a number the repository chose: a huge one is refused like
+    /// any other jump, for a pinned machine and for a new one.
+    #[test]
+    fn a_huge_epoch_is_refused() {
+        let f = jump_fixture(false);
+        let honest = FleetState::load(&f.config).unwrap().unwrap();
+        for epoch in [1 << 40, 1 << 60, u64::MAX] {
+            let payload = StatePayload {
+                epoch,
+                ..honest.payload.clone()
+            };
+            let state = FleetState::sign(payload, &f.signer).unwrap();
+            state.save(&f.config).unwrap();
+            f.commit();
+            let msg = message(f.verify().unwrap_err());
+            assert!(msg.contains("missing from the repository history"), "{msg}");
+            let fresh = tempdir().unwrap();
+            let msg = message(verify(&f.config, fresh.path(), &f.manifest, None).unwrap_err());
+            assert!(msg.contains("missing from the repository history"), "{msg}");
+        }
+    }
+
     fn team_fixture() -> (Fixture, TempDir, Signer) {
         let mut f = fixture();
         git_in(&f.config, &["init", "-q"]);
@@ -4552,5 +4714,377 @@ mod tests {
     fn quorate_restore(f: &Fixture, state: &FleetState) {
         state.save(&f.config).unwrap();
         f.commit();
+    }
+
+    /// A deterministic source of small choices.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % sides
+        }
+    }
+
+    /// A commit of the random history: the files it holds and its parents.
+    struct Step {
+        state: Option<String>,
+        manifest: Option<String>,
+        parents: Vec<usize>,
+    }
+
+    /// Commits `steps` to a new repository with one git process.
+    fn import(dir: &Path, steps: &[Step]) {
+        use std::io::Write;
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        let mut input = String::new();
+        for (i, step) in steps.iter().enumerate() {
+            input += &format!(
+                "commit refs/heads/main\nmark :{}\ncommitter t <t@t> {i} +0000\ndata 0\n",
+                i + 1
+            );
+            for (n, parent) in step.parents.iter().enumerate() {
+                let kind = if n == 0 { "from" } else { "merge" };
+                input += &format!("{kind} :{}\n", parent + 1);
+            }
+            input += "deleteall\n";
+            for (name, text) in [
+                (STATE_FILE, &step.state),
+                (crate::manifest::FILE_NAME, &step.manifest),
+            ] {
+                if let Some(text) = text {
+                    input += &format!("M 644 inline {name}\ndata {}\n{text}\n", text.len());
+                }
+            }
+        }
+        let mut child = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "fastimport.unpackLimit=100000"])
+            .args(["fast-import", "--quiet", "--force"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+    }
+
+    struct RandomFleet {
+        dir: TempDir,
+        head: FleetState,
+        manifest: Manifest,
+        pins: Vec<TrustAnchor>,
+    }
+
+    /// A fleet of two admins (one or two approvals required) whose history
+    /// mixes honest changes with what a repository can hold besides them.
+    fn random_fleet(dice: &mut Dice) -> RandomFleet {
+        let signers = [1, 2, 3].map(|seed| Signer::from_seed(&[seed; 32]));
+        let mut manifest = Manifest::new();
+        for (name, signer) in ["alice", "bob"].into_iter().zip(&signers) {
+            let node = format!("{name}-node");
+            let machine = machine_for(signer, &format!("age1{name}"));
+            manifest.machines.insert(node.clone(), machine);
+            manifest.members.insert(
+                name.into(),
+                Member {
+                    role: Role::Admin,
+                    status: MemberStatus::Active,
+                    machines: vec![node],
+                    ..Member::default()
+                },
+            );
+        }
+        manifest.team = Some(TeamConfig {
+            required_approvals: 1 + dice.roll(2) as u32,
+        });
+        let scratch = tempdir().unwrap();
+        let toml = |m: &Manifest| {
+            m.save(scratch.path()).unwrap();
+            fs::read_to_string(scratch.path().join(crate::manifest::FILE_NAME)).unwrap()
+        };
+        let json = |s: &FleetState| serde_json::to_string(s).unwrap();
+        let mut steps: Vec<Step> = Vec::new();
+        let mut add = |state: Option<String>, manifest: Option<String>, merge: Option<usize>| {
+            let mut parents: Vec<usize> = steps.len().checked_sub(1).into_iter().collect();
+            parents.extend(merge.filter(|m| !parents.contains(m)));
+            steps.push(Step {
+                state,
+                manifest,
+                parents,
+            });
+            steps.len() - 1
+        };
+        let mut pins = Vec::new();
+        let mut head: Option<FleetState> = None;
+        let mut older = (String::new(), String::new());
+        // Most histories are honest up to one odd thing, so that every
+        // outcome is common.
+        let epochs = 3 + dice.roll(6);
+        let (odd_at, odd) = (dice.roll(epochs * 2), dice.roll(3));
+        // A governance change near the end that only its author signed.
+        let lone_at = [0, epochs - dice.roll(3)][dice.roll(2)];
+        for epoch in 1..=epochs {
+            let governance = epoch == lone_at || dice.roll(3) == 0;
+            if governance {
+                manifest.revoked_recipients.push(format!("age1gone{epoch}"));
+            } else {
+                // Not signed: two manifests with one digest.
+                manifest
+                    .machines
+                    .get_mut("alice-node")
+                    .unwrap()
+                    .muster_version = format!("0.1.{epoch}");
+            }
+            let odd = (epoch == odd_at).then_some(odd);
+            // Signed by a stranger...
+            let signer = if odd == Some(0) { 2 } else { dice.roll(2) };
+            let mut state = FleetState::sign(
+                StatePayload {
+                    version: 1,
+                    epoch: epoch as u64,
+                    prev: head.as_ref().map(|h| h.payload_hash().unwrap()),
+                    governance: governance_digest(&manifest).unwrap(),
+                    vault: BTreeMap::from([("app".into(), format!("v{}", dice.roll(4)))]),
+                    vault_meta: BTreeMap::new(),
+                    enrollments: vec![],
+                    checkpoint: false,
+                    signer: signers[signer].public(),
+                },
+                &signers[signer],
+            )
+            .unwrap();
+            // ... not signed at all, or only ever beside other governance.
+            if odd == Some(1) {
+                state.signature = "00".repeat(64);
+            }
+            let mut other = manifest.clone();
+            other.revoked_recipients.push("age1other".into());
+            let text = toml(if odd == Some(2) { &other } else { &manifest });
+            let first = add(Some(json(&state)), Some(text.clone()), None);
+            if epoch != lone_at {
+                state.add_cosignature(&signers[1 - signer.min(1)]).unwrap();
+                add(Some(json(&state)), Some(text.clone()), None);
+            }
+            match dice.roll(12) {
+                0 => {
+                    add(None, Some(text.clone()), None);
+                }
+                1 => {
+                    add(Some(json(&state)), None, None);
+                }
+                2 => {
+                    add(Some("{ not a state".into()), Some("= no".into()), None);
+                }
+                3 => {
+                    // Junk signatures, and the co-signature gone again.
+                    let mut junk = state.clone();
+                    junk.cosignatures = vec![Cosignature {
+                        signer: signers[1].public(),
+                        signature: "00".repeat(64),
+                    }];
+                    add(Some(json(&junk)), Some(text.clone()), None);
+                }
+                4 => {
+                    // Another signed state at this epoch.
+                    let mut payload = state.payload.clone();
+                    payload.vault.insert("fork".into(), "x".into());
+                    let fork = FleetState::sign(payload, &signers[signer]).unwrap();
+                    add(Some(json(&fork)), Some(text.clone()), None);
+                }
+                5 => {
+                    let mut forged = state.clone();
+                    forged.payload.vault.insert("forged".into(), "x".into());
+                    add(Some(json(&forged)), Some(text.clone()), None);
+                }
+                6 => {
+                    // The same state beside governance it did not sign.
+                    add(Some(json(&state)), Some(toml(&other)), None);
+                }
+                7 => {
+                    add(Some(older.0.clone()), Some(older.1.clone()), Some(first));
+                }
+                8 => {
+                    add(Some(json(&state)), Some(text.clone()), Some(0));
+                }
+                9 => {
+                    let pretty = serde_json::to_string_pretty(&state).unwrap();
+                    add(Some(pretty), Some(text.clone()), None);
+                }
+                _ => {}
+            }
+            pins.push(TrustAnchor::for_state(&state, &manifest, false).unwrap());
+            older = (json(&state), text);
+            head = Some(state);
+        }
+        let dir = tempdir().unwrap();
+        import(dir.path(), &steps);
+        RandomFleet {
+            dir,
+            head: head.unwrap(),
+            manifest,
+            pins,
+        }
+    }
+
+    /// What git answers for a path at some commits.
+    type Answers = std::cell::RefCell<BTreeMap<(String, String), Vec<Option<String>>>>;
+
+    /// What `git cat-file --batch` really answers, then broken in one way.
+    fn broken_batch(
+        answers: &Answers,
+        (dir, commits, path): (&Path, &[&str], &str),
+        visit: &mut dyn FnMut(Option<String>),
+        fault: usize,
+        mut dice: Dice,
+    ) -> Option<()> {
+        let key = (commits.concat(), path.to_owned());
+        if !answers.borrow().contains_key(&key) {
+            let mut files = Vec::new();
+            crate::git::each_file_at(dir, commits, path, &mut |file| files.push(file))?;
+            answers.borrow_mut().insert(key.clone(), files);
+        }
+        let mut replies: Vec<Vec<u8>> = answers.borrow()[&key]
+            .iter()
+            .zip(commits)
+            .map(|(file, commit)| match file {
+                Some(f) => format!("0123 blob {}\n{f}\n", f.len()).into_bytes(),
+                None => format!("{commit}:{path} missing\n").into_bytes(),
+            })
+            .collect();
+        let (a, b) = (dice.roll(replies.len()), dice.roll(replies.len()));
+        match fault {
+            1 => replies.swap(a, b),
+            2 => replies[a] = replies[b].clone(),
+            3 => drop(replies.remove(a)),
+            4 => replies[a] = format!("{}:{path} missing\n", commits[a]).into_bytes(),
+            5 => replies[a] = b"0123 blob 2\n{}\n".to_vec(),
+            _ => {}
+        }
+        let mut bytes = replies.concat();
+        let at = dice.roll(bytes.len());
+        match fault {
+            6 => bytes.truncate(at),
+            7 => bytes[at] ^= 1 << dice.roll(7),
+            8 => bytes = b"nonsense".to_vec(),
+            _ => {}
+        }
+        let requests: Vec<String> = commits.iter().map(|c| format!("{c}:{path}")).collect();
+        crate::git::read_batch(&mut &bytes[..], &requests, visit)
+    }
+
+    /// Over random histories, and with git answering the batch right or wrong
+    /// in any way, the quick walk gives the decision and the error that the
+    /// full one gives, for every pin and for none.
+    #[test]
+    fn the_quick_walk_never_changes_a_decision() {
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
+        // Decisions seen: accepted by the quick walk, accepted by the full
+        // one after it, pending, refused.
+        let mut seen = [0; 4];
+        for case in 0..32 {
+            let fleet = random_fleet(&mut dice);
+            let (dir, head) = (fleet.dir.path(), &fleet.head);
+            if case % 4 == 3 {
+                damage_an_object(dir, &mut dice);
+            }
+            let answers = Answers::default();
+            let last = fleet.pins.len() - 1;
+            let mut pins: Vec<Option<&TrustAnchor>> = vec![None];
+            pins.extend(fleet.pins[..last - 1].iter().map(Some));
+            for pin in pins {
+                let min = pin.map_or(1, |p| p.epoch + 1);
+                let read = history_chain(dir, min, head, &fleet.manifest);
+                let full_reads = std::cell::Cell::new(0);
+                let full = |_: u64| {
+                    full_reads.set(full_reads.get() + 1);
+                    match &read {
+                        Ok(history) => Ok(history.clone()),
+                        Err(e) => Err(MusterError::Security(e.to_string())),
+                    }
+                };
+                // `None`: accepted; otherwise what was decided instead.
+                let decide = |history: ReadHistory| -> Result<Option<String>, MusterError> {
+                    Ok(match pin {
+                        Some(pin) => {
+                            let chain = verify_chain_in(history, dir, pin, head, &fleet.manifest)?;
+                            let accepted = chain.accepted.map(|(s, _)| s);
+                            (chain.outcome != Transition::Accepted).then(|| {
+                                format!("{:?} {accepted:?} {}", chain.outcome, chain.prior.hash)
+                            })
+                        }
+                        None => bootstrap_hold_in(history, dir, head, None)?
+                            .map(|(outcome, state, _)| format!("{outcome:?} {state:?}")),
+                    })
+                };
+                let expected = decide(&full).map_err(|e| e.to_string());
+                let faults = [0, 1 + dice.roll(8), 1 + dice.roll(8), 1 + dice.roll(8)];
+                for fault in faults {
+                    let seed = 1 + dice.roll(1 << 30) as u64;
+                    let quick = |min| {
+                        let batch =
+                            |dir: &Path,
+                             commits: &[&str],
+                             path: &str,
+                             visit: &mut dyn FnMut(Option<String>)| {
+                                broken_batch(
+                                    &answers,
+                                    (dir, commits, path),
+                                    visit,
+                                    fault,
+                                    Dice(seed),
+                                )
+                            };
+                        recent_chain(dir, min, head, &fleet.manifest, &batch)
+                    };
+                    full_reads.set(0);
+                    let got = accepted_or(Option::is_none, decide, &quick, &full)
+                        .map_err(|e| e.to_string());
+                    assert_eq!(got, expected, "case {case}, epoch {min}, fault {fault}");
+                    let kind = match (&got, full_reads.get()) {
+                        (Ok(None), 0) => 0,
+                        (Ok(None), _) => 1,
+                        (Ok(Some(_)), _) => 2,
+                        (Err(_), _) => 3,
+                    };
+                    seen[kind] += 1;
+                }
+            }
+        }
+        println!("quick, full, pending, refused: {seen:?}");
+        assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
+    }
+
+    /// Cuts, empties or overwrites one loose object of the repository.
+    fn damage_an_object(dir: &Path, dice: &mut Dice) {
+        use std::os::unix::fs::PermissionsExt;
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-list", "--objects", "--all", "--"])
+            .args([STATE_FILE, crate::manifest::FILE_NAME])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8(out.stdout).unwrap();
+        let blobs: Vec<&str> = listed
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(_, name)| !name.is_empty())
+            .map(|(id, _)| id)
+            .collect();
+        let id = blobs[dice.roll(blobs.len())];
+        let object = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let whole = fs::read(&object).unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+        let bytes = match dice.roll(3) {
+            0 => &whole[..0],
+            1 => &whole[..whole.len() / 2],
+            _ => b"junk",
+        };
+        fs::write(&object, bytes).unwrap();
     }
 }
