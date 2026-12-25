@@ -376,6 +376,54 @@ fn list_works_offline_from_lock_and_cache() {
     assert_eq!(mine["status"], "local");
 }
 
+/// A reference file that is not UTF-8 makes reading it fail, so it shows
+/// whether `skill list` opened it.
+#[test]
+fn list_reads_only_skill_md_of_unpinned_skills() {
+    let env = initialized();
+    ok(&env, &["skill", "add", "pinned"]);
+    let dir = skills_dir(&env);
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    write("mine/SKILL.md", PDF_V1.as_bytes());
+    write("mine/references/blob.bin", &[0xff]);
+    write("no-skill-md/notes.md", b"notes\n");
+    write("old.bak/SKILL.md", PDF_V1.as_bytes());
+    write(".hidden/SKILL.md", PDF_V1.as_bytes());
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(dir.join("symlinked-md")).unwrap();
+        std::os::unix::fs::symlink(dir.join("mine/SKILL.md"), dir.join("symlinked-md/SKILL.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(dir.join("mine"), dir.join("symlinked-dir")).unwrap();
+    }
+
+    let result = ok(&env, &["skill", "list"]);
+    let names: Vec<&str> = result["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    #[cfg(unix)]
+    assert_eq!(names, ["mine", "no-skill-md", "pinned", "symlinked-md"]);
+    #[cfg(not(unix))]
+    assert_eq!(names, ["mine", "no-skill-md", "pinned"]);
+    assert_eq!(skill(&result, "mine")["version"], "1.0.0");
+    assert_eq!(skill(&result, "mine")["locked"], false);
+    assert!(skill(&result, "no-skill-md")["version"].is_null());
+    #[cfg(unix)]
+    assert!(skill(&result, "symlinked-md")["version"].is_null());
+
+    // A pinned skill is still read whole, to compare its content hash.
+    write("pinned/blob.bin", &[0xff]);
+    let (_, envelope) = fails(&env, &["skill", "list"]);
+    assert!(envelope.raw.to_string().contains("blob.bin"));
+}
+
 #[test]
 fn check_detects_update_and_update_applies_it_then_agents_install_it() {
     let env = initialized();

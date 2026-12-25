@@ -1995,6 +1995,33 @@ fn web_import_agents_route_matches_cli() {
     );
 }
 
+/// A reference file that is not UTF-8 makes reading it fail: the managed
+/// skill would then count as an unmanaged one.
+#[test]
+fn ui_onboarding_does_not_read_skill_contents() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    for skill in [
+        env.config_dir().join("skills/mine"),
+        env.home.path().join(".claude/skills/mine"),
+    ] {
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: mine\ndescription: Mine\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("blob.bin"), [0xff]).unwrap();
+    }
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).expect("onboarding JSON");
+    assert_eq!(reply["result"]["unmanaged_skills_count"], 0, "{reply}");
+    assert_eq!(reply["result"]["has_agent_config"], true, "{reply}");
+}
+
 #[test]
 fn ui_onboarding_uninitialized_initialized_remote_and_team_mode_without_leaks() {
     // 1. Uninitialized HOME: /api/onboarding returns HTTP 200 with initialized=false
