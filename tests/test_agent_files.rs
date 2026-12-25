@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 use support::MusterEnv;
 
-const SETTINGS: &str = "[agents.settings.codex]\ntui = { theme = \"dark\" }\n";
+/// A plan replaces these tables whole, so with them any Codex save is planned.
+const SETTINGS: &str = "[agents.settings.codex]\ntui = { theme = \"dark\" }\nempty = {}\n";
 
 fn manifest(env: &MusterEnv, servers: &[&str], extra: &str) {
     let mut text =
@@ -175,7 +176,7 @@ fn agents_save(env: &MusterEnv, count: i64) {
 
 #[test]
 fn a_save_by_the_agents_keeps_the_converged_cache() {
-    let env = settled(&["one"], SETTINGS);
+    let env = settled(&["one"], "");
     let cached = plan(&env);
     let gens = generations(&env);
 
@@ -224,7 +225,7 @@ fn drift_no_sync_has_recorded_is_looked_at_after_every_save() {
 #[test]
 fn any_change_to_what_muster_wants_in_them_is_still_found() {
     type Edit = fn(&MusterEnv);
-    let edits: [(&str, Edit); 9] = [
+    let edits: [(&str, Edit); 10] = [
         ("claude value", |env| {
             edit_claude(env, |s| s["mcpServers"]["one"]["command"] = json!("evil"))
         }),
@@ -253,6 +254,9 @@ fn any_change_to_what_muster_wants_in_them_is_still_found() {
         // Muster replaces this table whole, so an addition is a change too.
         ("codex setting added to a managed table", |env| {
             edit_codex(env, |c| c["tui"]["extra"] = toml_edit::value(1))
+        }),
+        ("codex setting added to an empty managed table", |env| {
+            edit_codex(env, |c| c["empty"]["extra"] = toml_edit::value(1))
         }),
         ("codex file empty", |env| save(&codex(env), "")),
     ];
@@ -329,7 +333,7 @@ fn codex_config_is_compared_whole_while_muster_has_hooks_to_trust() {
 
 #[test]
 fn rollback_still_restores_the_exact_files_of_a_generation() {
-    let env = settled(&["one"], SETTINGS);
+    let env = settled(&["one"], "");
     let recorded = [claude(&env), codex(&env)].map(|p| std::fs::read_to_string(p).unwrap());
     let first = latest_generation(&env);
     agents_save(&env, 1);
@@ -341,4 +345,53 @@ fn rollback_still_restores_the_exact_files_of_a_generation() {
         [claude(&env), codex(&env)].map(|p| std::fs::read_to_string(p).unwrap()),
         recorded
     );
+}
+
+/// The same values, but in a form Muster cannot merge into.
+#[test]
+fn codex_servers_rewritten_as_an_inline_table_are_a_full_plan() {
+    let env = settled(&["one"], "");
+    edit_codex(&env, |c| {
+        let servers = c["mcp_servers"].as_table().unwrap().clone();
+        c["mcp_servers"] = toml_edit::value(servers.into_inline_table());
+    });
+    assert!(!uses_cache(&env));
+}
+
+/// With the binary on another `PATH`, a plan wants another command. Asking for
+/// its reasons saves no answer, so it must not vouch for the file either.
+#[test]
+fn a_plan_that_saves_no_answer_leaves_no_digest_for_an_older_one() {
+    let env = MusterEnv::new();
+    manifest(&env, &["one"], "[mcp_server]\nregister = true\n");
+    let other = env.path().join("other-bin");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_muster"), other.join("muster")).unwrap();
+    // `env.bin` has no `muster`.
+    let run = |path: &Path, args: &[&str], stop: &str| {
+        env.run(args)
+            .env("PATH", path)
+            .env("MUSTER_TEST_SYNC_CRASH", stop)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    let command = || {
+        let text = std::fs::read_to_string(claude(&env)).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["mcpServers"]["muster"]["command"].clone()
+    };
+    assert_eq!(run(&env.bin, &["--yes", "sync"], ""), Some(0));
+    assert_ne!(command(), "muster");
+    age(&env.path());
+    assert_eq!(run(&env.bin, &["plan"], ""), Some(0));
+    assert_eq!(run(&env.bin, &["plan"], "after-plan"), Some(0), "cached");
+
+    edit_claude(&env, |s| {
+        s["mcpServers"]["muster"]["command"] = json!("muster")
+    });
+    assert_eq!(run(&other, &["plan", "--explain"], ""), Some(0));
+    assert_eq!(run(&env.bin, &["plan"], "after-plan"), Some(86));
+    assert_eq!(run(&env.bin, &["--yes", "sync"], ""), Some(0));
+    assert_ne!(command(), "muster");
 }

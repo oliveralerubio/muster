@@ -35,6 +35,7 @@ pub(crate) struct Repeated {
     answer: stat_cache::FastHit,
     targets: Vec<PathBuf>,
     declared_sources: Vec<PathBuf>,
+    agent_files: Vec<super::agent_files::OwnedKeys>,
     started: stat_cache::Started,
     manifest: Manifest,
 }
@@ -97,6 +98,7 @@ impl Plan {
             answer,
             targets: self.entries.into_iter().map(|e| e.path).collect(),
             declared_sources: self.declared_sources,
+            agent_files: self.agent_files,
             started,
             manifest: self.manifest,
         })
@@ -115,6 +117,7 @@ impl Repeated {
                 &self.answer.apply_diagnostics,
                 &self.targets,
                 &self.declared_sources,
+                &self.agent_files,
                 &self.started,
             );
         }

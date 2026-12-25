@@ -147,6 +147,8 @@ pub struct Plan {
     cacheable_inputs: bool,
     /// Files and folders this plan read where the manifest places them.
     declared_sources: Vec<PathBuf>,
+    /// What Muster's keys hold in the files the agents save themselves.
+    agent_files: Vec<agent_files::OwnedKeys>,
     /// When a global plan of every agent started.
     started: Option<stat_cache::Started>,
     #[cfg(feature = "native")]
@@ -281,7 +283,7 @@ pub fn try_converged_fast_path(
     if options.target != Target::Global || options.agent.is_some() {
         return None;
     }
-    let hit = stat_cache::try_load(ctx, dry_run).filter(|_| agent_files::unchanged(ctx))?;
+    let hit = stat_cache::try_load(ctx, dry_run)?;
     if !pinned::still_installed(ctx) {
         return None;
     }
@@ -701,7 +703,6 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
         protected.extend(frozen.iter().cloned());
     }
-    let agent_stamps = agent_files::Stamps::take(&roots);
     let preserve = |path: &Path| protected.iter().any(|dir| path.starts_with(dir));
     let shared_mcp_access = (shared_readers.len() > 1).then(|| {
         access
@@ -1096,20 +1097,10 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         // Last: it may read whole executables.
         && pinned::verify(ctx);
     let diag_end = ctx.diagnostics().len();
-    if cfg!(feature = "native")
-        && options.target == Target::Global
-        && options.agent.is_none()
-        && !ctx.read_only
-    {
-        agent_files::remember(
-            ctx,
-            base.as_ref().map(|(n, _)| *n),
-            &entries,
-            &agents,
-            codex_hooks.is_some(),
-            agent_stamps,
-        );
-    }
+    let agent_files = agent_files::owned_keys(&roots, &entries, |agent| {
+        !merged.agents.settings.contains_key(agent)
+            && (agent != adapters::codex::ADAPTER.id || codex_hooks.is_none())
+    });
     interrupt_sync("after-plan");
 
     Ok(Plan {
@@ -1129,6 +1120,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         codex_hooks,
         cacheable_inputs,
         declared_sources,
+        agent_files,
         started,
         #[cfg(feature = "native")]
         manifest,
@@ -1978,6 +1970,7 @@ impl Plan {
             &apply_diagnostics,
             &targets,
             &self.declared_sources,
+            &self.agent_files,
             started,
         );
     }
