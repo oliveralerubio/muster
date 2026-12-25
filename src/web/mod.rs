@@ -1650,7 +1650,7 @@ mod tests {
             };
             call.params
         };
-        assert_eq!(params(json!({})), []);
+        assert!(params(json!({})).is_empty());
         let text = |s: &str| s.to_owned();
         crate::cloud_client::CloudLink::new(
             text("http://127.0.0.1:1"),
