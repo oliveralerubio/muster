@@ -689,18 +689,18 @@ fn a_batch_that_fails_or_is_not_certain_is_asked_again_one_by_one() {
     assert_eq!(calls.iter().filter(|c| *c == "inject").count(), 1);
     assert_eq!(reads(&calls), references(0..12));
 
-    // A tag left as it was and an empty value: exit code 0, but not certain.
-    let env = machine();
-    fake_op(
-        &env,
-        r#"case "$mode $ref" in
-  "inject "*/item-03/*) v="{{ $ref }}" ;; "inject "*/item-04/*) v= ;; *) v=good ;;
-esac"#,
-    );
-    let (_, envelope) = child_sees(&env, &refs, &["good"; 12]);
-    assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
-    let alone: Vec<_> = [0, 3, 4].iter().map(|i| refs[*i].to_owned()).collect();
-    assert_eq!(reads(&cli_calls(&env)), alone);
+    // A tag left as it was, or an empty value: exit code 0, but not certain.
+    for answer in ["{{ $ref }}", ""] {
+        let env = machine();
+        let values = format!(
+            r#"case "$mode $ref" in "inject "*/item-03/*) v="{answer}" ;; *) v=good ;; esac"#
+        );
+        fake_op(&env, &values);
+        let (_, envelope) = child_sees(&env, &refs, &["good"; 12]);
+        assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
+        assert_eq!(reads(&cli_calls(&env)), references(0..12));
+        assert_eq!(audited_runs(&env), references(0..12));
+    }
 
     // Output that lost a mark is thrown away as a whole.
     let env = machine();
@@ -753,76 +753,29 @@ fn op_is_asked_alone_first_and_for_references_a_template_would_change() {
 }
 
 #[test]
-fn doppler_and_infisical_answer_the_names_of_one_scope_together() {
-    let logged = |env: &MusterEnv, script: &str| {
-        let log = env.path().join("cli-args");
-        format!("echo \"$*\" >> '{}'\n{script}", log.display())
-    };
-    let wanted = ["one", "two\n<&> \u{e9}\n", "three"];
-
+fn a_reference_that_no_template_takes_splits_the_batch_and_keeps_the_order() {
     let env = machine();
-    let json = serde_json::json!({
-        "B": { "computed": wanted[1], "note": "" },
-        "C": { "computed": wanted[2], "note": "" },
-    });
-    env.fake_exe(
-        "doppler",
-        &logged(
-            &env,
-            &format!("case \"$*\" in *--plain) echo one ;; *) printf '%s' '{json}' ;; esac"),
-        ),
+    let references = ["b/one", "a/two", "d/three", "$X/four", "c/five", "a/six"]
+        .map(|path| format!("op://{path}/field"));
+    // Not the reference itself: a value that names it is asked again alone.
+    fake_op(&env, "v=${ref%/field}");
+    let expected = references.clone().map(|r| r.replace("/field", ""));
+    let (_, envelope) = child_sees(
+        &env,
+        &references.each_ref().map(String::as_str),
+        &expected.each_ref().map(String::as_str),
     );
-    let references = ["A", "B", "C"].map(|name| format!("doppler://app/prd/{name}"));
-    let references: Vec<_> = references.iter().map(String::as_str).collect();
-    let (_, envelope) = child_sees(&env, &references, &wanted);
     assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
     assert_eq!(
         cli_calls(&env),
         [
-            "secrets get A --project app --config prd --plain",
-            "secrets get B C --project app --config prd --json"
+            "read --no-newline op://b/one/field",
+            "inject",
+            "read --no-newline op://$X/four/field",
+            "inject"
         ]
     );
-
-    // Infisical marks a missing name, so the others keep their batch.
-    let env = machine();
-    let secret =
-        |name: &str, value: &str| serde_json::json!({ "secretKey": name, "secretValue": value });
-    let first = serde_json::json!([secret("A", wanted[0])]);
-    let rest = serde_json::json!([
-        secret("B", wanted[1]),
-        secret("C", "*not found*"),
-        secret("D", wanted[2])
-    ]);
-    let names = ["A", "B", "C", "D"];
-    servers_with_recorded_cli(
-        &env,
-        "infisical",
-        4,
-        |i| format!("infisical://id/prd/team/{}", names[i]),
-        "",
-    );
-    env.fake_exe(
-        "infisical",
-        &logged(
-            &env,
-            &format!(
-                "case \"$*\" in *' A '*) printf '%s' '{first}' ;; *) printf '%s' '{rest}' ;; esac"
-            ),
-        ),
-    );
-    let (_, envelope) = run(&env, &["--format", "json", "plan"]);
-    let found = warnings(&envelope);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].starts_with("secret_not_found MCP server `server-02`"));
-    let flags = "--projectId id --env prd --path /team --output json --silent";
-    assert_eq!(
-        cli_calls(&env),
-        [
-            format!("sm secrets get A {flags}"),
-            format!("sm secrets get B C D {flags}")
-        ]
-    );
+    assert_eq!(audited_runs(&env), references);
 }
 
 #[test]
@@ -848,4 +801,125 @@ fn doctor_asks_for_each_reference_once() {
     let calls = cli_calls(&env);
     // One read for each, the batch that failed, and the version check.
     assert_eq!(calls.len(), 8, "{calls:?}");
+}
+
+/// Ten references with their policies signed. `last` is what the policy of
+/// `item-09` holds; the others allow `claude`.
+fn machine_with_policies(last: &str) -> (MusterEnv, Vec<String>) {
+    let env = machine();
+    let references: Vec<_> = (0..10)
+        .map(|i| format!("op://vault/item-{i:02}/field"))
+        .collect();
+    let manifest = env.config_dir().join("muster.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    for (i, reference) in references.iter().enumerate() {
+        let policy = if i == 9 { last } else { "allow = [\"claude\"]" };
+        text.push_str(&format!("\n[secrets.\"{reference}\"]\n{policy}\n"));
+    }
+    std::fs::write(manifest, text).unwrap();
+    env.run_isolated(&["trust", "resign", "--yes"])
+        .assert()
+        .success();
+    env.link_system_exe("sh");
+    (env, references)
+}
+
+/// `secret run` or `secret exec` by `claude` with every reference.
+fn use_as_claude(env: &MusterEnv, command: &str, references: &[String]) -> Output {
+    let bindings: Vec<_> = references
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("KEY_{i:02}={r}"))
+        .collect();
+    let mut args = vec!["--yes", "secret", command, "--agent", "claude"];
+    for binding in &bindings {
+        args.extend(["--env", binding.as_str()]);
+    }
+    args.extend(["--", "sh", "-c", "echo ran"]);
+    let mut cmd = env.run_isolated(&args);
+    cmd.env("TEST_PROVIDER_VALUE", VALUE);
+    cmd.output().unwrap()
+}
+
+#[test]
+fn each_read_is_on_record_before_a_later_one_is_waited_for() {
+    for command in ["run", "exec"] {
+        let (env, references) = machine_with_policies("allow = [\"claude\"]");
+        servers_with_recorded_cli(&env, "op", 0, |_| String::new(), "");
+        let history = env.path().join(".local/state/muster/history.jsonl");
+        // The second call starts after the first read is recorded. The tenth
+        // waits for the second read, which was made beside seven others.
+        env.fake_exe(
+            "op",
+            &format!(
+                r#"case "$3" in */item-01/*) want=item-00 ;; */item-09/*) want=item-01 ;; *) want= ;; esac
+tries=0
+recorded() {{ while read -r line; do case "$line" in *secret.{command}*$want*) return 0 ;; esac; done < '{}'; return 1; }}
+while [ -n "$want" ] && ! recorded; do
+  tries=$((tries+1)); [ $tries -lt 200 ] || {{ echo 'never recorded' >&2; exit 1; }}
+  sleep 0.05
+done
+printf '%s' "$TEST_PROVIDER_VALUE""#,
+                history.display()
+            ),
+        );
+        let out = use_as_claude(&env, command, &references);
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let action = format!("secret.{command}");
+        let recorded: Vec<_> = muster::audit::events(&env.path().join(".local/state/muster"))
+            .unwrap()
+            .into_iter()
+            .filter(|event| event["action"] == action.as_str())
+            .map(|event| event["subject"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(recorded, references, "{command}");
+    }
+}
+
+#[test]
+fn no_vendor_is_called_when_a_later_reference_is_refused() {
+    for (policy, code) in [
+        ("allow = [\"codex\"]", "secret_not_allowed_for_agent"),
+        (
+            "allow = [\"claude\"]\napproval = \"each\"",
+            "secret_approval_required",
+        ),
+    ] {
+        for command in ["run", "exec"] {
+            let (env, references) = machine_with_policies(policy);
+            servers_with_recorded_cli(&env, "op", 0, |_| String::new(), "printf value");
+            let out = use_as_claude(&env, command, &references);
+            assert!(!out.status.success(), "{command} {policy}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(code), "{command} {policy}: {stderr}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
+            assert_eq!(overlaps(&env), Vec::<usize>::new(), "{command} {policy}");
+        }
+    }
+}
+
+#[test]
+fn the_first_reference_of_the_manifest_is_asked_first() {
+    let env = machine();
+    let names = ["zulu", "alpha", "mike", "bravo"];
+    let reference = |i: usize| format!("op://vault/{}/field", names[i]);
+    servers_with_recorded_cli(&env, "op", 4, reference, "");
+    let log = env.path().join("asked");
+    env.fake_exe(
+        "op",
+        &format!(
+            "[ \"$1\" = --version ] || echo \"$3\" >> '{}'\nprintf value",
+            log.display()
+        ),
+    );
+    for command in ["plan", "doctor"] {
+        run(&env, &["--format", "json", command]);
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(asked.lines().next(), Some("op://vault/zulu/field"));
+        std::fs::remove_file(&log).unwrap();
+    }
 }

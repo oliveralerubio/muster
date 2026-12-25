@@ -18,7 +18,7 @@
 //! refused nothing at all is changed. Every overwritten or moved file is kept
 //! under `<state_dir>/doctor-backups/<time>/`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -2435,16 +2435,17 @@ fn check_keys(ctx: &Context, manifest: &Manifest, asked: &engine::Asked) -> Chec
             );
             continue;
         }
-        let distinct: BTreeSet<_> = references
-            .iter()
-            .filter(|(_, r)| !asked.contains_key(r.as_str()))
-            .map(|(_, r)| r.clone())
-            .collect();
-        let distinct: Vec<_> = distinct.into_iter().collect();
-        let results: BTreeMap<_, _> = distinct
-            .iter()
-            .zip(provider.resolve_many(&distinct, false))
-            .collect();
+        let mut distinct: Vec<SecretRef> = Vec::new();
+        for (_, reference) in &references {
+            if !asked.contains_key(reference.as_str()) && !distinct.contains(reference) {
+                distinct.push(reference.clone());
+            }
+        }
+        let mut results = BTreeMap::new();
+        provider.resolve_each(&distinct, &mut |reference, result| {
+            results.insert(reference.clone(), result.map(drop));
+            true
+        });
         for (at, reference) in &references {
             let failed = match asked.get(reference.as_str()) {
                 Some(outcome) => outcome.as_ref().err(),
