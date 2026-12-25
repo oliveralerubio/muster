@@ -726,6 +726,74 @@ async function testFindContextDrawsTheFirstMatchesAndShowsMoreOnRequest() {
   setResponder();
 }
 
+async function testFindContextIgnoresAnswersThatComeTooLate() {
+  const pending = [];
+  const answer = (call) => {
+    const params = new URLSearchParams(call.path.split("?")[1]);
+    const text = params.get("text");
+    return { ok: true, diagnostics: [], cli: `muster why ${text} --limit ${params.get("limit")}`, result: {
+      total: 500, matches: Array.from({ length: Number(params.get("limit")) }, (_, i) => ({ file: `/${text}/${i}`, line: 1, agents: [], excerpt: text })),
+    } };
+  };
+  const hold = () => setResponder((call) => (call.path.startsWith("why?")
+    ? new Promise((resolve) => pending.push(() => resolve(answer(call))))
+    : { ok: true, diagnostics: [], result: {} }));
+  const release = async () => {
+    pending.shift()();
+    await flush();
+  };
+  const rows = () => view.querySelector("tbody").children;
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const search = (query) => {
+    view.querySelector("input").value = query;
+    liveButton("Search").fire("click");
+  };
+  const leave = async () => {
+    await sandbox.show("machines");
+    await flush();
+    const footer = need("cli").textContent;
+    await release();
+    assert.equal(need("cli").textContent, footer, "the footer belongs to the view on screen");
+    assert.doesNotMatch(footer, /why/);
+  };
+
+  // The first search answers after the user left.
+  hold();
+  await sandbox.show("why");
+  search("alpha");
+  await flush();
+  await leave();
+
+  // "Show more matches" answers after the user left.
+  await sandbox.show("why");
+  search("alpha");
+  await flush();
+  await release();
+  assert.equal(need("cli").textContent, "muster why alpha --limit 100");
+  liveButton("Show more matches").fire("click");
+  await flush();
+  await leave();
+
+  // It answers after a newer search did.
+  await sandbox.show("why");
+  search("alpha");
+  await flush();
+  await release();
+  liveButton("Show more matches").fire("click");
+  await flush();
+  view.querySelector("input").value = "beta";
+  view.querySelector("input").fire("keydown", { key: "Enter" });
+  await flush();
+  const late = pending.shift();
+  await release();
+  late();
+  await flush();
+  assert.equal(rows().length, 100);
+  assert.match(text(rows()[0]), /beta/);
+  assert.equal(need("cli").textContent, "muster why beta --limit 100");
+  setResponder();
+}
+
 async function testMcpPreviewIgnoresStaleResponse() {
   tabs.find((t) => t.dataset.view === "profiles").fire("click");
   await flush();
@@ -2266,6 +2334,7 @@ const tests = {
   testPlanPreviewShowsAndAppliesOnePlan,
   testMcpFormUsesJsonArrayValues,
   testFindContextDrawsTheFirstMatchesAndShowsMoreOnRequest,
+  testFindContextIgnoresAnswersThatComeTooLate,
   testMcpPreviewIgnoresStaleResponse,
   testMcpEditClearsPreviewAndGuardsSave,
   testApiDistinguishes401From403AndPreservesSession,
