@@ -1919,8 +1919,12 @@ fn import_from(
     let mut checkouts: Vec<Checkout> = Vec::new();
     if !plans.is_empty() {
         let fetcher = GitFetcher::from_env()?;
+        let remotes = plans.iter().map(|p| p.remote.clone()).collect();
+        let origins: Vec<&str> = plans.iter().map(|p| p.remote.name.as_str()).collect();
+        let mut sources = lifecycle::Sources::from_remotes(remotes, &fetcher);
+        sources.prefetch_parallel(&origins, &fetcher);
         for plan in &plans {
-            let checkout = fetcher.fetch(&plan.remote).map_err(|e| {
+            let (_, checkout) = sources.checkout(&plan.remote.name).map_err(|e| {
                 MusterError::Operational(format!(
                     "cannot fetch upstream {} for skill(s) {}: {e}; nothing was imported \
                      (the on-disk copy is not used as a fallback)",
