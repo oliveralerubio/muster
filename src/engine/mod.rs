@@ -2210,6 +2210,26 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     for (index, entry) in plan.entries.iter().enumerate() {
         batch.prepare(&mut pending, &plan.entries, index, &next, &failed)?;
         let path = entry.path.to_string_lossy();
+        let mut refreshed = None;
+        if !entry.agents.iter().any(|a| failed.contains(a)) {
+            match shared_files::refreshed(entry, base_state.files.get(path.as_ref())) {
+                Ok(entry) => refreshed = entry,
+                Err(err) => {
+                    fail(ctx, &mut plan.agents, &mut failed, entry, &err);
+                    restore_record(&mut next, &base_state, entry);
+                    continue;
+                }
+            }
+        }
+        if let Some(Entry {
+            after: Some(text), ..
+        }) = &refreshed
+        {
+            if let Some(record) = next.files.get_mut(path.as_ref()) {
+                record.set_contents(text.clone());
+            }
+        }
+        let entry = refreshed.as_ref().unwrap_or(entry);
         let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
             if record != base_state.files.get(path.as_ref()) {
@@ -2219,16 +2239,6 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                 interrupt_sync("ready");
                 change.complete()?;
                 interrupt_sync("done");
-            }
-            continue;
-        }
-        if shared_files::applies_to(entry) && !entry.agents.iter().any(|a| failed.contains(a)) {
-            match shared_files::apply(&mut pending, index, entry, &mut next, confine) {
-                Ok(written) => report_replaced_symlink(ctx, entry, &written),
-                Err(err) => {
-                    fail(ctx, &mut plan.agents, &mut failed, entry, &err);
-                    restore_record(&mut next, &base_state, entry);
-                }
             }
             continue;
         }
