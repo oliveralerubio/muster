@@ -12,7 +12,9 @@ editing profiles and MCP servers with a mandatory diff preview before confirmati
 - Preview MCP server diff (`POST /api/mcp-server/add` with `dry_run: true`, `muster mcp-server add --dry-run`).
 - Save MCP server (`POST /api/mcp-server/add` with `confirm: true`, `muster mcp-server add`).
 - Remove profile / MCP server (`POST /api/profile/rm`, `POST /api/mcp-server/rm`).
-- Plan preview (`GET /api/plan`, `muster plan`).
+- Plan preview (`GET /api/plan`, `muster plan`). The view draws only changed and drifted files: it asks
+  for `plan?unchanged=0`, which counts the other files of each agent in `unchanged`. "Show unchanged
+  files" asks for the first 100 of them, and for more on each click. `GET /api/plan` returns every file.
 
 ## How to get to it (user POV)
 

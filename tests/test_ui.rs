@@ -1839,6 +1839,61 @@ fn web_json(
 }
 
 #[test]
+fn a_plan_can_count_the_unchanged_files_instead_of_listing_them() {
+    let env = support::MusterEnv::new();
+    let cfg = env.config_dir();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("muster.toml"),
+        "version = 1\n[agents]\nenabled = ['claude']\n[agents.subagents]\nsource = 'subagents'\n",
+    )
+    .unwrap();
+    std::fs::write(cfg.join("AGENTS.md"), "Rule one\n").unwrap();
+    let agents = cfg.join("subagents");
+    std::fs::create_dir_all(&agents).unwrap();
+    for n in 0..60 {
+        let text = format!("---\nname: helper-{n}\ndescription: Helps\n---\n\nHelp.\n");
+        std::fs::write(agents.join(format!("helper-{n}.md")), text).unwrap();
+    }
+    env.run(&["--yes", "sync"]).assert().success();
+    std::fs::write(cfg.join("AGENTS.md"), "Rule two\n").unwrap();
+
+    let (_, cli) = env.run_json(&["--format", "json", "plan"]);
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let mut plan = |query: &str| {
+        let (status, _, body) =
+            ui.request("GET", &format!("/api/plan{query}"), Some(&cookie), None);
+        assert_eq!(status, 200, "{body}");
+        let value: Value = serde_json::from_str(&body).unwrap();
+        (body.len(), value["result"].clone())
+    };
+    let (full_bytes, full) = plan("");
+    assert_eq!(full, *cli.result(), "the plain route is the CLI's plan");
+    let files = full["agents"][0]["files"].as_array().unwrap();
+    let (changed, unchanged): (Vec<Value>, Vec<Value>) =
+        files.iter().cloned().partition(|f| f["changed"] == true);
+    assert!(!changed.is_empty() && unchanged.len() >= 60, "{full}");
+
+    let (bytes, counted) = plan("?unchanged=0");
+    assert!(bytes * 4 < full_bytes, "{bytes} of {full_bytes} bytes");
+    assert_eq!(counted["changes"], full["changes"]);
+    assert_eq!(counted["agents"][0]["files"], Value::from(changed.clone()));
+    assert_eq!(counted["agents"][0]["unchanged"], unchanged.len());
+
+    let (_, some) = plan("?unchanged=7");
+    let kept = some["agents"][0]["files"].as_array().unwrap();
+    assert_eq!(kept.len(), changed.len() + 7);
+    assert!(unchanged[..7].iter().all(|f| kept.contains(f)));
+    assert_eq!(some["agents"][0]["unchanged"], unchanged.len());
+
+    let (status, _, _) = ui.request("GET", "/api/plan?unchanged=x", Some(&cookie), None);
+    assert_eq!(status, 400);
+    let (status, _, _) = ui.request("GET", "/api/status?unchanged=0", Some(&cookie), None);
+    assert_eq!(status, 400, "no other route takes it");
+}
+
+#[test]
 fn history_is_a_registry_command_matching_the_web_route() {
     let env = support::MusterEnv::new();
     env.run(&["--yes", "init"]).assert().success();

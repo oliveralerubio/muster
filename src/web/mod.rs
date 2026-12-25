@@ -568,6 +568,10 @@ impl Ui {
             Ok(secret) => secret,
             Err(reply) => return reply,
         };
+        let unchanged = match take_unchanged(spec, &mut body) {
+            Ok(unchanged) => unchanged,
+            Err(reply) => return reply,
+        };
         let (mut params, flags) = match parse_params(spec, route.hidden, body) {
             Ok(parsed) => parsed,
             Err(e) => return self.failure(spec, &cli_line(spec, &[], Flags::default()), e),
@@ -577,7 +581,7 @@ impl Ui {
             params.push(("value-stdin".into(), Value::Bool(true)));
         }
         let hint = route.cli_hint;
-        self.execute_as(spec, &params, flags, secret, hint)
+        self.execute_as(spec, &params, flags, secret, hint, unchanged)
     }
 
     /// Run a command exactly like the CLI does (`cli::execute`, never prompting:
@@ -588,7 +592,7 @@ impl Ui {
         params: &[(String, Value)],
         flags: Flags,
     ) -> Reply {
-        self.execute_as(spec, params, flags, None, None)
+        self.execute_as(spec, params, flags, None, None, None)
     }
 
     fn execute_as(
@@ -598,6 +602,7 @@ impl Ui {
         flags: Flags,
         secret: Option<SecretValue>,
         cli_hint: Option<&str>,
+        unchanged: Option<usize>,
     ) -> Reply {
         let cli = cli_hint.map_or_else(|| cli_line(spec, params, flags), str::to_owned);
         let mut typed = Params::default();
@@ -617,7 +622,10 @@ impl Ui {
             audit_actor: None,
             web_approval: flags.confirm,
         };
-        let (envelope, code) = crate::cli::execute(spec, globals, &typed, false);
+        let (mut envelope, code) = crate::cli::execute(spec, globals, &typed, false);
+        if let Some(keep) = unchanged {
+            fold_unchanged(&mut envelope.result, keep);
+        }
         // A command that ran but reported problems (e.g. doctor) keeps its result.
         let status = if code == 0 || !envelope.result.is_null() {
             200
@@ -1047,6 +1055,47 @@ fn take_secret_input(
         }
     }
     Ok(Some(value))
+}
+
+/// `GET /api/plan?unchanged=N`, a parameter of this route only: see
+/// [`fold_unchanged`]. `Ok(None)` when absent: the plan as the CLI gives it.
+fn take_unchanged(
+    spec: &CommandSpec,
+    body: &mut Map<String, Value>,
+) -> Result<Option<usize>, Reply> {
+    if spec.name != crate::commands::plan::SPEC.name {
+        return Ok(None);
+    }
+    body.remove("unchanged")
+        .map(|value| {
+            scalar(&value)
+                .parse()
+                .map_err(|_| Reply::error(400, "unchanged must be a number of files"))
+        })
+        .transpose()
+}
+
+/// Keep at most `keep` of the files each agent's plan leaves as they are, and
+/// count them all in `unchanged`: an account has thousands, next to a handful
+/// of changes. Changed and drifted files always stay.
+fn fold_unchanged(plan: &mut Value, keep: usize) {
+    let fold = |owner: &mut Value| {
+        let mut unchanged = 0;
+        if let Some(files) = owner["files"].as_array_mut() {
+            files.retain(|file| {
+                if file["changed"] == true || file["drift"] == true {
+                    return true;
+                }
+                unchanged += 1;
+                unchanged <= keep
+            });
+            owner["unchanged"] = json!(unchanged);
+        }
+    };
+    if let Some(agents) = plan.get_mut("agents").and_then(Value::as_array_mut) {
+        agents.iter_mut().for_each(fold);
+        fold(plan);
+    }
 }
 
 fn as_bool(value: &Value, key: &str) -> Result<bool, MusterError> {
