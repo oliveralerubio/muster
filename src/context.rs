@@ -41,6 +41,10 @@ pub struct Context {
     /// The signed files as this mutating command found them; `trust::commit`
     /// restores them when the change cannot be signed.
     pub(crate) signed_snapshot: Option<crate::trust::Snapshot>,
+    /// What `sync` downloaded before it took the mutation lock, or why the
+    /// remote refused. Taken by the pull of the same run.
+    #[cfg(feature = "native")]
+    pub(crate) prefetched: Option<Result<crate::git::Prefetched, MusterError>>,
     /// `--expect-signer`: full 256-bit fingerprint or full public key the fleet state's first
     /// signer must have when this machine pins it for the first time.
     pub expect_signer: Option<String>,
@@ -102,6 +106,8 @@ impl Context {
             governance_pending: false,
             fleet_state_invalid: false,
             signed_snapshot: None,
+            #[cfg(feature = "native")]
+            prefetched: None,
             diagnostics: Vec::new(),
             failed: false,
         })
@@ -283,6 +289,8 @@ mod tests {
             governance_pending: false,
             fleet_state_invalid: false,
             signed_snapshot: None,
+            #[cfg(feature = "native")]
+            prefetched: None,
             diagnostics: Vec::new(),
             failed: false,
         }

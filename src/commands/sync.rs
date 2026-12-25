@@ -61,26 +61,15 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let _lock = if ctx.dry_run {
         None
     } else {
-        crate::lock::create_private_dir(&ctx.state_dir)?;
-        let mut options = crate::platform::fs::OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options
-            .open(ctx.state_dir.join("sync.lock"))
-            .map_err(sync_io)?;
-        match file.try_lock() {
-            Ok(()) => Some(file),
-            Err(crate::platform::fs::TryLockError::WouldBlock) => {
-                ctx.diag(Diagnostic::new(
-                    Severity::Info,
-                    "sync_skipped_locked",
-                    "another sync is running",
-                ));
-                return Ok(json!({"skipped": "locked", "applied": false}));
-            }
-            Err(crate::platform::fs::TryLockError::Error(e)) => return Err(sync_io(e)),
-        }
+        let Some(file) = try_lock_file(&ctx.state_dir, "sync.lock")? else {
+            ctx.diag(Diagnostic::new(
+                Severity::Info,
+                "sync_skipped_locked",
+                "another sync is running",
+            ));
+            return Ok(json!({"skipped": "locked", "applied": false}));
+        };
+        Some(file)
     };
     // A machine that serves its fleet to invited machines keeps serving it.
     #[cfg(feature = "native")]
@@ -214,6 +203,54 @@ fn push_after_pull(ctx: &mut Context) -> Result<(), MusterError> {
 
 /// The lock file remains in place: unlinking it would allow a second inode
 /// to be locked while a waiting process still owns the first one.
+fn try_lock_file(
+    state_dir: &std::path::Path,
+    name: &str,
+) -> Result<Option<crate::platform::fs::File>, MusterError> {
+    crate::lock::create_private_dir(state_dir)?;
+    let mut options = crate::platform::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(state_dir.join(name)).map_err(sync_io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(crate::platform::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(crate::platform::fs::TryLockError::Error(e)) => Err(sync_io(e)),
+    }
+}
+
+/// Takes the mutation lock for a sync that pulls. The slow part, waiting for
+/// the remote, comes first and holds up nobody: it only fills the object
+/// store (see [`git::prefetch`]). Everything a sync checks, decides or
+/// changes still happens under the lock, which this returns.
+///
+/// Fails like a busy lock when another command or download is running.
+/// `prefetch.lock` is let go before waiting for any other lock.
+#[cfg(feature = "native")]
+pub(crate) fn lock_after_prefetch(
+    ctx: &mut Context,
+) -> Result<crate::lock::MutationLock, MusterError> {
+    let lock = crate::lock::acquire_for(&ctx.state_dir, std::time::Duration::ZERO)?;
+    let linked = crate::cloud_client::CloudLink::load(&ctx.state_dir);
+    if !matches!(linked, Ok(None))
+        || !git::has_remote(&ctx.config_dir)
+        || !crate::trust::would_pass(ctx)
+    {
+        return Ok(lock);
+    }
+    // Taken while the lock is held: of two syncs, one always goes on.
+    let Some(alone) = try_lock_file(&ctx.state_dir, "prefetch.lock")? else {
+        return Err(MusterError::Operational("another sync is running".into()));
+    };
+    drop(lock);
+    ctx.progress("Pulling config repo…");
+    ctx.prefetched = git::prefetch(&ctx.config_dir).transpose();
+    drop(alone);
+    // Not worth throwing away for a command that is just finishing.
+    crate::lock::acquire(&ctx.state_dir)
+}
+
 fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     // A merge, rebase or cherry-pick the user left unfinished in the config
     // repo (or an index with conflicts) stops the sync before it commits,
@@ -595,13 +632,19 @@ pub(crate) fn transport(
     let committed = git::commit_if_configured(&ctx.config_dir, "chore(muster): sync")?;
     let mut pulled = Value::Null;
     if do_pull {
-        ctx.progress("Pulling config repo…");
+        #[cfg(feature = "native")]
+        let prefetched = ctx.prefetched.take().transpose()?;
+        #[cfg(not(feature = "native"))]
+        let prefetched: Option<git::Prefetched> = None;
+        if prefetched.is_none() {
+            ctx.progress("Pulling config repo…");
+        }
         let previous = git::head_commit_opt(&ctx.config_dir);
         // Snapshot BEFORE the pull: whether the pre-pull pin covered this
         // machine's own scaffold (documented first join) or a fleet accepted
         // from elsewhere (antirollback boundary).
         let own_scaffold_pin = crate::trust::pin_covers_own_scaffold(ctx);
-        let pull_result = git::pull(&ctx.config_dir)?;
+        let pull_result = git::pull_after(prefetched.as_ref(), &ctx.config_dir)?;
         // Refuse (and undo) a pull that rolls the fleet back, forges its vault or
         // changes its governance without a valid signature from an authorized signer.
         let joined = matches!(pull_result, Pulled::Joined { .. });

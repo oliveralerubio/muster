@@ -141,6 +141,8 @@ mod test_stat_cache;
 mod test_subagents;
 #[path = "../test_support_host_path.rs"]
 mod test_support_host_path;
+#[path = "../test_sync_fetch_lock.rs"]
+mod test_sync_fetch_lock;
 #[path = "../test_sync_push_skip.rs"]
 mod test_sync_push_skip;
 #[path = "../test_sync_recovery.rs"]

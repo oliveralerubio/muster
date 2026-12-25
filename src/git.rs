@@ -24,6 +24,9 @@ pub enum Pulled {
 }
 
 const JOIN_BACKUP_REF: &str = "refs/muster/pre-join";
+/// What [`prefetch`] saw the remote serve. Nothing else reads these refs.
+#[cfg(feature = "native")]
+const INCOMING: &str = "refs/muster/incoming/";
 
 pub fn is_repo(dir: &Path) -> bool {
     crate::platform::exists(&dir.join(".git"))
@@ -532,9 +535,19 @@ pub fn push_was_behind(error: &MusterError) -> bool {
 /// an unborn repository aligns its HEAD with the remote's branch; a repository
 /// with its own history is refused by name instead of silently looking empty.
 pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
+    pull_after(None, dir)
+}
+
+/// [`pull`] that skips its fetch when [`Prefetched::found_nothing_new`].
+pub(crate) fn pull_after(
+    prefetched: Option<&Prefetched>,
+    dir: &Path,
+) -> Result<Pulled, MusterError> {
     require_remote(dir)?;
     ensure_no_pending_operation(dir)?;
-    check_network(dir, &["fetch", "--quiet", REMOTE])?;
+    if !prefetched.is_some_and(|p| p.found_nothing_new(dir)) {
+        check_network(dir, &["fetch", "--quiet", REMOTE])?;
+    }
     let branch = current_branch(dir)?;
     let upstream = format!("{REMOTE}/{branch}");
     let upstream_ref = format!("refs/remotes/{upstream}");
@@ -617,6 +630,93 @@ pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
         )));
     }
     Ok(Pulled::Updated)
+}
+
+/// What a [`prefetch`] was asked for: the settings of the remote.
+#[cfg(feature = "native")]
+pub(crate) struct Prefetched(String);
+
+/// Downloads what a [`pull`] is about to ask for, without the mutation lock.
+/// It only adds objects and moves the refs below [`INCOMING`], so no command
+/// sees a difference, and the pull still fetches for itself unless
+/// [`Prefetched::found_nothing_new`]. `None` when it could not help. An error
+/// is the remote's: the pull would meet the same one.
+#[cfg(feature = "native")]
+pub(crate) fn prefetch(dir: &Path) -> Result<Option<Prefetched>, MusterError> {
+    let settings = remote_settings(dir)?;
+    let mut refspecs = settings
+        .split('\0')
+        .filter_map(|entry| entry.strip_prefix("remote.origin.fetch\n"));
+    let usual = "+refs/heads/*:refs/remotes/origin/*";
+    if (refspecs.next(), refspecs.next()) != (Some(usual), None) {
+        return Ok(None);
+    }
+    let refspec = format!("+refs/heads/*:{INCOMING}*");
+    let args = [
+        // Maintenance is left to the commands that hold the lock.
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--prune",
+        // Empty: the remote-tracking refs stay as they are.
+        "--refmap=",
+        REMOTE,
+        &refspec,
+    ];
+    match check_network(dir, &args) {
+        Ok(()) => Ok(Some(Prefetched(settings))),
+        // Its own refs were in the way (a killed download still running).
+        Err(e) if e.to_string().contains(INCOMING) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(feature = "native")]
+impl Prefetched {
+    /// Whether the remote served exactly what this repository already had
+    /// fetched, and still would be asked for the same: fetching again would
+    /// change nothing.
+    pub(crate) fn found_nothing_new(&self, dir: &Path) -> bool {
+        let branches = |prefix: &str| {
+            let format = "--format=%(objectname) %(refname)";
+            let out = run(dir, &["for-each-ref", format, prefix]).ok()?;
+            let text = String::from_utf8(out.stdout).ok()?;
+            let head = format!(" {prefix}HEAD");
+            out.status.success().then(|| {
+                text.lines()
+                    .filter(|line| !line.ends_with(&head))
+                    .map(|line| line.replacen(prefix, "", 1))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let served = branches(INCOMING).unwrap_or_default();
+        !served.is_empty()
+            && Some(served) == branches(&format!("refs/remotes/{REMOTE}/"))
+            && remote_settings(dir).is_ok_and(|now| now == self.0)
+    }
+}
+
+/// The WebAssembly build has no network to wait for.
+#[cfg(not(feature = "native"))]
+pub(crate) enum Prefetched {}
+
+#[cfg(not(feature = "native"))]
+impl Prefetched {
+    fn found_nothing_new(&self, _: &Path) -> bool {
+        match *self {}
+    }
+}
+
+/// The settings that decide what `origin` is, as git prints them.
+#[cfg(feature = "native")]
+fn remote_settings(dir: &Path) -> Result<String, MusterError> {
+    let keys = r"^(remote\.origin|url)\.";
+    let out = run(dir, &["config", "-z", "--get-regexp", keys])?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Transports git may use for skill sources: https, ssh and local files only.

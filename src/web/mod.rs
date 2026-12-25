@@ -1104,7 +1104,7 @@ impl Api {
             spec,
             globals,
             false,
-            (None, None, false, false),
+            (None, None, false, false, false),
             false,
             |ctx| {
                 let attempt = crate::commands::connection::start(ctx, &params)?;
