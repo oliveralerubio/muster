@@ -202,14 +202,14 @@ pub fn rebase(
             None => Some(text),
         }
     };
-    let planned = match after {
-        Some(after) => settings(format, after)?,
-        None => Value::Object(Default::default()),
+    let changed = change(before)?;
+    let same = match after {
+        Some(after) => settings(format, &changed)? == settings(format, after)?,
+        None => is_empty(format, &changed),
     };
-    if settings(format, &change(before)?)? != planned {
+    if !same {
         return None;
     }
-    const ONE_BY_ONE: [&str; 3] = ["mcpServers", "mcp", "mcp_servers"];
     let (was, is) = (parse(format, before)?, parse(format, now)?);
     let wanted = after.map_or(Some(Value::Null), |text| parse(format, text))?;
     let empty = wanted.as_object().into_iter().flatten();
@@ -222,13 +222,17 @@ pub fn rebase(
     change(now)
 }
 
-/// What `text` says, without the empty tables at its top level: a table whose
-/// last entry was removed says nothing.
+/// Tables whose entries Muster writes one by one.
+const ONE_BY_ONE: [&str; 3] = ["mcpServers", "mcp", "mcp_servers"];
+
+/// What `text` says, without an empty table of MCP servers: after the last one
+/// is removed it may stay or go. Any other empty table is a setting.
 fn settings(format: FileFormat, text: &str) -> Option<Value> {
     let mut value = parse(format, text)?;
-    value
-        .as_object_mut()?
-        .retain(|_, value| value.as_object().is_none_or(|table| !table.is_empty()));
+    value.as_object_mut()?.retain(|name, value| {
+        !ONE_BY_ONE.contains(&name.as_str())
+            || value.as_object().is_none_or(|table| !table.is_empty())
+    });
     Some(value)
 }
 
@@ -590,6 +594,38 @@ mod tests {
                 assert!(!text.contains("\"a\"") && !text.contains("mcp.a"), "{text}");
             }
         }
+    }
+
+    /// An empty table or list is a setting too, but only a list is an owned key.
+    #[test]
+    fn rebase_never_drops_an_empty_table_the_plan_adds() {
+        for (format, before, after, now) in [
+            (
+                FileFormat::Toml,
+                "m = 1\n",
+                "m = 1\n[tui]\n",
+                "m = 1\nn = 2\n",
+            ),
+            (
+                FileFormat::Json,
+                r#"{"m": 1}"#,
+                r#"{"m": 1, "sandbox": {}}"#,
+                r#"{"m": 1, "n": 2}"#,
+            ),
+        ] {
+            let owned = keys(&[&["m"]]);
+            assert_eq!(rebase(format, before, Some(after), now, &[], &owned), None);
+        }
+        let list = rebase(
+            FileFormat::Toml,
+            "m = 1\n",
+            Some("m = 1\nlist = []\n"),
+            "m = 1\nn = 2\n",
+            &[],
+            &keys(&[&["m"], &["list"]]),
+        );
+        let list = parse(FileFormat::Toml, &list.unwrap()).unwrap();
+        assert_eq!(list, serde_json::json!({"m": 1, "n": 2, "list": []}));
     }
 
     #[test]

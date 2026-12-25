@@ -399,3 +399,61 @@ fn a_crash_while_merging_a_save_recovers_with_both_changes() {
         assert!(names.is_empty(), "{point}: {names:?}");
     }
 }
+
+#[cfg(debug_assertions)]
+fn codex_settings(env: &MusterEnv, settings: &str) {
+    std::fs::create_dir_all(env.config_dir()).unwrap();
+    std::fs::write(
+        env.config_dir().join("muster.toml"),
+        format!("version = 1\n[agents]\nenabled = [\"codex\"]\n{settings}"),
+    )
+    .unwrap();
+}
+
+/// The agent makes the very change that is planned, in a file others can read:
+/// there is no new text to write, but the file still has to be closed.
+#[cfg(debug_assertions)]
+#[test]
+fn a_planned_change_closes_the_file_also_when_the_agent_made_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = MusterEnv::new();
+    codex_settings(&env, "[agents.models]\ncodex = \"old\"\n");
+    sync(&env);
+    let path = env.path().join(".codex/config.toml");
+    let saved = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("old", "new");
+    codex_settings(&env, "[agents.models]\ncodex = \"new\"\n");
+    let next = path.with_extension("agent-next");
+    save_with_mode(&next, &saved, 0o644);
+    env.run_isolated(&["--yes", "sync"])
+        .env(
+            "MUSTER_TEST_SYNC_SAVE",
+            format!("after-plan:{}:{}", next.display(), path.display()),
+        )
+        .assert()
+        .success();
+    assert!(!next.exists(), "the agent saved during the sync");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_empty_setting_is_installed_also_when_the_agent_saves_meanwhile() {
+    let model = "[agents.models]\ncodex = \"m\"\n";
+    let env = MusterEnv::new();
+    codex_settings(&env, model);
+    sync(&env);
+    let path = env.path().join(".codex/config.toml");
+    let later = format!("count = 2\n{}", std::fs::read_to_string(&path).unwrap());
+    codex_settings(
+        &env,
+        &format!("{model}[agents.settings.codex]\ntui = {{}}\n"),
+    );
+    sync_while_agent_saves(&env, &path, &later);
+    let config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    assert!(config["tui"].as_table().unwrap().is_empty(), "{config}");
+    assert_eq!(config["model"].as_str(), Some("m"));
+}
