@@ -205,3 +205,166 @@ fn builtin_is_toggleable_by_agent_and_never_registered_in_project_scope() {
         .iter()
         .all(|d| d["code"] != "toggle_unknown_item"));
 }
+
+/// A terminal (`muster` on PATH) or a timer (not on PATH) running `exe`.
+struct Shell<'a> {
+    env: &'a MusterEnv,
+    exe: &'a Path,
+    path: String,
+}
+
+impl Shell<'_> {
+    fn run(&self, args: &[&str]) -> Value {
+        let mut full = vec!["--format", "json"];
+        full.extend_from_slice(args);
+        let inner = self.env.run_strict(&full);
+        let mut command = assert_cmd::Command::new(self.exe);
+        command.args(&full).write_stdin(b"");
+        for (key, value) in inner.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        let (out, envelope) = support::json({
+            command.env("PATH", &self.path);
+            command
+        });
+        assert!(out.status.success(), "{args:?}: {}", envelope.raw);
+        envelope.raw
+    }
+
+    /// Changed files of a sync that cannot answer from the stat cache.
+    fn sync(&self) -> u64 {
+        let _ = fs::remove_file(
+            self.env
+                .path()
+                .join(".local/state/muster/converged-cache.bin"),
+        );
+        self.run(&["sync", "--yes"])["result"]["changes"]
+            .as_u64()
+            .unwrap()
+    }
+}
+
+fn copy_exe(to: &Path) -> std::path::PathBuf {
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_muster"), to).unwrap();
+    fs::canonicalize(to).unwrap()
+}
+
+fn generations(env: &MusterEnv) -> usize {
+    fs::read_dir(env.path().join(".local/state/muster/generations"))
+        .unwrap()
+        .count()
+}
+
+#[test]
+fn a_timer_and_a_terminal_with_different_paths_settle_on_one_command() {
+    let env = MusterEnv::new();
+    run(&env, &["init", "--yes"]);
+    let exe = copy_exe(&env.path().join("installed/muster"));
+    let timer = Shell {
+        env: &env,
+        exe: &exe,
+        path: env.path_var(),
+    };
+    let terminal = Shell {
+        env: &env,
+        exe: &exe,
+        path: format!("{}:{}", exe.parent().unwrap().display(), env.path_var()),
+    };
+    terminal.sync();
+    check_pinned(&env.path(), "muster");
+    // A bare name this PATH cannot resolve is never trusted.
+    assert_ne!(timer.sync(), 0);
+    check_pinned(&env.path(), exe.to_str().unwrap());
+
+    let before = generations(&env);
+    for _ in 0..2 {
+        assert_eq!(terminal.sync(), 0);
+        assert_eq!(timer.sync(), 0);
+    }
+    assert_eq!(generations(&env), before);
+    check_pinned(&env.path(), exe.to_str().unwrap());
+    let effective = terminal.run(&["effective"]);
+    let builtin = effective["result"]["mcp"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == "muster")
+        .unwrap();
+    for (agent, state) in builtin["adapters"].as_object().unwrap() {
+        assert_eq!(state["state"], "in_sync", "{agent}: {builtin}");
+    }
+}
+
+#[test]
+fn only_the_path_of_the_running_executable_is_kept() {
+    let env = MusterEnv::new();
+    run(&env, &["init", "--yes"]);
+    let old = copy_exe(&env.path().join("old/muster"));
+    let new = copy_exe(&env.path().join("new/muster"));
+    let on_path = |exe: &std::path::PathBuf| {
+        format!("{}:{}", exe.parent().unwrap().display(), env.path_var())
+    };
+    let old_timer = Shell {
+        env: &env,
+        exe: &old,
+        path: env.path_var(),
+    };
+    let new_terminal = Shell {
+        env: &env,
+        exe: &new,
+        path: on_path(&new),
+    };
+    // Another install, still there: its path is not kept by this one.
+    old_timer.sync();
+    check_pinned(&env.path(), old.to_str().unwrap());
+    assert_ne!(new_terminal.sync(), 0);
+    check_pinned(&env.path(), "muster");
+
+    // Uninstalled there and installed here.
+    old_timer.sync();
+    fs::remove_file(&old).unwrap();
+    assert_ne!(new_terminal.sync(), 0);
+    check_pinned(&env.path(), "muster");
+
+    // A link to this executable in a folder someone else could write to runs
+    // it today and anything else tomorrow.
+    let shared = env.path().join("shared/muster");
+    fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&new, &shared).unwrap();
+    let config = env.path().join(".claude.json");
+    let text = fs::read_to_string(&config).unwrap();
+    let linked = text.replace(
+        "\"command\": \"muster\"",
+        &format!("\"command\": {:?}", shared.to_str().unwrap()),
+    );
+    assert_ne!(linked, text);
+    fs::write(&config, linked).unwrap();
+    assert_ne!(new_terminal.sync(), 0);
+    check_pinned(&env.path(), "muster");
+
+    // Another `muster` first on PATH: neither its name nor its path.
+    let foreign = env.path().join("foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::copy("/bin/sh", foreign.join("muster")).unwrap();
+    let shadowed = Shell {
+        env: &env,
+        exe: &new,
+        path: format!("{}:{}", foreign.display(), on_path(&new)),
+    };
+    assert_ne!(shadowed.sync(), 0);
+    check_pinned(&env.path(), new.to_str().unwrap());
+
+    // The path elsewhere in a file is not the command.
+    new_terminal.sync();
+    let text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"command\": ", "\"command\": \"other\", \"was\": ");
+    fs::write(&config, text).unwrap();
+    new_terminal.sync();
+    let server = read_server(&env.path(), "claude", ".claude.json");
+    assert_eq!(server["command"], "muster");
+}
