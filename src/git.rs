@@ -466,6 +466,59 @@ pub fn push(dir: &Path) -> Result<(), MusterError> {
     check_network(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
 }
 
+/// Whether a [`push`] right after a [`pull`] in the same run would change
+/// nothing: that fetch saw exactly this commit as the remote's copy of the
+/// branch, the upstream is already set, and pushes go where it fetched from.
+/// When in doubt, `false`: git then decides as always.
+#[cfg(feature = "native")]
+pub fn nothing_to_push(dir: &Path) -> bool {
+    check_nothing_to_push(dir).unwrap_or(false)
+}
+
+/// The in-memory git has no connections to save.
+#[cfg(not(feature = "native"))]
+pub fn nothing_to_push(_: &Path) -> bool {
+    false
+}
+
+#[cfg(feature = "native")]
+fn check_nothing_to_push(dir: &Path) -> Result<bool, MusterError> {
+    let branch = current_branch(dir)?;
+    let head = head_commit(dir)?;
+    // What the last fetch was served, one `<commit>\t[not-for-merge]\t<what>`
+    // per line. The tracking ref alone would hide a branch the remote lost.
+    let fetched =
+        crate::platform::fs::read_to_string(git_path(dir, "FETCH_HEAD")?).unwrap_or_default();
+    let what = format!("branch '{branch}' of ");
+    let served = fetched.lines().any(|line| {
+        let mut fields = line.splitn(3, '\t');
+        fields.next() == Some(&head) && fields.nth(1).is_some_and(|w| w.starts_with(&what))
+    });
+    let tracking = format!("refs/remotes/{REMOTE}/{branch}");
+    let refs = run(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(upstream)",
+            &format!("refs/heads/{branch}"),
+            &tracking,
+        ],
+    )?;
+    let refs = String::from_utf8_lossy(&refs.stdout);
+    let published = refs.lines().eq([
+        format!("{head} {tracking}").as_str(),
+        format!("{head} ").as_str(),
+    ]);
+    // Settings that send a push somewhere else, or more than this branch.
+    let elsewhere = r"^(remote\.origin\.(pushurl|mirror)|push\.followtags|url\..*\.pushinsteadof)$";
+    let settings = run(dir, &["config", "--name-only", "--get-regexp", elsewhere])?;
+    let urls = run(dir, &["config", "--get-all", "remote.origin.url"])?;
+    Ok(served
+        && published
+        && settings.status.code() == Some(1)
+        && String::from_utf8_lossy(&urls.stdout).lines().count() == 1)
+}
+
 /// Whether `error` is a [`push`] git refused because the remote gained commits
 /// this repository has not pulled yet (another machine pushed in between).
 pub fn push_was_behind(error: &MusterError) -> bool {
