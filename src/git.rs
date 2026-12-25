@@ -1417,6 +1417,82 @@ pub fn file_at(dir: &Path, commit: &str, path: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Hands `visit` the file `path` as of each of `commits`, in order, as
+/// [`file_at`] would read it (`None`: git says it is missing), all from one
+/// `git cat-file --batch`. `None` when anything else happens, possibly after
+/// some calls to `visit`: what it was given is then incomplete.
+///
+/// Every request is written, and git's input closed, by a thread of its own:
+/// as with [`file_at`], the only wait is for git to finish its output.
+#[cfg(feature = "native")]
+pub(crate) fn each_file_at(
+    dir: &Path,
+    commits: &[&str],
+    path: &str,
+    visit: &mut dyn FnMut(Option<String>),
+) -> Option<()> {
+    use std::process::Stdio;
+    let requests: Vec<String> = commits.iter().map(|c| format!("{c}:{path}")).collect();
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+    std::thread::scope(|scope| {
+        let input = requests.join("\n") + "\n";
+        scope.spawn(move || {
+            // A git that stops reading also cuts its output short.
+            let _ = stdin.map(|mut pipe| std::io::Write::write_all(&mut pipe, input.as_bytes()));
+        });
+        let read = read_batch(&mut std::io::BufReader::new(stdout?), &requests, visit);
+        if read.is_none() {
+            let _ = child.kill();
+        }
+        let ended_well = child.wait().is_ok_and(|status| status.success());
+        read.filter(|()| ended_well)
+    })
+}
+
+/// The replies of `git cat-file --batch` to `requests`, and nothing after
+/// them: `<object> blob <size>`, the bytes and a newline, or `<request>
+/// missing`.
+#[cfg(feature = "native")]
+pub(crate) fn read_batch(
+    out: &mut dyn std::io::BufRead,
+    requests: &[String],
+    visit: &mut dyn FnMut(Option<String>),
+) -> Option<()> {
+    use std::io::Read;
+    for request in requests {
+        let mut header = Vec::new();
+        out.read_until(b'\n', &mut header).ok()?;
+        let header = std::str::from_utf8(&header).ok()?.strip_suffix('\n')?;
+        if header.strip_suffix(" missing") == Some(request.as_str()) {
+            visit(None);
+            continue;
+        }
+        let [_, "blob", size] = header.split(' ').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let size: u64 = size.parse().ok()?;
+        // Grows with what arrives: a damaged object can claim any size.
+        let mut bytes = Vec::new();
+        (&mut *out).take(size).read_to_end(&mut bytes).ok()?;
+        let mut end = [0];
+        out.read_exact(&mut end).ok()?;
+        if bytes.len() as u64 != size || end != *b"\n" {
+            return None;
+        }
+        visit(Some(String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    out.fill_buf().ok()?.is_empty().then_some(())
+}
+
 /// Every commit touching `path`, oldest first.
 pub fn commits_touching_oldest_first(dir: &Path, path: &str) -> Result<Vec<String>, MusterError> {
     let out = run(dir, &["log", "--reverse", "--format=%H", "--", path])?;
@@ -1668,5 +1744,102 @@ mod fast_git_tests {
 
         std::fs::write(&cfg, "[include]\n\tpath = extra.cfg\n").unwrap();
         assert_eq!(fast_has_remote_origin(dir.path()), None);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod batch_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = run(dir, args).unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn commit_all(dir: &Path) -> String {
+        git(dir, &["add", "-A"]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(dir, &[&id[..], &["commit", "-qm", "c"]].concat());
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn batch(dir: &Path, commits: &[&str], path: &str) -> Option<Vec<Option<String>>> {
+        let mut files = Vec::new();
+        each_file_at(dir, commits, path, &mut |file| files.push(file))?;
+        Some(files)
+    }
+
+    /// Every kind of path gives what `git show` gives, or no answer at all.
+    #[test]
+    fn a_batch_reads_what_git_show_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("plain"), "one\n\ntwo missing\n").unwrap();
+        std::fs::write(dir.join("empty"), "").unwrap();
+        std::fs::write(dir.join("no newline"), "x").unwrap();
+        std::fs::write(dir.join("binary"), [0, 255, 10, 13, 0]).unwrap();
+        std::fs::write(dir.join("big"), "0123456789abcde\n".repeat(200_000)).unwrap();
+        std::fs::write(dir.join("ñ blob 3"), "looks like a header").unwrap();
+        std::os::unix::fs::symlink("plain", dir.join("link")).unwrap();
+        let commit = commit_all(dir);
+        let absent = "0".repeat(40);
+        // More requests than a pipe holds, against replies that do not fit.
+        let commits = [commit.as_str(), &absent, &commit].repeat(3);
+        for path in [
+            "plain",
+            "empty",
+            "no newline",
+            "binary",
+            "big",
+            "ñ blob 3",
+            "link",
+            "gone",
+            "gone missing",
+        ] {
+            let shown: Vec<_> = commits.iter().map(|c| file_at(dir, c, path)).collect();
+            assert_eq!(batch(dir, &commits, path), Some(shown), "{path}");
+        }
+        let many = vec![commit.as_str(); 5_000];
+        assert_eq!(batch(dir, &many, "plain").unwrap().len(), many.len());
+        assert_eq!(batch(dir, &[], "plain"), None);
+
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        for name in ["folder/file", "a\nb", "cr\r"] {
+            std::fs::write(dir.join(name), "odd").unwrap();
+        }
+        let commit = commit_all(dir);
+        for path in ["folder", "a\nb", "cr\r"] {
+            let read = batch(dir, &[&commit], path);
+            assert!(!matches!(&read, Some(f) if f.iter().any(Option::is_some)));
+        }
+    }
+
+    /// Only whole files and git's own `missing` line count, and all of them.
+    #[test]
+    fn replies_cut_at_any_byte_are_refused() {
+        let requests = ["c:p".to_owned(), "d:p".to_owned()];
+        let read = |bytes: &[u8]| {
+            let mut files = Vec::new();
+            read_batch(&mut &bytes[..], &requests, &mut |file| files.push(file)).map(|()| files)
+        };
+        let whole = b"0123 blob 5\nab\ncd\nd:p missing\n";
+        assert_eq!(read(whole), Some(vec![Some("ab\ncd".into()), None]));
+        for cut in 0..whole.len() {
+            assert_eq!(read(&whole[..cut]), None, "cut at {cut}");
+        }
+        for first in [
+            "d:p missing\n",
+            "c:p ambiguous\n",
+            "0123 submodule\n",
+            "0123 tree 0\n\n",
+            "0123 blob -1\n\n",
+            "0123 blob 18446744073709551615\nab\n",
+            "0123 blob 1\nabc\n",
+            "c:p missing\nc:p missing\n",
+        ] {
+            assert_eq!(read(format!("{first}d:p missing\n").as_bytes()), None);
+        }
     }
 }
