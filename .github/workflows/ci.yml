@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+  # Any base: a pull request stacked on another one is tested too.
   pull_request:
-    branches: [main]
+  # And any branch by hand: `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
 
 permissions:
   contents: read
