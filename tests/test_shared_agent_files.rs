@@ -118,11 +118,17 @@ fn an_adopted_file_becomes_private_without_being_rewritten() {
 
 /// The cache of converged runs distrusts files changed just now.
 fn age(dir: &Path) {
+    date_back(dir);
+    // Nor files touched within 50 ms of the plan, whatever their date says.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+fn date_back(dir: &Path) {
     let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            age(&entry.path());
+            date_back(&entry.path());
         } else if kind.is_file() {
             let file = std::fs::File::open(entry.path()).unwrap();
             file.set_modified(then).unwrap();
