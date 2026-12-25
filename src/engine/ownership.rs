@@ -240,6 +240,10 @@ fn parse(format: FileFormat, text: &str) -> Option<Value> {
     }
 }
 
+fn at<'v>(root: &'v Value, key: &[String]) -> Option<&'v Value> {
+    key.iter().try_fold(root, |value, name| value.get(name))
+}
+
 /// `to` with the entries at `keys` exactly as `from` has them. `None` when a
 /// text cannot be parsed, or an entry is missing in `from` or has no place in
 /// `to`.
@@ -250,7 +254,7 @@ fn graft(format: FileFormat, from: &str, to: &str, keys: &[Vec<String>]) -> Opti
             let mut to: Value = serde_json::from_str(to).ok()?;
             for key in keys {
                 let (name, parents) = key.split_last()?;
-                let value = key.iter().try_fold(&from, |value, name| value.get(name))?;
+                let value = at(&from, key)?;
                 let mut table = to.as_object_mut()?;
                 for parent in parents {
                     table = table
@@ -265,9 +269,14 @@ fn graft(format: FileFormat, from: &str, to: &str, keys: &[Vec<String>]) -> Opti
             Some(out)
         }
         FileFormat::Toml => {
+            let (wanted, held) = (parse(format, from)?, parse(format, to)?);
             let from: toml_edit::DocumentMut = from.parse().ok()?;
             let mut to: toml_edit::DocumentMut = to.parse().ok()?;
             for key in keys {
+                // Already right: leave its layout and comments alone.
+                if at(&held, key).is_some_and(|value| Some(value) == at(&wanted, key)) {
+                    continue;
+                }
                 let (name, parents) = key.split_last()?;
                 let mut value = from.get(&key[0])?;
                 for part in &key[1..] {
@@ -282,7 +291,7 @@ fn graft(format: FileFormat, from: &str, to: &str, keys: &[Vec<String>]) -> Opti
                     }
                     table = table.get_mut(parent)?.as_table_like_mut()?;
                 }
-                // In place: inserting would drop the comments above the key.
+                // In place: inserting would drop the comments beside the key.
                 match table.get_mut(name) {
                     Some(place) => *place = value.clone(),
                     None => {
@@ -580,6 +589,23 @@ mod tests {
                 assert!(!text.contains("\"a\"") && !text.contains("mcp.a"), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn rebase_leaves_the_text_of_an_owned_table_that_already_is_right() {
+        let before = "[mcp.a]\nx = 1\n";
+        let after = "[mcp.a]\nx = 1\n\n[mcp.b]\nx = 2\n";
+        let now = "# mine\n[ mcp . a ]\nx = 1 # note\n\n[projects.p]\ny = 1\n";
+        let owned = keys(&[&["mcp", "a"], &["mcp", "b"]]);
+        let text = rebase(FileFormat::Toml, before, Some(after), now, &[], &owned).unwrap();
+        assert!(
+            text.contains("# mine\n[ mcp . a ]\nx = 1 # note\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[mcp.b]\nx = 2\n") && text.contains("y = 1"),
+            "{text}"
+        );
     }
 
     /// `tui = {}` and `tui = { theme = "dark" }` are replaced whole by a plan.

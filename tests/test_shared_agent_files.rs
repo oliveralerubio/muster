@@ -279,6 +279,20 @@ fn removing_the_last_server_keeps_one_the_agent_added_meanwhile() {
         read_json(&path)["mcpServers"],
         json!({"mine": {"command": "mine"}})
     );
+
+    // Codex's file loses the whole table when nothing is left in it.
+    let env = MusterEnv::new();
+    manifest(&env, r#""codex""#, &["one"]);
+    let path = env.path().join(".codex/config.toml");
+    save(&path, "model = \"m\"\n");
+    sync(&env);
+    let later =
+        std::fs::read_to_string(&path).unwrap() + "\n[mcp_servers.mine]\ncommand = \"mine\"\n";
+    manifest(&env, r#""codex""#, &[]);
+    sync_while_agent_saves(&env, &path, &later);
+    let config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let servers = config["mcp_servers"].as_table().unwrap();
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["mine"]);
 }
 
 #[cfg(debug_assertions)]
