@@ -8,73 +8,30 @@ use serde::Deserialize;
 
 use super::*;
 
-struct ParsedCodexPayload {
-    kind: Option<String>,
-    id: Option<String>,
-    cwd: Option<String>,
-    name: Option<String>,
-    input: Option<String>,
+struct ParsedCodexPayload<'a> {
+    kind: Option<Cow<'a, str>>,
+    id: Option<Cow<'a, str>>,
+    cwd: Option<Cow<'a, str>>,
+    name: Option<Cow<'a, str>>,
+    input: Option<Cow<'a, str>>,
     arguments: Option<Value>,
-    invocation_server: Option<String>,
+    invocation_server: Option<Cow<'a, str>>,
 }
 
-struct ParsedCodexLine {
-    kind: Option<String>,
-    timestamp: Option<String>,
-    payload: Option<ParsedCodexPayload>,
+struct ParsedCodexLine<'a> {
+    kind: Option<Cow<'a, str>>,
+    timestamp: Option<Cow<'a, str>>,
+    payload: Option<ParsedCodexPayload<'a>>,
 }
 
-struct MaybeCodexLine(Option<ParsedCodexLine>);
+struct MaybeCodexLine<'a>(Option<ParsedCodexLine<'a>>);
 
-struct OptStr(Option<String>);
-impl<'de> Deserialize<'de> for OptStr {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptStr;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any")
-            }
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptStr(Some(v.to_owned())))
-            }
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(OptStr(Some(v)))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptStr(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptStr(None))
-            }
-        }
-        deserializer.deserialize_any(V)
-    }
-}
-
-struct InvocationSeed<'a>(&'a mut Option<String>);
-impl<'de> DeserializeSeed<'de> for InvocationSeed<'_> {
+struct InvocationSeed<'a, 'de>(&'a mut Option<Cow<'de, str>>);
+impl<'de> DeserializeSeed<'de> for InvocationSeed<'_, 'de> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct V<'a>(&'a mut Option<String>);
-        impl<'de> Visitor<'de> for V<'_> {
+        struct V<'a, 'de>(&'a mut Option<Cow<'de, str>>);
+        impl<'de> Visitor<'de> for V<'_, 'de> {
             type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("any")
@@ -102,9 +59,9 @@ impl<'de> DeserializeSeed<'de> for InvocationSeed<'_> {
                 Ok(())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     if key.as_ref() == "server" {
-                        *self.0 = map.next_value::<OptStr>()?.0;
+                        *self.0 = map.next_value::<OptStr<'de>>()?.0;
                     } else {
                         let _ = map.next_value::<IgnoredAny>()?;
                     }
@@ -116,12 +73,12 @@ impl<'de> DeserializeSeed<'de> for InvocationSeed<'_> {
     }
 }
 
-struct PayloadSeed<'a>(&'a mut Option<ParsedCodexPayload>);
-impl<'de> DeserializeSeed<'de> for PayloadSeed<'_> {
+struct PayloadSeed<'a, 'de>(&'a mut Option<ParsedCodexPayload<'de>>);
+impl<'de> DeserializeSeed<'de> for PayloadSeed<'_, 'de> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct V<'a>(&'a mut Option<ParsedCodexPayload>);
-        impl<'de> Visitor<'de> for V<'_> {
+        struct V<'a, 'de>(&'a mut Option<ParsedCodexPayload<'de>>);
+        impl<'de> Visitor<'de> for V<'_, 'de> {
             type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("any")
@@ -156,13 +113,13 @@ impl<'de> DeserializeSeed<'de> for PayloadSeed<'_> {
                 let mut input = None;
                 let mut arguments = None;
                 let mut invocation_server = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
-                        "type" => kind = map.next_value::<OptStr>()?.0,
-                        "id" => id = map.next_value::<OptStr>()?.0,
-                        "cwd" => cwd = map.next_value::<OptStr>()?.0,
-                        "name" => name = map.next_value::<OptStr>()?.0,
-                        "input" => input = map.next_value::<OptStr>()?.0,
+                        "type" => kind = map.next_value::<OptStr<'de>>()?.0,
+                        "id" => id = map.next_value::<OptStr<'de>>()?.0,
+                        "cwd" => cwd = map.next_value::<OptStr<'de>>()?.0,
+                        "name" => name = map.next_value::<OptStr<'de>>()?.0,
+                        "input" => input = map.next_value::<OptStr<'de>>()?.0,
                         "arguments" => arguments = Some(map.next_value::<Value>()?),
                         "invocation" => {
                             map.next_value_seed(InvocationSeed(&mut invocation_server))?
@@ -188,11 +145,11 @@ impl<'de> DeserializeSeed<'de> for PayloadSeed<'_> {
     }
 }
 
-impl<'de> Deserialize<'de> for MaybeCodexLine {
+impl<'de> Deserialize<'de> for MaybeCodexLine<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct LineVisitor;
         impl<'de> Visitor<'de> for LineVisitor {
-            type Value = MaybeCodexLine;
+            type Value = MaybeCodexLine<'de>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("any")
             }
@@ -219,13 +176,13 @@ impl<'de> Deserialize<'de> for MaybeCodexLine {
                 Ok(MaybeCodexLine(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind: Option<String> = None;
-                let mut timestamp: Option<String> = None;
-                let mut payload: Option<ParsedCodexPayload> = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                let mut kind: Option<Cow<'de, str>> = None;
+                let mut timestamp: Option<Cow<'de, str>> = None;
+                let mut payload: Option<ParsedCodexPayload<'de>> = None;
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
-                        "type" => kind = map.next_value::<OptStr>()?.0,
-                        "timestamp" => timestamp = map.next_value::<OptStr>()?.0,
+                        "type" => kind = map.next_value::<OptStr<'de>>()?.0,
+                        "timestamp" => timestamp = map.next_value::<OptStr<'de>>()?.0,
                         "payload" => {
                             if kind.as_deref().is_some_and(|k| {
                                 !matches!(k, "session_meta" | "event_msg" | "response_item")
@@ -305,6 +262,7 @@ pub(super) fn scan_codex(
         let mut local_sessions: BTreeSet<String> = BTreeSet::new();
         let mut new_cache_entries: Vec<(String, CachedFileSummary)> = Vec::new();
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut reader = None;
 
         for path in chunk {
             let Ok(file) = crate::platform::fs::File::open(path) else {
@@ -360,8 +318,7 @@ pub(super) fn scan_codex(
             let mut file_session_max_ts: BTreeMap<String, i128> = BTreeMap::new();
             let mut file_events: Vec<CachedEvent> = Vec::new();
 
-            let mut reader =
-                BufReader::with_capacity(64 * 1024, file.take(options.max.saturating_add(1)));
+            let reader = reuse_reader(&mut reader, file.take(options.max.saturating_add(1)));
             loop {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf) {
@@ -397,7 +354,7 @@ pub(super) fn scan_codex(
                             .id
                             .as_deref()
                             .map(|id| format!("{:x}", Sha256::digest(id.as_bytes())));
-                        cwd = payload.cwd;
+                        cwd = payload.cwd.map(Cow::into_owned);
                     } else {
                         session = None;
                         cwd = None;
@@ -424,17 +381,15 @@ pub(super) fn scan_codex(
                 };
                 let ts_ns = timestamp.unix_timestamp_nanos();
                 if options.project.is_none() {
-                    file_session_max_ts
-                        .entry(session_str.clone())
-                        .and_modify(|prev| {
-                            if ts_ns > *prev {
-                                *prev = ts_ns;
-                            }
-                        })
-                        .or_insert(ts_ns);
+                    match file_session_max_ts.get_mut(session_str) {
+                        Some(prev) => *prev = ts_ns.max(*prev),
+                        None => {
+                            file_session_max_ts.insert(session_str.clone(), ts_ns);
+                        }
+                    }
                 }
                 let in_window = timestamp >= options.cutoff;
-                if in_window {
+                if in_window && !local_sessions.contains(session_str) {
                     local_sessions.insert(session_str.clone());
                 }
                 let Some(payload) = parsed.payload else {

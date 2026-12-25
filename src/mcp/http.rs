@@ -23,11 +23,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{Header, Method, Request, Response};
 
 use crate::broker::local::LocalIdentities;
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
+use crate::http_listener;
 use crate::output::{self, Envelope, Format};
 use crate::registry::Params;
 
@@ -111,7 +112,7 @@ pub fn serve(globals: Globals, params: &Params) -> i32 {
         Ok(ctx) => ctx,
         Err(err) => return usage(&globals, err),
     };
-    let server = match Server::http(addr) {
+    let server = match http_listener::serve(addr) {
         Ok(server) => Arc::new(server),
         Err(e) => {
             return usage(

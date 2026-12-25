@@ -115,7 +115,9 @@ pub trait Provider {
     fn close(&mut self) {}
 }
 
-/// Lazily opened providers for one command run.
+/// Lazily opened providers for one command run. They keep what they read (the
+/// vault's decrypted groups), so a value changed or revoked meanwhile is not
+/// seen: a process that serves many requests needs new ones for each request.
 pub struct Providers {
     config_dir: PathBuf,
     state_dir: PathBuf,
