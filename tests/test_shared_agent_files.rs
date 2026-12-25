@@ -209,15 +209,15 @@ fn disabling_codex_keeps_the_bytes_of_a_config_without_muster_keys() {
     assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
 }
 
-/// A sync that writes a new MCP server while the agent saves `text` at `point`.
+/// A sync whose plan is ready when the agent saves `text`.
 #[cfg(debug_assertions)]
-fn sync_while_agent_saves(env: &MusterEnv, point: &str, path: &Path, text: &str) {
+fn sync_while_agent_saves(env: &MusterEnv, path: &Path, text: &str) {
     let next = path.with_extension("agent-next");
     std::fs::write(&next, text).unwrap();
     env.run_isolated(&["--yes", "sync"])
         .env(
             "MUSTER_TEST_SYNC_SAVE",
-            format!("{point}:{}:{}", next.display(), path.display()),
+            format!("after-plan:{}:{}", next.display(), path.display()),
         )
         .assert()
         .success();
@@ -227,35 +227,72 @@ fn sync_while_agent_saves(env: &MusterEnv, point: &str, path: &Path, text: &str)
 #[cfg(debug_assertions)]
 #[test]
 fn a_save_made_while_a_sync_writes_claude_state_is_kept() {
-    // After the plan read the file, and just before Muster replaces it.
-    for point in ["before-shared-file", "before-file-rename"] {
-        let env = MusterEnv::new();
-        manifest(&env, r#""claude""#, &["one"]);
-        sync(&env);
-        let (path, text) = claude_saves(&env, "numStartups", json!(1));
-        let mut later: Value = serde_json::from_str(&text).unwrap();
-        later["numStartups"] = json!(2);
-        later["projects"] = json!({"/work": {"history": ["hello"]}});
-        manifest(&env, r#""claude""#, &["one", "two"]);
-        sync_while_agent_saves(&env, point, &path, &later.to_string());
+    let env = MusterEnv::new();
+    manifest(&env, r#""claude""#, &["one"]);
+    sync(&env);
+    let (path, text) = claude_saves(&env, "numStartups", json!(1));
+    let mut later: Value = serde_json::from_str(&text).unwrap();
+    later["numStartups"] = json!(2);
+    later["projects"] = json!({"/work": {"history": ["hello"]}});
+    // Not only its own settings: what Muster declares still comes from the plan.
+    later["mcpServers"]["one"]["command"] = json!("agent");
+    later["mcpServers"]["two"] = json!({"command": "agent", "env": {"A": "b"}});
+    later["mcpServers"]["mine"] = json!({"command": "mine"});
+    manifest(&env, r#""claude""#, &["one", "two"]);
+    sync_while_agent_saves(&env, &path, &later.to_string());
 
-        let mut state = read_json(&path);
-        let servers = state["mcpServers"].take();
-        assert_eq!(servers["one"]["command"], "one", "{point}");
-        assert_eq!(servers["two"]["command"], "two", "{point}");
-        assert_eq!(state["numStartups"], 2, "{point}");
-        assert_eq!(state["projects"], later["projects"], "{point}");
+    let mut state = read_json(&path);
+    assert_eq!(
+        state["mcpServers"].take(),
+        json!({
+            "one": {"command": "one"},
+            "two": {"command": "two"},
+            "mine": {"command": "mine"},
+        })
+    );
+    assert_eq!(state["numStartups"], 2);
+    assert_eq!(state["projects"], later["projects"]);
 
-        // The record holds what was written: the next sync has nothing to do.
-        let (_, next) = env.run_json(&["--yes", "sync", "--format", "json"]);
-        assert_eq!(next.result()["changes"], 0, "{}", next.raw);
-        assert_eq!(next.result()["applied"], false, "{}", next.raw);
-        assert!(
-            !next.diagnostics().to_string().contains("drift"),
-            "{}",
-            next.raw
-        );
-    }
+    // The record holds what was written: the next sync has nothing to do.
+    let (_, next) = env.run_json(&["--yes", "sync", "--format", "json"]);
+    assert_eq!(next.result()["changes"], 0, "{}", next.raw);
+    assert_eq!(next.result()["applied"], false, "{}", next.raw);
+    assert!(
+        !next.diagnostics().to_string().contains("drift"),
+        "{}",
+        next.raw
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn removing_the_last_server_keeps_one_the_agent_added_meanwhile() {
+    let env = MusterEnv::new();
+    manifest(&env, r#""claude""#, &["one"]);
+    sync(&env);
+    let path = env.path().join(".claude.json");
+    let mut later = read_json(&path);
+    later["mcpServers"]["mine"] = json!({"command": "mine"});
+    manifest(&env, r#""claude""#, &[]);
+    sync_while_agent_saves(&env, &path, &later.to_string());
+    assert_eq!(
+        read_json(&path)["mcpServers"],
+        json!({"mine": {"command": "mine"}})
+    );
+
+    // Codex's file loses the whole table when nothing is left in it.
+    let env = MusterEnv::new();
+    manifest(&env, r#""codex""#, &["one"]);
+    let path = env.path().join(".codex/config.toml");
+    save(&path, "model = \"m\"\n");
+    sync(&env);
+    let later =
+        std::fs::read_to_string(&path).unwrap() + "\n[mcp_servers.mine]\ncommand = \"mine\"\n";
+    manifest(&env, r#""codex""#, &[]);
+    sync_while_agent_saves(&env, &path, &later);
+    let config: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    let servers = config["mcp_servers"].as_table().unwrap();
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["mine"]);
 }
 
 #[cfg(debug_assertions)]
@@ -270,7 +307,7 @@ fn a_save_made_while_a_sync_writes_codex_config_is_kept() {
         std::fs::read_to_string(&path).unwrap()
     );
     manifest(&env, r#""codex""#, &["one", "two"]);
-    sync_while_agent_saves(&env, "before-shared-file", &path, &saved);
+    sync_while_agent_saves(&env, &path, &saved);
     let config = std::fs::read_to_string(&path).unwrap();
     assert!(config.starts_with("# mine\n"), "{config}");
     let config: toml::Table = config.parse().unwrap();
@@ -298,7 +335,7 @@ fn a_file_muster_would_delete_stays_when_the_agent_starts_using_it() {
     let mut later = read_json(&path);
     later["numStartups"] = json!(1);
     manifest(&env, r#""codex""#, &["one"]);
-    sync_while_agent_saves(&env, "before-shared-file", &path, &later.to_string());
+    sync_while_agent_saves(&env, &path, &later.to_string());
     assert_eq!(read_json(&path), json!({"numStartups": 1}));
 }
 
@@ -316,7 +353,7 @@ fn a_half_written_save_is_left_alone() {
         .run_isolated(&["--yes", "sync"])
         .env(
             "MUSTER_TEST_SYNC_SAVE",
-            format!("before-shared-file:{}:{}", next.display(), path.display()),
+            format!("after-plan:{}:{}", next.display(), path.display()),
         )
         .output()
         .unwrap();
@@ -345,7 +382,7 @@ fn a_crash_while_merging_a_save_recovers_with_both_changes() {
         env.run_isolated(&["--yes", "sync"])
             .env(
                 "MUSTER_TEST_SYNC_SAVE",
-                format!("before-shared-file:{}:{}", next.display(), path.display()),
+                format!("after-plan:{}:{}", next.display(), path.display()),
             )
             .env("MUSTER_TEST_SYNC_CRASH", point)
             .assert()

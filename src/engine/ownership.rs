@@ -182,125 +182,127 @@ pub fn same_config(format: FileFormat, a: &str, b: &str) -> bool {
         }
 }
 
-/// Make the change from `before` to `after` in `now`, a later version of the
-/// same file, and keep everything else `now` says. `owned` entries are written
-/// whole, never mixed with what `now` holds there. `None` when a text cannot be
-/// parsed or the format is not supported.
-pub fn reapply(
+/// The change from `before` to `after` made in `now`, a later version of the
+/// same file: `stale` keys go, and every key in `owned` is as `after` has it.
+/// The rest of `now` stays. `None` when that does not describe the whole
+/// change, or it has no place in `now`, or `now` differs in a table that a plan
+/// may replace whole: only MCP servers are surely written one by one.
+pub fn rebase(
     format: FileFormat,
     before: &str,
-    after: &str,
+    after: Option<&str>,
     now: &str,
+    stale: &[Vec<String>],
     owned: &[Vec<String>],
 ) -> Option<String> {
+    let change = |text: &str| {
+        let text = prune(format, text, stale);
+        match after.filter(|_| !owned.is_empty()) {
+            Some(after) => graft(format, after, &text, owned),
+            None => Some(text),
+        }
+    };
+    let planned = match after {
+        Some(after) => settings(format, after)?,
+        None => Value::Object(Default::default()),
+    };
+    if settings(format, &change(before)?)? != planned {
+        return None;
+    }
+    const ONE_BY_ONE: [&str; 3] = ["mcpServers", "mcp", "mcp_servers"];
+    let (was, is) = (parse(format, before)?, parse(format, now)?);
+    let wanted = after.map_or(Some(Value::Null), |text| parse(format, text))?;
+    let empty = wanted.as_object().into_iter().flatten();
+    let empty = empty.filter(|(_, value)| value.as_object().is_some_and(|t| t.is_empty()));
+    let inside = owned.iter().filter(|key| key.len() > 1).map(|key| &key[0]);
+    let mut tables = inside.chain(empty.map(|(name, _)| name));
+    if tables.any(|t| !ONE_BY_ONE.contains(&t.as_str()) && was.get(t) != is.get(t)) {
+        return None;
+    }
+    change(now)
+}
+
+/// What `text` says, without the empty tables at its top level: a table whose
+/// last entry was removed says nothing.
+fn settings(format: FileFormat, text: &str) -> Option<Value> {
+    let mut value = parse(format, text)?;
+    value
+        .as_object_mut()?
+        .retain(|_, value| value.as_object().is_none_or(|table| !table.is_empty()));
+    Some(value)
+}
+
+fn parse(format: FileFormat, text: &str) -> Option<Value> {
     match format {
-        FileFormat::Json => {
-            let parse = |text: &str| match serde_json::from_str::<Value>(text) {
-                Ok(Value::Object(map)) => Some(map),
-                _ if text.trim().is_empty() => Some(Default::default()),
-                _ => None,
-            };
-            let mut merged = parse(now)?;
-            reapply_json(
-                &mut merged,
-                &parse(before)?,
-                &parse(after)?,
-                &mut Vec::new(),
-                owned,
-            );
-            let mut out = serde_json::to_string_pretty(&Value::Object(merged)).expect("JSON");
-            out.push('\n');
-            Some(out)
-        }
-        FileFormat::Toml => {
-            let mut merged = now.parse::<toml_edit::DocumentMut>().ok()?;
-            reapply_toml(
-                merged.as_table_mut(),
-                before.parse::<toml_edit::DocumentMut>().ok()?.as_table(),
-                after.parse::<toml_edit::DocumentMut>().ok()?.as_table(),
-                &mut Vec::new(),
-                owned,
-            );
-            Some(merged.to_string()).filter(|text| parses(format, text))
-        }
+        FileFormat::Json => serde_json::from_str(text).ok(),
+        FileFormat::Toml => serde_json::to_value(text.parse::<toml::Table>().ok()?).ok(),
         FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => None,
     }
 }
 
-fn reapply_json(
-    now: &mut serde_json::Map<String, Value>,
-    before: &serde_json::Map<String, Value>,
-    after: &serde_json::Map<String, Value>,
-    path: &mut Vec<String>,
-    owned: &[Vec<String>],
-) {
-    for key in before.keys().filter(|key| !after.contains_key(*key)) {
-        now.shift_remove(key);
-    }
-    for (key, value) in after {
-        let old = before.get(key);
-        if old == Some(value) {
-            continue;
-        }
-        path.push(key.clone());
-        match (now.get_mut(key), value) {
-            (Some(Value::Object(now)), Value::Object(new)) if !owned.contains(path) => {
-                let old = old.and_then(Value::as_object).cloned();
-                reapply_json(now, &old.unwrap_or_default(), new, path, owned);
-            }
-            _ => {
-                now.insert(key.clone(), value.clone());
-            }
-        }
-        path.pop();
-    }
+fn at<'v>(root: &'v Value, key: &[String]) -> Option<&'v Value> {
+    key.iter().try_fold(root, |value, name| value.get(name))
 }
 
-fn reapply_toml(
-    now: &mut dyn toml_edit::TableLike,
-    before: &dyn toml_edit::TableLike,
-    after: &dyn toml_edit::TableLike,
-    path: &mut Vec<String>,
-    owned: &[Vec<String>],
-) {
-    for (key, _) in before.iter().filter(|(key, _)| !after.contains_key(key)) {
-        now.remove(key);
-    }
-    for (key, item) in after.iter() {
-        let old = before.get(key);
-        if old.is_some_and(|old| same_toml(old, item)) {
-            continue;
-        }
-        path.push(key.to_string());
-        match (
-            now.get_mut(key).and_then(|i| i.as_table_like_mut()),
-            item.as_table_like(),
-        ) {
-            (Some(now), Some(new)) if !owned.contains(path) => {
-                let empty = toml_edit::Table::new();
-                let old = old.and_then(|i| i.as_table_like()).unwrap_or(&empty);
-                reapply_toml(now, old, new, path, owned);
-            }
-            // In place: inserting would drop the comments above the key.
-            _ => match now.get_mut(key) {
-                Some(place) => *place = item.clone(),
-                None => {
-                    now.insert(key, item.clone());
+/// `to` with the entries at `keys` exactly as `from` has them. `None` when a
+/// text cannot be parsed, or an entry is missing in `from` or has no place in
+/// `to`.
+fn graft(format: FileFormat, from: &str, to: &str, keys: &[Vec<String>]) -> Option<String> {
+    match format {
+        FileFormat::Json => {
+            let from: Value = serde_json::from_str(from).ok()?;
+            let mut to: Value = serde_json::from_str(to).ok()?;
+            for key in keys {
+                let (name, parents) = key.split_last()?;
+                let value = at(&from, key)?;
+                let mut table = to.as_object_mut()?;
+                for parent in parents {
+                    table = table
+                        .entry(parent.clone())
+                        .or_insert_with(|| Value::Object(Default::default()))
+                        .as_object_mut()?;
                 }
-            },
+                table.insert(name.clone(), value.clone());
+            }
+            let mut out = serde_json::to_string_pretty(&to).expect("JSON");
+            out.push('\n');
+            Some(out)
         }
-        path.pop();
+        FileFormat::Toml => {
+            let (wanted, held) = (parse(format, from)?, parse(format, to)?);
+            let from: toml_edit::DocumentMut = from.parse().ok()?;
+            let mut to: toml_edit::DocumentMut = to.parse().ok()?;
+            for key in keys {
+                // Already right: leave its layout and comments alone.
+                if at(&held, key).is_some_and(|value| Some(value) == at(&wanted, key)) {
+                    continue;
+                }
+                let (name, parents) = key.split_last()?;
+                let mut value = from.get(&key[0])?;
+                for part in &key[1..] {
+                    value = value.as_table_like()?.get(part)?;
+                }
+                let mut table: &mut dyn toml_edit::TableLike = to.as_table_mut();
+                for parent in parents {
+                    if !table.contains_key(parent) {
+                        let mut new = toml_edit::Table::new();
+                        new.set_implicit(true);
+                        table.insert(parent, toml_edit::Item::Table(new));
+                    }
+                    table = table.get_mut(parent)?.as_table_like_mut()?;
+                }
+                // In place: inserting would drop the comments beside the key.
+                match table.get_mut(name) {
+                    Some(place) => *place = value.clone(),
+                    None => {
+                        table.insert(name, value.clone());
+                    }
+                }
+            }
+            Some(to.to_string()).filter(|text| parses(format, text))
+        }
+        FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => None,
     }
-}
-
-fn same_toml(a: &toml_edit::Item, b: &toml_edit::Item) -> bool {
-    // As text, so that an item can be compared without its place in the file.
-    let text = |item: &toml_edit::Item| {
-        let mut doc = toml_edit::DocumentMut::new();
-        doc.insert("item", item.clone());
-        doc.to_string()
-    };
-    same_config(FileFormat::Toml, &text(a), &text(b))
 }
 
 // Provider entries own only the leaves they emit, not the whole endpoint.
@@ -485,45 +487,141 @@ mod tests {
         );
     }
 
+    /// Muster adds `two`, keeps `one` and drops `old`, whatever the agent did to
+    /// each of them and to its own settings meanwhile.
     #[test]
-    fn reapply_keeps_later_json_edits_and_writes_owned_entries_whole() {
-        let merged = reapply(
-            FileFormat::Json,
-            r#"{"count": 1, "drop": 1, "env": {"OLD": "1", "MINE": "1"}, "mcpServers": {"mine": {}}}"#,
-            r#"{"count": 1, "env": {"MINE": "1"}, "mcpServers": {"mine": {}, "a": {"command": "x"}}}"#,
-            r#"{"count": 2, "new": [1], "drop": 1, "env": {"OLD": "1", "MINE": "2"},
-                "mcpServers": {"mine": {"url": "u"}, "a": {"url": "u"}}}"#,
-            &keys(&[&["mcpServers", "a"]]),
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&merged).unwrap(),
-            serde_json::json!({
-                "count": 2,
-                "new": [1],
-                "env": {"MINE": "2"},
-                "mcpServers": {"mine": {"url": "u"}, "a": {"command": "x"}},
-            })
-        );
-        assert_eq!(reapply(FileFormat::Json, "{}", "{}", "{\"half", &[]), None);
+    fn rebase_takes_every_owned_key_from_the_plan_and_the_rest_from_the_agent() {
+        let owned = keys(&[&["model"], &["mcp", "one"], &["mcp", "two"]]);
+        let stale = keys(&[&["mcp", "old"]]);
+        let render = |format, value: &Value| match format {
+            FileFormat::Toml => toml::to_string(value).unwrap(),
+            _ => value.to_string(),
+        };
+        let entry = |command: &str| serde_json::json!({ "command": command });
+        let before = serde_json::json!({
+            "model": "m", "count": 1, "mcp": {"one": entry("one"), "old": entry("old")},
+        });
+        let after = serde_json::json!({
+            "model": "m", "count": 1, "mcp": {"one": entry("one"), "two": entry("two")},
+        });
+        let states = [
+            None,
+            Some(entry("agent")),
+            Some(serde_json::json!({"extra": 1})),
+        ];
+        for format in [FileFormat::Json, FileFormat::Toml] {
+            for one in &states {
+                for two in &states {
+                    for old in &states {
+                        let mut now = serde_json::json!({
+                            "model": "agent", "count": 2, "new": [1, 2], "mcp": {"mine": entry("mine")},
+                        });
+                        for (name, state) in [("one", one), ("two", two), ("old", old)] {
+                            if let Some(state) = state {
+                                now["mcp"][name] = state.clone();
+                            }
+                        }
+                        let text = rebase(
+                            format,
+                            &render(format, &before),
+                            Some(&render(format, &after)),
+                            &render(format, &now),
+                            &stale,
+                            &owned,
+                        )
+                        .unwrap();
+                        let expected = serde_json::json!({
+                            "model": "m", "count": 2, "new": [1, 2],
+                            "mcp": {"one": entry("one"), "two": entry("two"), "mine": entry("mine")},
+                        });
+                        assert_eq!(settings(format, &text).unwrap(), expected, "{now}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
-    fn reapply_keeps_later_toml_edits_and_comments() {
-        let merged = reapply(
-            FileFormat::Toml,
-            "model = \"a\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n",
-            "model = \"b\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.s]\ncommand = \"c\"\n",
-            "# mine\nmodel = \"a\"\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n[projects.\"/y\"]\ntrust_level = \"trusted\"\n",
-            &keys(&[&["model"], &["mcp_servers", "s"]]),
-        )
-        .unwrap();
-        assert!(merged.contains("# mine\nmodel = \"b\"\n"), "{merged}");
-        assert!(same_config(
-            FileFormat::Toml,
-            &merged,
-            "model = \"b\"\nprojects.\"/x\".trust_level = \"trusted\"\nprojects.\"/y\".trust_level = \"trusted\"\nmcp_servers.s.command = \"c\"\n"
-        ), "{merged}");
+    fn rebase_gives_up_unless_the_keys_are_the_whole_change() {
+        let owned = keys(&[&["mcp", "a"]]);
+        let rebase =
+            |before, after, now| rebase(FileFormat::Json, before, Some(after), now, &[], &owned);
+        let (before, after) = (r#"{"mcp": {}, "k": 1}"#, r#"{"mcp": {"a": 1}, "k": 1}"#);
+        assert!(rebase(before, after, r#"{"k": 2}"#).is_some());
+        // The plan also changed a key nobody listed, or lacks a listed one.
+        assert_eq!(rebase(before, r#"{"mcp": {"a": 1}}"#, r#"{"k": 2}"#), None);
+        assert_eq!(
+            rebase(before, r#"{"mcp": {}, "k": 1}"#, r#"{"k": 2}"#),
+            None
+        );
+        // No place for it, or nothing to read.
+        assert_eq!(rebase(before, after, r#"{"mcp": 5}"#), None);
+        assert_eq!(rebase(before, after, ""), None);
+    }
+
+    #[test]
+    fn rebase_that_removes_the_last_entry_keeps_one_the_agent_added() {
+        for (format, before, now, kept) in [
+            (
+                FileFormat::Json,
+                r#"{"mcp": {"a": 1}}"#,
+                r#"{"mcp": {"a": 1, "mine": 2}}"#,
+                "mine",
+            ),
+            (
+                FileFormat::Toml,
+                "[mcp.a]\nx = 1\n",
+                "[mcp.a]\nx = 1\n# note\n[mcp.mine]\nx = 2\n",
+                "# note\n[mcp.mine]",
+            ),
+        ] {
+            let stale = keys(&[&["mcp", "a"]]);
+            for after in [
+                None,
+                Some(if format == FileFormat::Json {
+                    r#"{"mcp": {}}"#
+                } else {
+                    ""
+                }),
+            ] {
+                let text = rebase(format, before, after, now, &stale, &[]).unwrap();
+                assert!(text.contains(kept), "{text}");
+                assert!(!text.contains("\"a\"") && !text.contains("mcp.a"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn rebase_leaves_the_text_of_an_owned_table_that_already_is_right() {
+        let before = "[mcp.a]\nx = 1\n";
+        let after = "[mcp.a]\nx = 1\n\n[mcp.b]\nx = 2\n";
+        let now = "# mine\n[ mcp . a ]\nx = 1 # note\n\n[projects.p]\ny = 1\n";
+        let owned = keys(&[&["mcp", "a"], &["mcp", "b"]]);
+        let text = rebase(FileFormat::Toml, before, Some(after), now, &[], &owned).unwrap();
+        assert!(
+            text.contains("# mine\n[ mcp . a ]\nx = 1 # note\n"),
+            "{text}"
+        );
+        let table = parse(FileFormat::Toml, &text).unwrap();
+        assert_eq!(table["mcp"]["b"]["x"], 2, "{text}");
+        assert_eq!(table["projects"]["p"]["y"], 1, "{text}");
+    }
+
+    /// `tui = {}` and `tui = { theme = "dark" }` are replaced whole by a plan.
+    #[test]
+    fn rebase_gives_up_when_the_agent_changed_a_table_muster_may_replace() {
+        let before = "count = 1\n[tui]\ntheme = \"dark\"\n[empty]\n[projects.a]\nx = 1\n";
+        let after = format!("model = \"m\"\n{before}");
+        let owned = keys(&[&["model"], &["tui", "theme"]]);
+        let rebase = |from: &str, to: &str| {
+            let now = before.replace(from, to);
+            assert_ne!(now, before);
+            rebase(FileFormat::Toml, before, Some(&after), &now, &[], &owned)
+        };
+        assert_eq!(rebase("[empty]", "extra = 1\n[empty]"), None);
+        assert_eq!(rebase("[empty]", "[empty]\nextra = 1"), None);
+        assert!(rebase("x = 1", "x = 2").unwrap().contains("x = 2"));
+        assert!(rebase("count = 1", "count = 2").unwrap().contains("model"));
     }
 
     #[test]
