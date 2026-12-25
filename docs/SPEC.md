@@ -225,6 +225,8 @@ SSO/SAML, SCIM y contratos enterprise quedan para una ampliación posterior.
   y aprobaciones viven solo en `<state>/secret-leases.json`, con permisos 0600,
   sustitución atómica y bloqueo entre procesos. Guarda referencias, agentes y
   fechas Unix en segundos, nunca valores; elimina aprobaciones caducadas al leer.
+  Las lecturas aprobadas comparten el bloqueo y van en paralelo; revocar espera a
+  las que están en curso y pasa antes que las nuevas. Las listas no esperan.
   Solicitar, aprobar, revelar, denegar y revocar dejan auditoría local con actor.
   Sin `--agent`, la CLI humana conserva su confirmación habitual. `--agent` acepta ids de adaptador (o alias como `claude-code`); un id desconocido da `unknown_agent_id` (uso, exit 2) y uno no permitido da `secret_not_allowed_for_agent` con la lista `allowed:`; sin `--agent` y con política, se infiere del entorno solo si hay un único agente detectado.
   El agente declarado por CLI o MCP es autodeclarado: evita entregas por error

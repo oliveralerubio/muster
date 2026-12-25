@@ -86,8 +86,7 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let convergence = convergence(ctx)?;
     // Local, per-use approval requests an agent created on this machine: the
     // human approving them is here, so status is where they surface.
-    let pending_secret_approvals: Vec<Value> = crate::secret_leases::Store::open(&ctx.state_dir)?
-        .data
+    let pending_secret_approvals: Vec<Value> = crate::secret_leases::list(&ctx.state_dir)?
         .requests
         .iter()
         .map(|r| {
