@@ -198,27 +198,21 @@ impl<'a> Sources<'a> {
         #[cfg(feature = "native")]
         let results: Vec<(Vec<String>, Result<Checkout, String>)> = {
             use std::sync::atomic::{AtomicUsize, Ordering};
-            // Every ref of a URL uses the same checkout directory: one worker
-            // fetches them all, in order.
-            let groups: Vec<_> = work.chunk_by(|a, b| a.0.url == b.0.url).collect();
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
-                let handles: Vec<_> = (0..MAX_PARALLEL_FETCHES.min(groups.len()))
+                let handles: Vec<_> = (0..MAX_PARALLEL_FETCHES.min(work.len()))
                     .map(|_| {
                         s.spawn(|| {
                             let mut done = Vec::new();
-                            while let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed))
+                            while let Some((remote, names)) =
+                                work.get(next.fetch_add(1, Ordering::Relaxed))
                             {
-                                for (remote, names) in *group {
-                                    match fetcher.fetch(remote) {
-                                        // Git could not start: too many open files or
-                                        // processes. `checkout` tries again, alone.
-                                        Err(MusterError::Unavailable(_)) => {}
-                                        fetched => done.push((
-                                            names.clone(),
-                                            fetched.map_err(|e| e.to_string()),
-                                        )),
-                                    }
+                                match fetcher.fetch(remote) {
+                                    // Git could not start: too many open files or
+                                    // processes. `checkout` tries again, alone.
+                                    Err(MusterError::Unavailable(_)) => {}
+                                    fetched => done
+                                        .push((names.clone(), fetched.map_err(|e| e.to_string()))),
                                 }
                             }
                             done
@@ -250,12 +244,17 @@ impl<'a> Sources<'a> {
             .remote(origin)
             .cloned()
             .ok_or_else(|| format!("source '{origin}' is no longer declared in muster.toml"))?;
-        let fetcher = self.fetcher;
-        let fetched = self
-            .fetched
-            .entry(origin.to_string())
-            .or_insert_with(|| fetcher.fetch(&remote).map_err(|e| e.to_string()));
-        fetched.clone().map(|c| (remote, c))
+        if !self.fetched.contains_key(origin) {
+            let fetched = self.fetcher.fetch(&remote).map_err(|e| e.to_string());
+            // Origins with the same URL and ref share the checkout directory:
+            // a second fetch could change the files under the first one.
+            for same in &self.remotes {
+                if same.url == remote.url && same.git_ref == remote.git_ref {
+                    self.fetched.insert(same.name.clone(), fetched.clone());
+                }
+            }
+        }
+        self.fetched[origin].clone().map(|c| (remote, c))
     }
 }
 
@@ -1061,84 +1060,6 @@ mod tests {
         );
         // Subsequent checkouts hit the cache and do not re-fetch.
         assert_eq!(fetcher.0.load(Ordering::SeqCst), 2);
-    }
-
-    /// Refs of one URL share a checkout directory: never fetched at once, and
-    /// always in the same order, while other URLs fill the rest of the limit.
-    #[test]
-    fn prefetch_parallel_keeps_refs_of_one_url_in_sequence() {
-        use std::sync::{Condvar, Mutex};
-        use std::time::Duration;
-        #[derive(Default)]
-        struct Seen {
-            running: Vec<String>,
-            peak: usize,
-            overlap: bool,
-            refs: Vec<String>,
-        }
-        #[derive(Default)]
-        struct Waiting(Mutex<Seen>, Condvar);
-        impl UpstreamFetcher for Waiting {
-            fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
-                let mut seen = self.0.lock().unwrap();
-                seen.overlap |= seen.running.contains(&remote.url);
-                seen.running.push(remote.url.clone());
-                seen.peak = seen.peak.max(seen.running.len());
-                seen.refs.extend(remote.git_ref.clone());
-                self.1.notify_all();
-                // Wait for a full set of fetches, then a little for one too many.
-                let full = |s: &mut Seen| s.peak < MAX_PARALLEL_FETCHES;
-                let limit = Duration::from_secs(20);
-                seen = self.1.wait_timeout_while(seen, limit, full).unwrap().0;
-                let more = |s: &mut Seen| s.peak <= MAX_PARALLEL_FETCHES;
-                let grace = Duration::from_millis(50);
-                seen = self.1.wait_timeout_while(seen, grace, more).unwrap().0;
-                let at = seen.running.iter().position(|u| *u == remote.url).unwrap();
-                seen.running.remove(at);
-                if remote.name == "dead" {
-                    return Err(MusterError::Operational("network down".into()));
-                }
-                Ok(Checkout {
-                    dir: PathBuf::from("/tmp/fake"),
-                    commit: format!("commit-for-{}", remote.name),
-                })
-            }
-        }
-
-        let mut text = String::from("version = 1\n[agents.skills]\nsource = \"skills\"\n");
-        let mut names = Vec::new();
-        let mut source = |name: &str, url: &str, git_ref: &str| {
-            text += &format!(
-                "[[agents.skills.remote]]\nname = \"{name}\"\nurl = \"https://example.com/{url}\"\n{git_ref}\n"
-            );
-            names.push(name.to_string());
-        };
-        for i in 0..4 {
-            source(&format!("before-{i}"), &format!("a{i}"), "");
-        }
-        for r in ["v3", "v1", "v2"] {
-            source(r, "mono", &format!("ref = \"{r}\""));
-        }
-        source("dead", "n", "");
-        for i in 0..4 {
-            source(&format!("after-{i}"), &format!("z{i}"), "");
-        }
-        let manifest = Manifest::parse(&text, "muster.toml").unwrap();
-
-        let fetcher = Waiting::default();
-        let mut sources = Sources::new(&manifest, &fetcher);
-        let origins: Vec<&str> = names.iter().map(String::as_str).collect();
-        sources.prefetch_parallel(&origins, &fetcher);
-        for name in &names {
-            match sources.checkout(name) {
-                Ok((_, checkout)) => assert_eq!(checkout.commit, format!("commit-for-{name}")),
-                Err(why) => assert!(name == "dead" && why.contains("network down"), "{name}"),
-            }
-        }
-        let seen = fetcher.0.lock().unwrap();
-        assert_eq!(seen.peak, MAX_PARALLEL_FETCHES);
-        assert!(!seen.overlap, "two refs of one URL were fetched at once");
-        assert_eq!(seen.refs, ["v1", "v2", "v3"]);
     }
 
     /// Too many open files or processes for parallel fetches: one at a time
