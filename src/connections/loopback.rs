@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use crate::errors::MusterError;
+use crate::http_listener;
 use crate::secrets::SecretValue;
 
 /// Why an authorization attempt ended without a code.
@@ -83,7 +84,7 @@ pub struct Listener {
 impl Listener {
     /// Listen on `127.0.0.1:<port>` (`None`: a free port picked by the OS).
     pub fn bind(port: Option<u16>) -> Result<Self, MusterError> {
-        let server = tiny_http::Server::http(("127.0.0.1", port.unwrap_or(0))).map_err(|e| {
+        let server = http_listener::serve(("127.0.0.1", port.unwrap_or(0))).map_err(|e| {
             MusterError::Operational(format!(
                 "cannot listen on 127.0.0.1:{} for the OAuth callback: {e}",
                 port.unwrap_or(0)

@@ -1491,6 +1491,7 @@ dependencies = [
  "proptest",
  "qrcode",
  "regex",
+ "rustix",
  "same-file",
  "schemars",
  "secrecy",

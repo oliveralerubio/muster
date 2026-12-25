@@ -329,6 +329,87 @@ fn user_entries_left_in_a_moved_file_are_reported() {
     assert!(new["servers"].get("manual").is_none());
 }
 
+/// Asking an agent for its version launches it, so only a warning that names
+/// the version may do it.
+#[test]
+fn the_agent_is_launched_only_when_a_warning_names_its_version() {
+    let (env, origin) = setup();
+    let log = env.path().join("launches");
+    env.fake_exe(
+        "claude",
+        &format!(
+            "echo \"$@\" >> '{}'\necho '3.0.0 (Claude Code)'",
+            log.display()
+        ),
+    );
+    let launches = |args: &[&str]| {
+        std::fs::write(&log, "").unwrap();
+        let (out, raw) = run(&env, &origin, args);
+        assert!(out.status.success(), "{args:?}: {raw}");
+        (std::fs::read_to_string(&log).unwrap().lines().count(), raw)
+    };
+    // Without layouts, whatever the built-in definitions say: picking one needs
+    // the version too.
+    let flat = definitions_with(2, |d| d["agents"]["claude"]["layouts"] = json!([]));
+    adopt(&env, &origin, &flat);
+    launches(&["sync", "--yes"]);
+
+    // Real work (never the converged fast path) with nothing left behind.
+    std::fs::write(env.config_dir().join("AGENTS.md"), "Be brief.\n").unwrap();
+    for args in [&["plan"][..], &["status"], &["sync", "--yes"]] {
+        let (count, raw) = launches(args);
+        assert_eq!(count, 0, "{args:?}: {raw}");
+        assert!(!codes(&raw).contains(&"agent_config_left_behind".into()));
+    }
+
+    // Two files with the user's servers in them: one launch, and both
+    // warnings name the version it printed.
+    let moved = |serial: u64, path: &str| {
+        definitions_with(serial, |d| {
+            d["agents"]["claude"]["layouts"] = json!([{
+                "versions": ">=3",
+                "files": {".claude.json": {"path": path}}
+            }]);
+        })
+    };
+    let add_manual = |path: &Path| {
+        let mut config = read_json(path);
+        config["mcpServers"]["manual"] = json!({"command": "m"});
+        std::fs::write(path, config.to_string()).unwrap();
+    };
+    let first = env.path().join(".claude.json");
+    let second = env.path().join(".claude/mcp-v3.json");
+    let third = env.path().join(".claude/mcp-new.json");
+    add_manual(&first);
+    adopt(&env, &origin, &moved(3, ".claude/mcp-v3.json"));
+    launches(&["sync", "--yes"]);
+    add_manual(&second);
+    adopt(&env, &origin, &moved(4, ".claude/mcp-new.json"));
+    let (count, plan) = launches(&["plan"]);
+    assert_eq!(count, 1, "{plan}");
+    let messages: Vec<&str> = plan["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "agent_config_left_behind")
+        .filter_map(|d| d["message"].as_str())
+        .collect();
+    let left = |old: &Path| {
+        format!(
+            "{} still has manual under `mcpServers`, which Claude Code 3.0.0 no longer reads",
+            old.display()
+        )
+    };
+    assert_eq!(
+        messages,
+        [
+            left(&second),
+            format!("{} (it reads {})", left(&first), third.display()),
+        ],
+        "{plan}"
+    );
+}
+
 fn pin_claude(env: &MusterEnv, version: &str, bin: Option<&str>) {
     let artifact = env.path().join("artifacts/claude");
     std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();

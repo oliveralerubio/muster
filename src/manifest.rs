@@ -13,6 +13,7 @@ use serde_json::Value;
 pub use crate::adapters::config::{
     AgentsConfig, AiProvider, McpServer, SkillCustomization, SkillRemote, SkillsConfig,
 };
+use crate::engine::layer;
 use crate::errors::MusterError;
 
 pub const FILE_NAME: &str = "muster.toml";
@@ -678,20 +679,29 @@ impl Manifest {
                 }
             }
         }
-        // Validate actual layer order, not just the union of profile names.
-        for machine in
-            std::iter::once(None).chain(manifest.machines.keys().map(|m| Some(m.as_str())))
+        // Validate actual layer order, not just the union of profile names. Only
+        // a profile provider without `kind` can fail this, so the layers of the
+        // whole fleet are built only when there is one.
+        if manifest
+            .profiles
+            .values()
+            .flat_map(|p| p.ai_providers.values())
+            .any(|provider| provider.kind.is_none())
         {
-            let layers = crate::engine::layer::global_layers(Path::new("."), &manifest, machine);
-            let mut declared = std::collections::BTreeSet::new();
-            for layer in layers {
-                for (id, provider) in layer.ai_providers {
-                    if provider.kind.is_none() && !declared.contains(&id) {
-                        return Err(invalid(format!(
-                            "providers.{id}: kind required on first declaration"
-                        )));
+            let groups = layer::GroupProfiles::new(&manifest);
+            for machine in manifest.machines.keys() {
+                let layers =
+                    layer::global_layers_in(Path::new("."), &manifest, &groups, Some(machine));
+                let mut declared = std::collections::BTreeSet::new();
+                for layer in layers {
+                    for (id, provider) in layer.ai_providers {
+                        if provider.kind.is_none() && !declared.contains(&id) {
+                            return Err(invalid(format!(
+                                "providers.{id}: kind required on first declaration"
+                            )));
+                        }
+                        declared.insert(id);
                     }
-                    declared.insert(id);
                 }
             }
         }

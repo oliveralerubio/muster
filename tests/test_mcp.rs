@@ -802,6 +802,37 @@ fn secret_reveal_succeeds_for_a_client_in_the_secret_allow_list() {
 }
 
 #[test]
+fn a_running_server_never_serves_a_rotated_or_removed_value() {
+    let env = MusterEnv::new();
+    init_machine(&env);
+    seed_secret(&env, "ci/deploy_token", REVEAL_VALUE);
+    seed_secret(&env, "ci/other", "muster-OTHER-55");
+    reveal_granted_to_claude(&env);
+    let mut server = McpServer::spawn(&env);
+    server.initialize_as("claude-code");
+    let mut reveal = |id| {
+        let arguments = json!({"reference": "native://ci/deploy_token"});
+        envelope_of(&server.call_tool(id, "secret_reveal", arguments))
+    };
+    assert_eq!(reveal(2)["result"], json!(REVEAL_VALUE));
+
+    let rotated = "muster-reveal-ROTATED-91ab";
+    let mut cmd = env.run(&["secret", "rotate", "ci/deploy_token", "--value-stdin"]);
+    cmd.write_stdin(rotated).assert().success();
+    assert_eq!(reveal(3)["result"], json!(rotated));
+
+    // Gone from the vault while its allow list still grants the client.
+    let vault = env.config_dir().join("vault");
+    std::fs::rename(vault.join("ci.age"), env.path().join("ci.age")).unwrap();
+    let gone = reveal(4);
+    assert!(
+        !gone["ok"].as_bool().unwrap() && !gone.to_string().contains(rotated),
+        "{gone}"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn secret_reveal_is_denied_to_a_client_outside_the_secret_allow_list() {
     let env = MusterEnv::new();
     init_machine(&env);
