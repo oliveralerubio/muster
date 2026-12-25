@@ -1255,6 +1255,13 @@ pub(crate) fn markdown_block(current: Option<&String>, body: &str) -> String {
     format!("{}\n\n{block}", text.trim_end())
 }
 
+/// Whether rendering `text` again with the same body returns it unchanged:
+/// it has one managed block, whose body holds no marker of its own.
+#[cfg(feature = "native")]
+pub(crate) fn has_one_markdown_block(text: &str) -> bool {
+    text.matches(BLOCK_BEGIN).count() == 1 && text.matches(BLOCK_END).count() == 1
+}
+
 /// `text` without Muster's managed block (the inverse of [`markdown_block`]).
 pub(crate) fn strip_markdown_block(text: &str) -> String {
     match (text.find(BLOCK_BEGIN), text.find(BLOCK_END)) {

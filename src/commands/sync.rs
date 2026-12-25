@@ -355,7 +355,8 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             crate::receipts::freeze_applied_receipt(ctx, provenance, &result)?;
         }
         let recorded = crate::team::record_applied(ctx, &result)?;
-        engine::save_converged(ctx);
+        #[cfg(feature = "native")]
+        engine::save_repeated(ctx);
         if recorded && transport["pushed"] == true {
             if let Some(link) = crate::cloud_client::CloudLink::load(&ctx.state_dir)? {
                 crate::sync_transport::push(ctx, &link)?;

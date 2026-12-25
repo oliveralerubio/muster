@@ -498,7 +498,7 @@ fn convergence(ctx: &mut Context) -> Result<Value, MusterError> {
     } else {
         let plan = crate::engine::plan(ctx, &options)?;
         let out = plan.to_json(true, false, plan.base_generation());
-        plan.save_if_converged(ctx);
+        plan.maybe_save_stat_cache(ctx, &out, false);
         out
     };
     let lock = crate::installer::Lock::load_or_default(&ctx.config_dir)?;

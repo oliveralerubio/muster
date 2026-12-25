@@ -1,175 +1,404 @@
-//! The converged stat cache a sync leaves behind (`converged-cache.bin`): the
-//! run after an applied change reuses it, and it never hides a later edit.
-//!
-//! A run that computes a full plan of a converged machine replaces the cache
-//! file, and a hit leaves it alone, so its inode tells them apart.
+//! The converged stat cache (`converged-cache.bin`): it notices every input a
+//! plan reads, and a sync that only changed the text of files keeps it.
 #![cfg(unix)]
 
 use crate::support::MusterEnv;
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::Value;
 
-const MANIFEST: &str = "version = 1\n[agents]\nenabled = [\"claude\", \"codex\", \"cursor\"]\n\
-    [agents.skills]\nsource = \"skills\"\n[mcp.docs]\ncommand = \"docs\"\n\
-    [files.\"sample/tool\"]\nsource = \"files/tool\"\nexecutable = true\n";
-
-/// An installed file with the text of the instructions in it.
-const RULES: &str = ".codex/AGENTS.md";
+const MANIFEST: &str = "version = 1\n[agents]\nenabled = [\"claude\", \"codex\"]\n\
+    [mcp_server]\nregister = true\n";
 
 fn fixture(manifest: &str) -> MusterEnv {
     let env = MusterEnv::new();
-    let dir = env.config_dir();
-    fs::create_dir_all(dir.join("skills/solo/scripts")).unwrap();
-    fs::create_dir_all(dir.join("files")).unwrap();
-    fs::write(dir.join("AGENTS.md"), "Rule one\n").unwrap();
-    fs::write(dir.join("files/tool"), "#!/bin/sh\n").unwrap();
-    fs::write(
-        dir.join("skills/solo/SKILL.md"),
-        "---\nname: solo\ndescription: Solo\n---\nBody\n",
-    )
-    .unwrap();
-    fs::write(dir.join("skills/solo/scripts/run.sh"), "echo 1\n").unwrap();
-    fs::write(dir.join("muster.toml"), manifest).unwrap();
+    fs::create_dir_all(env.config_dir()).unwrap();
+    fs::write(env.config_dir().join("AGENTS.md"), "Rule one\n").unwrap();
+    fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
+    env
+}
+
+fn run(env: &MusterEnv, args: &[&str]) -> Value {
+    let (out, envelope) = env.run_json(args);
+    assert!(out.status.success(), "{args:?}: {}", envelope.raw);
+    envelope.result().clone()
+}
+
+fn changes(env: &MusterEnv) -> Value {
+    run(env, &["plan", "--format", "json"])["changes"].clone()
+}
+
+/// Applies the configuration and has a later plan save the cache.
+fn converge(env: &MusterEnv) {
+    run(env, &["sync", "--yes", "--format", "json"]);
+    // Files touched within 50 ms of the plan are never trusted.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let cache = env.path().join(".local/state/muster/converged-cache.bin");
+    let _ = fs::remove_file(&cache);
+    assert_eq!(changes(env), 0);
+    assert!(cache.exists(), "a converged plan saves the cache");
+}
+
+#[test]
+fn an_edit_to_a_source_declared_elsewhere_is_planned() {
+    let env = fixture(
+        &(MANIFEST.to_owned()
+            + "[agents.instructions]\nsource = \"own/rules.md\"\n\
+               [agents.skills]\nsource = \"own/skills\"\n\
+               [agents.subagents]\nsource = \"own/agents\"\n\
+               [files.\"sample/tool\"]\nsource = \"own/tool\"\n"),
+    );
+    let own = env.config_dir().join("own");
+    fs::create_dir_all(own.join("skills/solo")).unwrap();
+    fs::create_dir_all(own.join("agents")).unwrap();
+    let skill = "---\nname: solo\ndescription: Solo\n---\nBody\n";
+    let agent = "---\nname: helper\ndescription: Helps\n---\nBody\n";
+    fs::write(own.join("rules.md"), "Rule one\n").unwrap();
+    fs::write(own.join("skills/solo/SKILL.md"), skill).unwrap();
+    fs::write(own.join("agents/helper.md"), agent).unwrap();
+    fs::write(own.join("tool"), "one\n").unwrap();
     env.run(&["skill", "pin", "solo", "--yes"])
         .assert()
         .success();
-    env
+    for (source, text) in [
+        ("rules.md", "Rule two\n".to_owned()),
+        ("AGENTS.claude.md", "Only Claude\n".to_owned()),
+        ("tool", "two\n".to_owned()),
+        ("agents/helper.md", agent.replace("Body", "Other")),
+        ("agents/second.md", agent.replace("helper", "second")),
+    ] {
+        converge(&env);
+        fs::write(own.join(source), text).unwrap();
+        assert_ne!(changes(&env), 0, "{source}");
+    }
+    converge(&env);
+    fs::write(
+        own.join("skills/solo/SKILL.md"),
+        skill.replace("Body", "New"),
+    )
+    .unwrap();
+    let plan = run(&env, &["plan", "--format", "json"]);
+    assert_eq!(
+        plan["skipped_skills"][0], "solo",
+        "its pin no longer matches"
+    );
+}
+
+#[test]
+fn an_edit_behind_a_symlink_is_planned() {
+    // Both a source and an installed file kept in a dotfiles repo.
+    let env = fixture(MANIFEST);
+    let source = env.path().join("dotfiles-rules.md");
+    let relay = env.path().join("relay.md");
+    fs::write(&source, "Rule one\n").unwrap();
+    symlink("dotfiles-rules.md", &relay).unwrap();
+    fs::remove_file(env.config_dir().join("AGENTS.md")).unwrap();
+    symlink(&relay, env.config_dir().join("AGENTS.md")).unwrap();
+    converge(&env);
+    fs::write(&source, "Rule two\n").unwrap();
+    assert_ne!(changes(&env), 0, "source");
+
+    converge(&env);
+    let installed = env.path().join(".codex/AGENTS.md");
+    let kept = env.path().join("dotfiles-codex.md");
+    fs::rename(&installed, &kept).unwrap();
+    symlink(&kept, &installed).unwrap();
+    converge(&env);
+    let text = fs::read_to_string(&kept).unwrap();
+    fs::write(&kept, text.replace("Rule two", "Mine")).unwrap();
+    assert_ne!(changes(&env), 0, "installed file");
+}
+
+#[test]
+fn a_change_on_path_is_planned() {
+    let env = fixture(MANIFEST);
+    let bin = std::env::split_paths(&env.path_var()).next().unwrap();
+    env.fake_exe("claude", "echo '2.1.0 (Claude Code)'");
+    converge(&env);
+    // Its version decides which layout Claude Code reads: plan again.
+    let cache = env.path().join(".local/state/muster/converged-cache.bin");
+    let saved = fs::metadata(&cache).unwrap().modified().unwrap();
+    env.fake_exe("claude", "echo '3.0.0 (Claude Code)'");
+    assert_eq!(changes(&env), 0);
+    assert_ne!(fs::metadata(&cache).unwrap().modified().unwrap(), saved);
+
+    // On `PATH`, the built-in MCP server is started by name.
+    converge(&env);
+    symlink(env!("CARGO_BIN_EXE_muster"), bin.join("muster")).unwrap();
+    assert_ne!(changes(&env), 0);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_edit_while_a_plan_runs_is_planned_by_the_next_one() {
+    type Edit = fn(&MusterEnv);
+    let edits: [(&str, Edit); 5] = [
+        ("installed file", |env| {
+            let path = env.path().join(".codex/AGENTS.md");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(path, text.replace("Rule", "Mine")).unwrap();
+        }),
+        ("installed file, replaced by an older one", |env| {
+            let (path, old) = (env.path().join(".codex/AGENTS.md"), env.path().join("old"));
+            fs::write(&old, "Mine\n").unwrap();
+            let file = fs::File::options().write(true).open(&old).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            fs::rename(old, path).unwrap();
+        }),
+        ("installed file, deleted", |env| {
+            fs::remove_file(env.path().join(".codex/AGENTS.md")).unwrap();
+        }),
+        ("source", |env| {
+            fs::write(env.config_dir().join("AGENTS.md"), "Rule two\n").unwrap();
+        }),
+        ("source, deleted", |env| {
+            fs::remove_file(env.config_dir().join("AGENTS.md")).unwrap();
+        }),
+    ];
+    for command in ["plan", "status", "sync"] {
+        for (name, edit) in edits {
+            let env = fixture(MANIFEST);
+            converge(&env);
+            fs::remove_file(env.path().join(".local/state/muster/converged-cache.bin")).unwrap();
+            let marker = env.path().join("paused");
+            let mut held = env.run(&[command, "--yes"]);
+            held.env(
+                "MUSTER_TEST_SYNC_PAUSE",
+                format!("after-plan:{}", marker.display()),
+            );
+            std::thread::scope(|scope| {
+                let held = scope.spawn(move || held.output().unwrap());
+                while !marker.exists() {
+                    assert!(!held.is_finished(), "{command} never planned");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                edit(&env);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                fs::remove_file(&marker).unwrap();
+                held.join().unwrap();
+            });
+            assert_ne!(changes(&env), 0, "{command}: {name}");
+        }
+    }
 }
 
 fn cache(env: &MusterEnv) -> PathBuf {
     env.path().join(".local/state/muster/converged-cache.bin")
 }
 
-fn inode(path: &Path) -> Option<u64> {
-    fs::symlink_metadata(path).ok().map(|meta| meta.ino())
+/// The generation the cache answers for, and the latest one.
+fn cached_generation(env: &MusterEnv) -> (Option<u64>, Option<u64>) {
+    let cached = fs::read(cache(env))
+        .ok()
+        .map(|raw| u64::from_le_bytes(raw[8..16].try_into().unwrap()));
+    let latest = fs::read_dir(env.path().join(".local/state/muster/generations"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
+        .max();
+    (cached, latest)
 }
 
-fn run(env: &MusterEnv, args: &[&str]) -> (Value, Value) {
-    let (out, envelope) = env.run_json(args);
-    assert!(out.status.success(), "{args:?}: {}", envelope.raw);
-    (envelope.result().clone(), envelope.diagnostics().clone())
+/// Whether the last sync kept the cached answer for the generation it wrote.
+fn kept(env: &MusterEnv) -> bool {
+    let (cached, latest) = cached_generation(env);
+    latest.is_some() && cached == latest
 }
 
-fn sync(env: &MusterEnv) -> Value {
-    run(env, &["sync", "--yes", "--format", "json"]).0
-}
-
-fn plan(env: &MusterEnv) -> (Value, Value) {
-    run(env, &["plan", "--format", "json"])
-}
-
-fn edit_instructions(env: &MusterEnv, text: &str) {
-    fs::write(env.config_dir().join("AGENTS.md"), text).unwrap();
-}
-
-/// The next `plan` answers from the cache, with exactly what a full plan says.
-fn assert_hit(env: &MusterEnv, when: &str) {
-    let saved = inode(&cache(env));
-    assert!(saved.is_some(), "{when}: the apply saved no cache");
-    let cached = plan(env);
-    assert_eq!(inode(&cache(env)), saved, "{when}: computed a full plan");
+/// `plan` says the same with the cache and without it: result, diagnostics
+/// and exit code. The cache is left as the first of the two had it.
+fn assert_same_answer(env: &MusterEnv, when: &str) {
+    let answer = |env: &MusterEnv| {
+        let (out, envelope) = env.run_json(&["plan", "--format", "json"]);
+        (out.status.code(), envelope.raw)
+    };
+    let cached = answer(env);
     let aside = cache(env).with_extension("aside");
-    fs::rename(cache(env), &aside).unwrap();
-    assert_eq!(cached, plan(env), "{when}: the cached plan differs");
-    fs::rename(&aside, cache(env)).unwrap();
+    let had_cache = fs::rename(cache(env), &aside).is_ok();
+    let full = answer(env);
+    assert_eq!(cached, full, "{when}: the cache changed the answer");
+    if had_cache {
+        fs::rename(&aside, cache(env)).unwrap();
+    } else {
+        let _ = fs::remove_file(cache(env));
+    }
 }
 
-#[test]
-fn the_run_after_an_applied_change_reuses_its_plan() {
-    let env = fixture(MANIFEST);
-    assert_eq!(sync(&env)["applied"], true);
-    assert_hit(&env, "first apply");
+const SKILL: &str = "---\nname: solo\ndescription: Solo\n---\nBody\n";
 
-    edit_instructions(&env, "Rule two\n");
-    assert_eq!(sync(&env)["applied"], true);
-    let saved = inode(&cache(&env));
-    let again = sync(&env);
-    assert_eq!(
-        (&again["applied"], &again["changes"]),
-        (&false.into(), &0.into())
-    );
-    assert_eq!(inode(&cache(&env)), saved, "the next sync planned again");
-    assert_hit(&env, "changed instructions");
+/// Every kind of managed file: instructions, a skill, a subagent, an MCP
+/// server and a dotfile.
+fn rich() -> MusterEnv {
+    let env = fixture(&format!("{MANIFEST}{RICH}"));
+    let dir = env.config_dir();
+    fs::create_dir_all(dir.join("skills/solo")).unwrap();
+    fs::create_dir_all(dir.join("subagents")).unwrap();
+    fs::create_dir_all(dir.join("files")).unwrap();
+    fs::write(dir.join("skills/solo/SKILL.md"), SKILL).unwrap();
+    fs::write(dir.join("skills/solo/run.sh"), "echo 1\n").unwrap();
+    fs::write(
+        dir.join("subagents/helper.md"),
+        "---\nname: helper\ndescription: Helps\n---\nBody\n",
+    )
+    .unwrap();
+    fs::write(dir.join("files/tool"), "one\n").unwrap();
+    pin(&env);
+    env
+}
 
-    // A new definition for the merged configuration files, one agent less for
-    // a skill, and a skill file gone.
-    let changed = MANIFEST.replace("command = \"docs\"", "command = \"docs-v2\"")
-        + "[agents.toggles]\ndisable = [\"skill:solo@cursor\"]\n";
-    fs::write(env.config_dir().join("muster.toml"), changed).unwrap();
-    assert_eq!(sync(&env)["applied"], true);
-    assert_hit(&env, "changed MCP server and toggles");
+const RICH: &str = "[agents.skills]\nsource = \"skills\"\n\
+    [agents.subagents]\nsource = \"subagents\"\n\
+    [mcp.docs]\ncommand = \"docs\"\n[files.\"sample/tool\"]\nsource = \"files/tool\"\n";
 
-    fs::remove_file(env.config_dir().join("skills/solo/scripts/run.sh")).unwrap();
+fn pin(env: &MusterEnv) {
     env.run(&["skill", "pin", "solo", "--yes"])
         .assert()
         .success();
-    assert_eq!(sync(&env)["applied"], true);
-    assert_hit(&env, "removed skill file");
+}
+
+/// An installed file with the text of the instructions in it.
+const RULES: &str = ".codex/AGENTS.md";
+
+fn sync(env: &MusterEnv) -> Value {
+    run(env, &["sync", "--yes", "--format", "json"])
 }
 
 #[test]
-fn agents_apply_saves_the_cache_too() {
-    let env = fixture(MANIFEST);
-    run(&env, &["agents", "apply", "--yes", "--format", "json"]);
-    assert_hit(&env, "agents apply");
-}
-
-#[test]
-fn one_time_reports_are_not_repeated_and_lasting_ones_are() {
-    let env = fixture(MANIFEST);
-    // A toggle that names nothing is reported on every run.
-    let manifest = env.config_dir().join("muster.toml");
-    fs::write(
-        &manifest,
-        MANIFEST.to_owned() + "[agents.toggles]\ndisable = [\"skill:typo\"]\n",
-    )
-    .unwrap();
-    sync(&env);
-
-    let rules = env.path().join(RULES);
-    let dotfiles = env.path().join("elsewhere");
-    fs::write(&dotfiles, fs::read(&rules).unwrap()).unwrap();
-    fs::remove_file(&rules).unwrap();
-    std::os::unix::fs::symlink(&dotfiles, &rules).unwrap();
-    let installed = env.path().join(".claude/skills/solo/SKILL.md");
-    fs::write(&installed, "edited\n").unwrap();
-    edit_instructions(&env, "Rule two\n");
-
-    let codes = |diagnostics: &Value| -> Vec<String> {
-        diagnostics
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| d["code"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    let (_, first) = run(&env, &["sync", "--yes", "--format", "json"]);
-    for code in ["drift", "symlink_replaced", "toggle_unknown_item"] {
-        assert!(codes(&first).contains(&code.to_owned()), "{first}");
+fn a_sync_that_only_changes_text_keeps_the_answer() {
+    let env = rich();
+    converge(&env);
+    let sources: [(&str, &str); 4] = [
+        ("AGENTS.md", "Rule two\n"),
+        ("AGENTS.md", "Rule three\n"),
+        (
+            "skills/solo/SKILL.md",
+            "---\nname: solo\ndescription: S\n---\n2\n",
+        ),
+        (
+            "subagents/helper.md",
+            "---\nname: helper\ndescription: H\n---\n2\n",
+        ),
+    ];
+    for (source, text) in sources {
+        // Right before the sync, as a pull does. What the previous sync wrote
+        // must be older than that.
+        std::thread::sleep(Duration::from_millis(60));
+        fs::write(env.config_dir().join(source), text).unwrap();
+        if source.starts_with("skills") {
+            pin(&env);
+        }
+        assert_eq!(sync(&env)["applied"], true, "{source}");
+        assert!(kept(&env), "{source}: the next run plans again");
+        let saved = fs::metadata(cache(&env)).unwrap().ino();
+        assert_eq!(sync(&env)["changes"], 0, "{source}");
+        assert_eq!(fs::metadata(cache(&env)).unwrap().ino(), saved, "{source}");
+        assert_same_answer(&env, source);
     }
-    assert_hit(&env, "restored drift");
-    let (_, second) = run(&env, &["sync", "--yes", "--format", "json"]);
-    assert!(!codes(&second).contains(&"drift".to_owned()), "{second}");
-    assert!(
-        !codes(&second).contains(&"symlink_replaced".to_owned()),
-        "{second}"
-    );
-    assert!(
-        codes(&second).contains(&"toggle_unknown_item".to_owned()),
-        "{second}"
-    );
 }
 
 #[test]
-fn nothing_is_saved_after_a_partial_apply_a_dry_run_or_a_project_sync() {
-    let env = fixture(MANIFEST);
-    sync(&env);
-    edit_instructions(&env, "Rule two\n");
-    let saved = inode(&cache(&env));
+fn a_member_that_records_its_applied_profile_keeps_the_answer() {
+    let env = MusterEnv::new();
+    env.run(&["init", "--yes"]).assert().success();
+    fs::write(env.config_dir().join("AGENTS.md"), "Rule one\n").unwrap();
+    converge(&env);
+    let manifest = || fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
+    let before = manifest();
+    fs::write(env.config_dir().join("AGENTS.md"), "Rule two\n").unwrap();
+    assert_eq!(sync(&env)["applied"], true);
+    assert_ne!(manifest(), before, "the sync recorded the applied profile");
+    assert!(kept(&env));
+    assert_same_answer(&env, "recorded profile");
+}
+
+#[test]
+fn any_other_sync_leaves_the_next_run_to_plan() {
+    type Step = fn(&MusterEnv);
+    let steps: [(&str, Step); 9] = [
+        ("changed MCP server", |env| {
+            manifest(env, "\"docs\"", "\"d2\"")
+        }),
+        ("changed dotfile", |env| source(env, "files/tool", "two\n")),
+        ("new skill file", |env| {
+            source(env, "skills/solo/new.md", "New\n");
+            pin(env);
+        }),
+        ("removed skill file", |env| {
+            fs::remove_file(env.config_dir().join("skills/solo/run.sh")).unwrap();
+            pin(env);
+        }),
+        ("new warning", |env| {
+            let toggle = "[agents.toggles]\ndisable = [\"skill:typo\"]\n[mcp.docs]";
+            manifest(env, "[mcp.docs]", toggle);
+        }),
+        ("drift", |env| {
+            let path = env.path().join(RULES);
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(path, text.replace("Rule", "Mine")).unwrap();
+        }),
+        ("replaced symlink", |env| {
+            let path = env.path().join(RULES);
+            fs::rename(&path, env.path().join("kept.md")).unwrap();
+            symlink(env.path().join("kept.md"), path).unwrap();
+        }),
+        ("block markers in the text", |env| {
+            let text = fs::read_to_string(env.path().join(RULES)).unwrap();
+            source(env, "AGENTS.md", &text);
+        }),
+        ("external secret", |env| {
+            let secret = "[secrets.\"env://KEY\"]\nallow = [\"claude\"]\n\
+                [mcp.docs]\nenv = { KEY = \"env://KEY\" }";
+            manifest(env, "[mcp.docs]", secret);
+        }),
+    ];
+    for (name, step) in steps {
+        let env = rich();
+        converge(&env);
+        source(&env, "AGENTS.md", "Rule two\n");
+        step(&env);
+        let _ = env.run(&["sync", "--yes"]).output().unwrap();
+        assert!(!kept(&env), "{name}");
+        assert_same_answer(&env, name);
+    }
+}
+
+fn source(env: &MusterEnv, name: &str, text: &str) {
+    fs::write(env.config_dir().join(name), text).unwrap();
+}
+
+fn manifest(env: &MusterEnv, from: &str, to: &str) {
+    let path = env.config_dir().join("muster.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(path, text.replacen(from, to, 1)).unwrap();
+}
+
+/// Found by the random test below: the answer kept from before the sync still
+/// reported the drift that the sync had just settled.
+#[test]
+fn an_answer_that_reported_drift_is_not_kept() {
+    let env = rich();
+    converge(&env);
+    let path = env.path().join(RULES);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("My own notes\n\n{text}")).unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(changes(&env), 0, "only text outside the managed block");
+    source(&env, "AGENTS.md", "Rule two\n");
+    assert_eq!(sync(&env)["applied"], true);
+    assert!(!kept(&env));
+    assert_same_answer(&env, "settled drift");
+}
+
+#[test]
+fn a_dry_run_a_project_sync_or_a_partial_apply_keep_nothing() {
+    let env = rich();
+    converge(&env);
+    source(&env, "AGENTS.md", "Rule two\n");
+    let saved = fs::read(cache(&env)).unwrap();
     run(&env, &["sync", "--dry-run", "--format", "json"]);
     let project = env.path().join("project");
     fs::create_dir_all(project.join(".muster")).unwrap();
@@ -179,311 +408,378 @@ fn nothing_is_saved_after_a_partial_apply_a_dry_run_or_a_project_sync() {
         &env,
         &["sync", "--yes", "--project", &project, "--format", "json"],
     );
-    assert_eq!(inode(&cache(&env)), saved);
-
-    // A directory in the way fails one agent; the others are applied.
     let blocked = env.path().join(RULES);
     fs::remove_file(&blocked).unwrap();
     fs::create_dir(&blocked).unwrap();
     let _ = env.run(&["sync", "--yes"]).output().unwrap();
-    assert_eq!(inode(&cache(&env)), saved);
+    assert_eq!(fs::read(cache(&env)).unwrap(), saved);
     fs::remove_dir(&blocked).unwrap();
-    assert_eq!(
-        plan(&env).0["changes"],
-        1,
-        "the failed file is still pending"
+    assert_ne!(changes(&env), 0, "the failed file is still pending");
+}
+
+/// Rewrites `path` keeping its size and mtime.
+fn edit_unnoticed(path: &Path, from: &str, to: &str) {
+    assert_eq!(from.len(), to.len());
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains(from), "{text}");
+    fs::write(path, text.replace(from, to)).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(modified).unwrap();
+}
+
+#[test]
+fn an_edit_right_after_the_sync_is_planned_even_with_the_same_size_and_mtime() {
+    let env = rich();
+    converge(&env);
+    source(&env, "AGENTS.md", "Rule two\n");
+    sync(&env);
+    assert!(kept(&env));
+    edit_unnoticed(&env.path().join(RULES), "two", "TWO");
+    assert_ne!(changes(&env), 0);
+}
+
+/// Whole-second times (FAT, some network filesystems), and times ahead of a
+/// clock that was moved back.
+#[test]
+fn coarse_and_future_times_do_not_hide_an_edit() {
+    let now = std::time::SystemTime::now();
+    let second = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for time in [
+        std::time::UNIX_EPOCH + Duration::from_secs(second),
+        now + Duration::from_secs(3600),
+    ] {
+        let env = rich();
+        converge(&env);
+        for name in ["AGENTS.md", "skills/solo/SKILL.md"] {
+            let path = env.config_dir().join(name);
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+        source(
+            &env,
+            "subagents/helper.md",
+            "---\nname: helper\ndescription: H\n---\n2\n",
+        );
+        sync(&env);
+        assert!(kept(&env));
+        assert_same_answer(&env, "racy sources");
+        edit_unnoticed(&env.config_dir().join("AGENTS.md"), "one", "ONE");
+        assert_ne!(changes(&env), 0);
+    }
+}
+
+/// Runs a sync held at `point` (debug builds of Muster only) while `edit` runs.
+fn sync_with_edit(env: &MusterEnv, point: &str, edit: impl FnOnce()) -> bool {
+    let marker = env.path().join("paused");
+    let mut sync = env.run(&["sync", "--yes"]);
+    sync.env(
+        "MUSTER_TEST_SYNC_PAUSE",
+        format!("{point}:{}", marker.display()),
     );
+    std::thread::scope(|scope| {
+        let sync = scope.spawn(move || sync.output().unwrap());
+        while !marker.exists() && !sync.is_finished() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let paused = marker.exists();
+        edit();
+        let _ = fs::remove_file(&marker);
+        sync.join().unwrap();
+        paused
+    })
 }
 
-#[test]
-fn what_disables_the_cache_still_does_after_an_apply() {
-    for extra in [
-        "[secrets.\"env://DOCS\"]\nallow = [\"claude\"]\n\
-         [mcp.api]\ncommand = \"api\"\nenv = { KEY = \"env://DOCS\" }\n",
-        "[secrets.\"env://DOCS\"]\nallow = [\"claude\"]\n[agents.providers]\n\
-         claude = \"x\"\n[providers.x]\nkind = \"anthropic\"\nkey = \"env://DOCS\"\n",
-    ] {
-        let env = fixture(&(MANIFEST.to_owned() + extra));
-        let out = env
-            .run(&["sync", "--yes"])
-            .env("DOCS", "from-env")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!cache(&env).exists(), "{extra}");
-    }
+const POINTS: [&str; 2] = ["before-commit", "before-cache-save"];
 
-    let env = fixture(MANIFEST);
-    fs::write(
-        env.config_dir().join("muster.lock"),
-        "[agents.nothing]\nversion = \"1.0.0\"\n",
-    )
-    .unwrap();
-    let _ = env.run(&["sync", "--yes"]).output().unwrap();
-    assert!(env.path().join(".claude/CLAUDE.md").exists());
-    assert!(!cache(&env).exists(), "pinned agent");
-}
-
-#[test]
-fn a_member_that_records_its_applied_profile_still_hits() {
-    let env = MusterEnv::new();
-    env.run(&["init", "--yes"]).assert().success();
-    fs::write(env.config_dir().join("AGENTS.md"), "Rule one\n").unwrap();
-    let recorded = || {
-        let text = fs::read_to_string(env.config_dir().join("muster.toml")).unwrap();
-        let manifest: toml::Table = text.parse().unwrap();
-        let machines = manifest["machines"].as_table().unwrap();
-        let own = machines.values().next().unwrap();
-        own.get("applied_profile").map(|v| v.to_string())
-    };
-    sync(&env);
-    let before = recorded();
-    assert!(before.is_some());
-    edit_instructions(&env, "Rule two\n");
-    sync(&env);
-    assert_ne!(recorded(), before, "the sync rewrote muster.toml");
-    assert_hit(&env, "recorded profile");
-}
-
-#[test]
-fn a_symlinked_file_is_watched_through_its_link() {
-    let env = fixture(MANIFEST);
-    let real = env.path().join("notes.md");
-    fs::write(&real, "Rule one\n").unwrap();
-    fs::remove_file(env.config_dir().join("AGENTS.md")).unwrap();
-    std::os::unix::fs::symlink(&real, env.config_dir().join("AGENTS.md")).unwrap();
-    sync(&env);
-    assert_hit(&env, "symlinked source");
-    fs::write(&real, "Rule two\n").unwrap();
-    assert_eq!(sync(&env)["applied"], true);
-}
-
-#[test]
-fn what_a_plan_reads_from_path_is_checked_too() {
-    let env = fixture(&(MANIFEST.to_owned() + "[mcp_server]\nregister = true\n"));
-    env.fake_exe("claude", "echo '2.1.0 (Claude Code)'");
-    sync(&env);
-    assert_hit(&env, "same executables");
-
-    env.fake_exe("claude", "echo '3.0.0 (Claude Code)'");
-    let saved = inode(&cache(&env));
-    assert_eq!(plan(&env).0["changes"], 0);
-    assert_ne!(inode(&cache(&env)), saved, "the agent was upgraded");
-
-    // On `PATH`, the built-in MCP server is started by name.
-    let bin = std::env::split_paths(&env.path_var()).next().unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_muster"), bin.join("muster")).unwrap();
-    assert_ne!(plan(&env).0["changes"], 0);
-}
-
-#[test]
-fn a_cache_from_the_future_is_ignored() {
-    let env = fixture(MANIFEST);
-    sync(&env);
-    // The clock was moved back since: the time the cache was written (after
-    // the format version and the generation) is ahead of it.
-    let mut raw = fs::read(cache(&env)).unwrap();
-    let written = i64::from_le_bytes(raw[16..24].try_into().unwrap());
-    raw[16..24].copy_from_slice(&(written + 3_600_000).to_le_bytes());
-    fs::write(cache(&env), raw).unwrap();
-    let saved = inode(&cache(&env));
-    assert_eq!(plan(&env).0["changes"], 0);
-    assert_ne!(inode(&cache(&env)), saved, "answered from the cache");
-}
-
-#[test]
-fn sources_declared_elsewhere_are_watched() {
-    let manifest = MANIFEST
-        .replace("source = \"skills\"", "source = \"own/skills\"")
-        .replace("files/tool", "own/tool")
-        + "[agents.instructions]\nsource = \"own/rules.md\"\n";
-    let env = fixture(MANIFEST);
-    let dir = env.config_dir();
-    fs::create_dir(dir.join("own")).unwrap();
-    fs::rename(dir.join("skills"), dir.join("own/skills")).unwrap();
-    fs::rename(dir.join("files/tool"), dir.join("own/tool")).unwrap();
-    fs::rename(dir.join("AGENTS.md"), dir.join("own/rules.md")).unwrap();
-    fs::write(dir.join("muster.toml"), manifest).unwrap();
-    sync(&env);
-    assert_hit(&env, "other folders");
-    for (source, text) in [
-        ("own/rules.md", "Rule two\n"),
-        ("own/tool", "#!/bin/bash\n"),
-        ("own/AGENTS.claude.md", "Only Claude\n"),
-    ] {
-        fs::write(dir.join(source), text).unwrap();
-        assert_ne!(plan(&env).0["changes"], 0, "{source}");
-        sync(&env);
-        assert_eq!(plan(&env).0["changes"], 0, "{source}");
-    }
-}
-
-/// Edits made while a sync runs, held at a point of it by the debug build.
 #[cfg(debug_assertions)]
-mod window {
-    use super::*;
+#[test]
+fn an_edit_while_the_sync_runs_is_planned_by_the_next_run() {
+    type Edit = fn(&MusterEnv);
+    let edits: [(&str, Edit); 8] = [
+        ("file the sync wrote", |env| {
+            edit_unnoticed(&env.path().join(RULES), "two", "TWO")
+        }),
+        ("file it left alone", |env| {
+            fs::write(env.path().join(".claude/skills/solo/SKILL.md"), "Mine\n").unwrap()
+        }),
+        ("file it left alone, deleted", |env| {
+            fs::remove_file(env.path().join(".claude/skills/solo/SKILL.md")).unwrap()
+        }),
+        ("instructions", |env| source(env, "AGENTS.md", "Rule 3\n")),
+        ("instructions, deleted", |env| {
+            fs::remove_file(env.config_dir().join("AGENTS.md")).unwrap()
+        }),
+        ("new overlay", |env| {
+            source(env, "AGENTS.codex.md", "More\n")
+        }),
+        ("manifest", |env| manifest(env, "\"docs\"", "\"d2\"")),
+        ("dotfile mode", |env| {
+            manifest(env, "\"files/tool\"", "\"files/tool\"\nexecutable = true")
+        }),
+    ];
+    for point in POINTS {
+        for (name, edit) in edits {
+            let env = rich();
+            converge(&env);
+            source(&env, "AGENTS.md", "Rule two\n");
+            assert!(sync_with_edit(&env, point, || edit(&env)));
+            assert_ne!(changes(&env), 0, "{point}: {name}");
+            assert_same_answer(&env, name);
+        }
+    }
+}
 
-    /// Runs a sync that applies a change, with `edit` made at `point`.
-    fn sync_with_edit(env: &MusterEnv, point: &str, edit: impl FnOnce()) {
-        let marker = env.path().join("paused");
-        let mut sync = env.run(&["sync", "--yes"]);
-        sync.env(
-            "MUSTER_TEST_SYNC_PAUSE",
-            format!("{point}:{}", marker.display()),
-        );
-        std::thread::scope(|scope| {
-            let sync = scope.spawn(move || sync.output().unwrap());
-            while !marker.exists() {
-                assert!(!sync.is_finished(), "the sync never reached {point}");
-                std::thread::sleep(std::time::Duration::from_millis(5));
+#[cfg(debug_assertions)]
+#[test]
+fn a_crash_before_the_cache_is_saved_leaves_a_full_plan() {
+    let env = rich();
+    converge(&env);
+    source(&env, "AGENTS.md", "Rule two\n");
+    env.run(&["sync", "--yes"])
+        .env("MUSTER_TEST_SYNC_CRASH", "before-cache-save")
+        .assert()
+        .code(86);
+    assert!(!kept(&env));
+    assert_same_answer(&env, "crash");
+}
+
+/// A small deterministic generator (SplitMix64), so a seed names a sequence.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+}
+
+/// One random change to the sources, the installed files or the machine.
+/// Failing to make it (nothing there to edit) is fine.
+fn disturb(env: &MusterEnv, rng: &mut Rng, step: usize) -> String {
+    let (home, dir) = (env.path(), env.config_dir());
+    let bin = std::env::split_paths(&env.path_var()).next().unwrap();
+    let installed = rng.pick(&[
+        RULES,
+        ".claude/AGENTS.md",
+        ".claude/CLAUDE.md",
+        ".claude/skills/solo/SKILL.md",
+        ".agents/skills/solo/run.sh",
+        ".claude/agents/helper.md",
+        ".claude.json",
+        ".codex/config.toml",
+        "sample/tool",
+    ]);
+    let path = home.join(installed);
+    let text = fs::read_to_string(&path).unwrap_or_default();
+    let word = ["alpha", "beta\n\ngamma", "Body"][rng.below(3)];
+    // Text edits come up most: they are what a sync keeps the answer for.
+    let kind = rng.below(34);
+    match kind {
+        0..=7 => {
+            let _ = fs::write(dir.join("AGENTS.md"), format!("Rule {step} {word}\n"));
+        }
+        8..=11 => {
+            let _ = fs::write(dir.join("skills/solo/SKILL.md"), format!("{SKILL}{step}\n"));
+            if rng.below(4) > 0 {
+                let _ = env.run(&["skill", "pin", "solo", "--yes"]).output();
             }
-            edit();
-            fs::remove_file(&marker).unwrap();
-            let out = sync.join().unwrap();
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        });
-    }
-
-    fn set_mtime(path: &Path, time: std::time::SystemTime) {
-        let file = fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(time).unwrap();
-    }
-
-    /// Same size and the same mtime: what an edit within one tick of a coarse
-    /// clock, or after the clock moved back, leaves behind.
-    fn edit_unnoticed(path: &Path, from: &str, to: &str) {
-        assert_eq!(from.len(), to.len());
-        let modified = fs::metadata(path).unwrap().modified().unwrap();
-        let text = fs::read_to_string(path).unwrap();
-        assert!(text.contains(from), "{text}");
-        fs::write(path, text.replace(from, to)).unwrap();
-        set_mtime(path, modified);
-    }
-
-    const POINTS: [&str; 2] = ["before-commit", "before-converged-save"];
-
-    #[test]
-    fn an_edit_to_an_installed_file_during_the_sync_is_drift_on_the_next_run() {
-        for point in POINTS {
-            for (file, managed) in [
-                (RULES, "Rule two"),
-                (".claude/skills/solo/SKILL.md", "Body"),
-            ] {
-                // The first was written by this sync, the second left alone.
-                let env = fixture(MANIFEST);
-                sync(&env);
-                edit_instructions(&env, "Rule two\n");
-                let path = env.path().join(file);
-                sync_with_edit(&env, point, || {
-                    let text = fs::read_to_string(&path).unwrap();
-                    assert!(text.contains(managed), "{text}");
-                    fs::write(&path, text.replace(managed, "mine")).unwrap();
-                });
-                let (planned, diagnostics) = plan(&env);
-                assert_eq!(planned["changes"], 1, "{point} {file}");
-                assert!(diagnostics.to_string().contains("\"drift\""));
-                assert_eq!(sync(&env)["applied"], true, "{point} {file}");
-                assert!(!fs::read_to_string(&path).unwrap().contains("mine"));
+        }
+        12 | 13 => {
+            let text = format!("---\nname: helper\ndescription: Helps\n---\n{step}\n");
+            let _ = fs::write(dir.join("subagents/helper.md"), text);
+        }
+        14 => {
+            let name = rng.pick(&["AGENTS.claude.md", "AGENTS.codex.md", "AGENTS.nope.md"]);
+            if fs::remove_file(dir.join(name)).is_err() {
+                let _ = fs::write(dir.join(name), format!("Only {step}\n"));
             }
         }
-    }
-
-    #[test]
-    fn an_edit_that_keeps_size_and_mtime_right_after_the_write_is_drift() {
-        for point in POINTS {
-            let env = fixture(MANIFEST);
-            sync(&env);
-            edit_instructions(&env, "Rule two\n");
-            let path = env.path().join(RULES);
-            sync_with_edit(&env, point, || edit_unnoticed(&path, "two", "TWO"));
-            assert_eq!(plan(&env).0["changes"], 1, "{point}");
+        15 => {
+            let extra = dir.join("skills/solo/extra.md");
+            if fs::remove_file(&extra).is_err() {
+                let _ = fs::write(&extra, "Extra\n");
+            }
+            let _ = env.run(&["skill", "pin", "solo", "--yes"]).output();
+        }
+        16 => {
+            let _ = fs::write(&path, text.replacen(['e', 'o'], "0", 1));
+        }
+        17 => {
+            let _ = fs::write(&path, format!("Mine {step}\n\n{text}"));
+        }
+        18 => {
+            let _ = fs::write(&path, text.replacen('e', "E", 1));
+        }
+        19 => {
+            let _ = fs::write(&path, &text);
+        }
+        20 => {
+            let _ = fs::remove_file(&path);
+        }
+        21 => {
+            let kept = home.join(format!("kept-{step}"));
+            if !path.is_symlink() && fs::rename(&path, &kept).is_ok() {
+                symlink(&kept, &path).unwrap();
+            }
+        }
+        22 => {
+            let mode = [0o600, 0o644, 0o755][rng.below(3)];
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode));
+        }
+        23 => {
+            // In the way of the next write: that agent fails.
+            if path.is_dir() {
+                let _ = fs::remove_dir(&path);
+            } else if fs::remove_file(&path).is_ok() {
+                fs::create_dir(&path).unwrap();
+            }
+        }
+        24 => {
+            let off = "[agents.toggles]\ndisable = [\"skill:solo@claude\"]\n[mcp.docs]";
+            let text = fs::read_to_string(dir.join("muster.toml")).unwrap();
+            if text.contains(off) {
+                manifest(env, off, "[mcp.docs]");
+            } else {
+                manifest(env, "[mcp.docs]", off);
+            }
+        }
+        25 => {
+            manifest(env, "command = \"d", "command = \"dd");
+        }
+        26 => {
+            let text = fs::read_to_string(dir.join("muster.toml")).unwrap();
+            if text.contains("executable") {
+                manifest(env, "executable = true\n", "");
+            } else {
+                manifest(
+                    env,
+                    "\"files/tool\"\n",
+                    "\"files/tool\"\nexecutable = true\n",
+                );
+            }
+        }
+        27 => {
+            let _ = fs::write(dir.join("files/tool"), format!("tool {step}\n"));
+        }
+        28 => {
+            let version = ["2.1.0", "3.0.0"][rng.below(2)];
+            env.fake_exe("claude", &format!("echo '{version} (Claude Code)'"));
+        }
+        29 => {
+            let link = bin.join("muster");
+            if fs::remove_file(&link).is_err() {
+                symlink(assert_cmd::cargo::cargo_bin("muster"), link).unwrap();
+            }
+        }
+        30 => {
+            let real = home.join("rules-elsewhere.md");
+            let rules = dir.join("AGENTS.md");
+            if !rules.is_symlink() && fs::rename(&rules, &real).is_ok() {
+                symlink(&real, &rules).unwrap();
+            }
+        }
+        31 => {
+            let _ = env.run(&["agents", "apply", "--yes"]).output();
+        }
+        32 => {
+            let _ = env.run(&["rollback", "1", "--yes"]).output();
+        }
+        _ => {
+            let _ = env.run(&["status"]).output();
         }
     }
+    format!("{kind} {installed}")
+}
 
-    #[test]
-    fn a_source_edited_during_the_sync_is_applied_by_the_next_run() {
-        for point in POINTS {
-            let env = fixture(MANIFEST);
-            sync(&env);
-            edit_instructions(&env, "Rule two\n");
-            sync_with_edit(&env, point, || edit_instructions(&env, "Rule 3\n"));
-            assert_ne!(plan(&env).0["changes"], 0, "{point}: instructions");
-            sync(&env);
-            let text = fs::read_to_string(env.path().join(RULES)).unwrap();
-            assert!(text.contains("Rule 3"), "{point}: {text}");
-
-            edit_instructions(&env, "Rule four\n");
-            let manifest = env.config_dir().join("muster.toml");
-            sync_with_edit(&env, point, || {
-                let text = fs::read_to_string(&manifest).unwrap();
-                fs::write(&manifest, text.replace("\"docs\"", "\"docs-v2\"")).unwrap();
+/// Random changes and syncs: after every step, `plan` gives the same answer
+/// with the cache as without it, and enough answers come from a cache that a
+/// sync kept. `MUSTER_STAT_CACHE_CASES` runs more sequences than CI does, and
+/// `MUSTER_STAT_CACHE_SEED` starts at another one.
+#[test]
+fn random_changes_never_get_another_answer_from_the_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let number = |name: &str, default: u64| -> u64 {
+        std::env::var(name).map_or(default, |v| v.parse().unwrap())
+    };
+    let first = number("MUSTER_STAT_CACHE_SEED", 0);
+    let last = first + number("MUSTER_STAT_CACHE_CASES", 8);
+    let (next, keeps) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let sequence = |seed: u64| {
+        let rng = &mut Rng(seed);
+        let env = rich();
+        converge(&env);
+        let mut log = Vec::new();
+        for step in 0..20 {
+            for _ in 0..rng.below(3) {
+                log.push(disturb(&env, rng, step));
+            }
+            // Mostly as in real use, where a sync finds only older files.
+            if rng.below(4) > 0 {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            match rng.below(5) {
+                0 => {}
+                1 => {
+                    let point = rng.pick(&POINTS);
+                    log.push(format!("sync, held {point}"));
+                    let mut change = String::new();
+                    sync_with_edit(&env, point, || change = disturb_files(&env, rng, step));
+                    log.push(change);
+                }
+                _ => {
+                    let before = cached_generation(&env).1;
+                    let _ = env.run(&["sync", "--yes"]).output().unwrap();
+                    let keep = kept(&env) && cached_generation(&env).1 != before;
+                    keeps.fetch_add(usize::from(keep), Ordering::Relaxed);
+                    log.push(format!("sync, kept {keep}"));
+                }
+            }
+            assert_same_answer(&env, &format!("seed {seed}, after {log:#?}"));
+            if rng.below(4) == 0 {
+                // Settle, so that later steps start from a stored answer.
+                let _ = env.run(&["sync", "--yes"]).output().unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                assert_same_answer(&env, &format!("seed {seed}, settled after {log:#?}"));
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let seed = first + next.fetch_add(1, Ordering::Relaxed) as u64;
+                if seed >= last {
+                    break;
+                }
+                sequence(seed);
             });
-            assert_ne!(plan(&env).0["changes"], 0, "{point}: manifest");
         }
-    }
+    });
+    let (keeps, cases) = (keeps.into_inner(), (last - first) as usize);
+    println!("{cases} sequences, {keeps} syncs wrote something and kept the answer");
+    assert!(keeps >= cases / 2, "only {keeps} kept answers in {cases}");
+}
 
-    #[test]
-    fn a_dotfile_made_non_executable_during_the_sync_is_repaired() {
-        use std::os::unix::fs::PermissionsExt;
-        for point in POINTS {
-            let env = fixture(MANIFEST);
-            sync(&env);
-            fs::write(env.config_dir().join("files/tool"), "#!/bin/bash\n").unwrap();
-            let path = env.path().join("sample/tool");
-            sync_with_edit(&env, point, || {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-            });
-            assert_eq!(plan(&env).0["changes"], 1, "{point}");
+/// [`disturb`] without the changes that run Muster, which would wait for the
+/// sync being held.
+fn disturb_files(env: &MusterEnv, rng: &mut Rng, step: usize) -> String {
+    match rng.below(5) {
+        0 => source(env, "AGENTS.md", &format!("While {step}\n")),
+        1 => source(env, "AGENTS.claude.md", &format!("While {step}\n")),
+        2 => {
+            let _ = fs::write(env.path().join(RULES), "Mine\n");
         }
-    }
-
-    #[test]
-    fn a_crash_before_the_save_leaves_a_full_plan_to_the_next_run() {
-        let env = fixture(MANIFEST);
-        sync(&env);
-        let saved = inode(&cache(&env));
-        edit_instructions(&env, "Rule two\n");
-        env.run(&["sync", "--yes"])
-            .env("MUSTER_TEST_SYNC_CRASH", "before-converged-save")
-            .assert()
-            .code(86);
-        assert_eq!(inode(&cache(&env)), saved, "still the previous cache");
-        edit_unnoticed(&env.path().join(RULES), "two", "TWO");
-        assert_eq!(plan(&env).0["changes"], 1);
-    }
-
-    /// Whole-second times (HFS+, FAT, some network filesystems), and times
-    /// ahead of a clock that was moved back.
-    #[test]
-    fn coarse_and_future_times_do_not_hide_an_edit() {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let future = Duration::from_secs(now.as_secs() + 3600) + Duration::from_nanos(7);
-        for coarse in [true, false] {
-            let env = fixture(MANIFEST);
-            sync(&env);
-            edit_instructions(&env, "Rule two\n");
-            let path = env.path().join(RULES);
-            sync_with_edit(&env, "before-commit", || {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-                let time = if coarse {
-                    Duration::from_secs(now.as_secs())
-                } else {
-                    future
-                };
-                set_mtime(&path, UNIX_EPOCH + time);
-            });
-            assert_hit(&env, "racy file");
-            edit_unnoticed(&path, "two", "TWO");
-            assert_eq!(plan(&env).0["changes"], 1, "coarse: {coarse}");
+        3 => {
+            let _ = fs::remove_file(env.path().join(".claude/skills/solo/SKILL.md"));
         }
+        _ => manifest(env, "command = \"d", "command = \"de"),
     }
+    "while it ran".into()
 }
