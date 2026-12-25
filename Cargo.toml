@@ -51,6 +51,13 @@ qrcode = { version = "0.14", optional = true, default-features = false, features
 ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls", "json"] }
 snow = { version = "0.9", optional = true }
 
+# The static Linux binary only: musl's own allocator is slow, above all with
+# several threads. `zeroizing-alloc` wipes each block when it is freed
+# (src/main.rs); `.cargo/config.toml` holds the build settings of jemalloc.
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+tikv-jemallocator = { version = "0.7", default-features = false }
+zeroizing-alloc = "0.1.1"
+
 [features]
 default = ["native"]
 # The command-line program: CLI parsing, git and agent processes, HTTP (Cloud,
