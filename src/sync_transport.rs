@@ -1508,10 +1508,27 @@ fn supersede_held(ctx: &mut Context, link: &CloudLink, old: &HeldRecord, revisio
     }
 }
 
+/// Whether `base` is the only commit a bundle of `base..tip` would require.
+/// It is not when `base` is no ancestor of `tip`, or when a merge brings in a
+/// branch that started before `base`: Git then lists that start as well.
+fn builds_only_on(repo: &Path, base: &str, tip: &str) -> bool {
+    std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-list", "--boundary", tip, &format!("^{base}")])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter_map(|line| line.strip_prefix('-'))
+                    .eq([base])
+        })
+}
+
 /// Writes the exact bundle of a new publication and the intent that makes it
 /// persistent, under a fresh idempotency key. With `incremental` the bundle
-/// holds only the commits after `base` when `base` is an ancestor of
-/// `revision`; otherwise it holds the complete history.
+/// holds only the commits after `base` when they build on nothing else;
+/// otherwise it holds the complete history.
 fn prepare_publication(
     config_dir: &Path,
     dir: &Path,
@@ -1547,7 +1564,7 @@ fn prepare_publication(
         let exclude = format!("^{base}");
         if incremental
             && is_canonical_object_id(&base)
-            && git_bool(&temp, &["merge-base", "--is-ancestor", &base, &revision])
+            && builds_only_on(&temp, &base, protocol::SYNC_REF)
         {
             args.push(&exclude);
         }

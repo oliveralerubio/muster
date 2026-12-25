@@ -67,7 +67,28 @@ fn bundle_header(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn store(repo: &Path, body: &[u8]) -> (u16, String) {
+/// The commits a bundle needs its receiver to hold.
+fn prerequisites(body: &[u8]) -> Vec<String> {
+    bundle_header(body)
+        .iter()
+        .filter_map(|l| l.strip_prefix('-'))
+        .map(|l| l.split(' ').next().unwrap().to_owned())
+        .collect()
+}
+
+/// An empty repository for the service. Without automatic maintenance: Git
+/// runs it detached after a fetch, still writing while a test removes this.
+fn init_store(repo: &Path) {
+    std::fs::create_dir(repo).unwrap();
+    git_ok(repo, &["init", "--quiet", "--bare"]);
+    git_ok(repo, &["config", "maintenance.auto", "false"]);
+}
+
+fn store(repo: &Path, base: &str, body: &[u8]) -> (u16, String) {
+    // The protocol: a bundle may require the base revision and nothing else.
+    if prerequisites(body).iter().any(|p| p != base) {
+        return (422, refusal("bad_bundle"));
+    }
     let file = repo.join("upload.bundle");
     std::fs::write(&file, body).unwrap();
     let file = file.to_str().unwrap();
@@ -75,7 +96,7 @@ fn store(repo: &Path, body: &[u8]) -> (u16, String) {
         .status
         .success()
     {
-        return (422, refusal());
+        return (422, refusal("missing_prerequisites"));
     }
     git_ok(
         repo,
@@ -85,16 +106,16 @@ fn store(repo: &Path, body: &[u8]) -> (u16, String) {
     (200, format!(r#"{{"revision":"{head}","epoch":1}}"#))
 }
 
-fn refusal() -> String {
-    r#"{"error":{"code":"invalid_history","message":"m","details":{"reason":"missing_prerequisites"}},"request_id":"r"}"#
-        .into()
+fn refusal(reason: &str) -> String {
+    format!(
+        r#"{{"error":{{"code":"invalid_history","message":"m","details":{{"reason":"{reason}"}}}},"request_id":"r"}}"#
+    )
 }
 
 impl Service {
     fn start(root: &Path) -> Self {
         let repo = root.join("service.git");
-        std::fs::create_dir(&repo).unwrap();
-        git_ok(&repo, &["init", "--quiet", "--bare"]);
+        init_store(&repo);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let service = Self {
             endpoint: format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port()),
@@ -138,17 +159,13 @@ impl Service {
                     uploads.lock().unwrap().push(Upload {
                         key: header("idempotency-key"),
                         base: header("x-muster-base-revision"),
-                        prerequisites: bundle_header(&body)
-                            .iter()
-                            .filter_map(|l| l.strip_prefix('-'))
-                            .map(|l| l.split(' ').next().unwrap().to_owned())
-                            .collect(),
+                        prerequisites: prerequisites(&body),
                         body: body.clone(),
                     });
                     let mode = *mode.lock().unwrap();
                     match mode {
-                        Mode::Store => store(&repo, &body),
-                        Mode::RefuseAll => (422, refusal()),
+                        Mode::Store => store(&repo, &header("x-muster-base-revision"), &body),
+                        Mode::RefuseAll => (422, refusal("missing_prerequisites")),
                         Mode::Drop => continue,
                     }
                 } else {
@@ -284,8 +301,7 @@ fn a_service_that_lost_the_base_gets_the_whole_history_once() {
     service.take();
     // The service comes back without any history.
     std::fs::remove_dir_all(&service.repo).unwrap();
-    std::fs::create_dir(&service.repo).unwrap();
-    git_ok(&service.repo, &["init", "--quiet", "--bare"]);
+    init_store(&service.repo);
     commit(&env, "edit.txt", 20);
     let edited = head(&env);
     push_ok(&env);
@@ -376,4 +392,46 @@ fn a_base_outside_the_local_history_sends_the_whole_history() {
     let uploads = service.take();
     assert_eq!(uploads[0].base, other);
     assert!(uploads[0].prerequisites.is_empty());
+}
+
+#[test]
+fn a_merged_branch_older_than_the_base_sends_the_whole_history() {
+    let (env, service) = linked();
+    push_ok(&env);
+    commit(&env, "edit.txt", 20);
+    push_ok(&env);
+    let base = service.head();
+    service.take();
+    // A branch that left the history before the base, merged after it: the
+    // new commits build on the branch's start as well as on the base.
+    let config = env.config_dir();
+    let side = git_ok(
+        &config,
+        &["commit-tree", "-m", "side", "-p", "HEAD~1", "HEAD~1^{tree}"],
+    );
+    let merge = git_ok(
+        &config,
+        &[
+            "commit-tree",
+            "-m",
+            "merge",
+            "-p",
+            "HEAD",
+            "-p",
+            &side,
+            "HEAD^{tree}",
+        ],
+    );
+    git_ok(&config, &["update-ref", "HEAD", &merge]);
+    push_ok(&env);
+    let uploads = service.take();
+    assert_eq!(uploads[0].base, base);
+    assert!(uploads[0].prerequisites.is_empty());
+    git_ok(&service.repo, &["cat-file", "-e", &merge]);
+
+    // With the merge published, the next edit is small again.
+    let base = service.head();
+    commit(&env, "edit-2.txt", 20);
+    push_ok(&env);
+    assert_eq!(service.take()[0].prerequisites, [base]);
 }
