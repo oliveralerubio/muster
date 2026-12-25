@@ -771,6 +771,19 @@ impl Api {
             // The footer shows the CLI equivalent, which reads the value on stdin.
             params.push(("value-stdin".into(), Value::Bool(true)));
         }
+        // With Muster Cloud, `sync` needs a direction. "Sync now" brings this
+        // machine up to date; publishing stays an explicit command.
+        if route.command == "sync"
+            && !params
+                .iter()
+                .any(|(name, _)| name == "pull" || name == "push")
+            && matches!(
+                crate::cloud_client::CloudLink::load(&self.state_dir),
+                Ok(Some(_))
+            )
+        {
+            params.push(("pull".into(), Value::Bool(true)));
+        }
         Work::Command(Call {
             route,
             params,
@@ -1620,6 +1633,36 @@ mod tests {
             let status = crate::trust::guard(&mut context(), "status", false);
             assert_eq!(status.is_err(), forged);
         }
+    }
+
+    #[test]
+    fn sync_now_pulls_when_the_fleet_is_on_muster_cloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let api = Api {
+            config_dir: dir.path().join("config"),
+            state_dir: dir.path().to_owned(),
+            attempts: Arc::default(),
+        };
+        let params = |body: Value| {
+            let Work::Command(call) = api.work("sync", true, body.as_object().unwrap().clone())
+            else {
+                panic!("not a command");
+            };
+            call.params
+        };
+        assert_eq!(params(json!({})), []);
+        let text = |s: &str| s.to_owned();
+        crate::cloud_client::CloudLink::new(
+            text("http://127.0.0.1:1"),
+            text("w"),
+            text("d"),
+            text("t"),
+        )
+        .and_then(|link| link.save(dir.path()))
+        .unwrap();
+        let yes = Value::Bool(true);
+        assert_eq!(params(json!({})), [(text("pull"), yes.clone())]);
+        assert_eq!(params(json!({"push": true})), [(text("push"), yes)]);
     }
 
     #[test]
