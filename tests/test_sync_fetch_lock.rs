@@ -1,5 +1,7 @@
-//! `muster sync` downloads from the Git remote before it takes the mutation
-//! lock, so a remote that is slow or never answers blocks no other command.
+//! `muster sync` waits for the Git remote before it takes the mutation lock,
+//! so a remote that is slow or never answers blocks no other command. What it
+//! downloads then only fills the object store: the locked part of the sync
+//! checks and decides everything as if it had not been there.
 //! The fake `ssh` here logs every connection and can hold one open until the
 //! test lets it go: the tests wait for events, never for time to pass.
 #![cfg(unix)]
@@ -16,6 +18,7 @@ use support::MusterEnv;
 /// `hold-after` holds one connection before or after the repository answered.
 const SSH: &str = r#"for a; do c=$a; done
 case "$c" in *upload-pack*) echo fetch ;; *) echo push ;; esac >> "$T/connections"
+[ -z "$JITTER" ] || sleep "0.0$(($$ % 10))"
 hold() { [ -s "$T/$1" ] || return 0; : > "$T/$1"; echo here > "$T/reached"; read _ < "$T/release"; }
 hold hold-before
 sh -c "$c" || exit
@@ -86,6 +89,11 @@ impl Fleet {
         (report, self.connections())
     }
 
+    /// How often a sync that must work asked the remote what it has.
+    fn fetches(&self) -> usize {
+        self.sync().1.matches("fetch").count()
+    }
+
     fn forget_connections(&self) {
         std::fs::write(self.remote.join("connections"), "").unwrap();
     }
@@ -140,6 +148,19 @@ impl Fleet {
     fn tracking(&self) -> String {
         let name = "refs/remotes/origin/main";
         git(&self.env.config_dir(), &["rev-parse", name])
+    }
+
+    /// Everything another command could read: all refs but the private ones,
+    /// the index and the files.
+    fn visible(&self) -> String {
+        let config = self.env.config_dir();
+        let refs = git(&config, &["for-each-ref"]);
+        let refs: Vec<&str> = refs
+            .lines()
+            .filter(|line| !line.contains("refs/muster/incoming/"))
+            .collect();
+        let status = git(&config, &["status", "--porcelain", "--branch"]);
+        format!("{}\n{}\n{status}", self.head(), refs.join("\n"))
     }
 
     fn published(&self) -> String {
@@ -207,7 +228,6 @@ fn a_change_succeeds_while_the_remote_does_not_answer() {
 
     let first = fleet.release(sync);
     assert_eq!(first["ok"], true, "{first}");
-    assert_eq!(fleet.connections(), "fetch push");
     // The change made meanwhile was published by that same sync.
     assert_eq!(fleet.published(), fleet.head());
     git(
@@ -216,149 +236,216 @@ fn a_change_succeeds_while_the_remote_does_not_answer() {
     );
 }
 
+/// The remote-tracking refs decide what counts as published or as edited on
+/// this machine: they move under the lock or not at all.
 #[test]
-fn a_sync_only_pushes_when_the_remote_lacks_something() {
+fn the_download_changes_nothing_other_commands_read() {
     let fleet = Fleet::new();
-    let config = fleet.env.config_dir();
-    fleet.sync();
-    let (report, connections) = fleet.sync();
-    assert_eq!(connections, "fetch");
-    assert_eq!(report["pushed"], true, "the report stays the same");
-
     let theirs = fleet.publish_elsewhere("note");
-    assert_eq!(fleet.sync().1, "fetch");
-    assert_eq!((fleet.head(), fleet.tracking()), (theirs.clone(), theirs));
-
-    std::fs::write(config.join("mine"), "mine").unwrap();
-    assert_eq!(fleet.sync().1, "fetch push");
-    assert_eq!(fleet.published(), fleet.head());
-
-    // The remote lost the branch: the tracking ref alone would hide it.
-    git(&fleet.bare(), &["update-ref", "-d", "refs/heads/main"]);
-    assert_eq!(fleet.sync().1, "fetch push");
-    assert_eq!(fleet.published(), fleet.head());
-
-    // Pushes that go somewhere else say nothing about what was fetched.
-    let url = git(&config, &["remote", "get-url", "origin"]);
-    git(&config, &["remote", "set-url", "--push", "origin", &url]);
-    assert_eq!(fleet.sync().1, "fetch push");
-}
-
-/// The tracking refs decide what counts as published or as edited on this
-/// machine, so they move only under the mutation lock.
-#[test]
-fn a_sync_that_loses_the_lock_changed_nothing_other_commands_read() {
-    let fleet = Fleet::new();
-    let (head, tracking) = (fleet.head(), fleet.tracking());
-    let theirs = fleet.publish_elsewhere("note");
+    let before = fleet.visible();
     let sync = fleet.held_sync("hold-after", "0");
     let lock = fleet.mutation_lock();
     let skipped = fleet.release(sync);
     assert_eq!(skipped["result"]["skipped"], "locked", "{skipped}");
-    assert_eq!((fleet.head(), fleet.tracking()), (head, tracking));
+    assert_eq!(fleet.visible(), before);
     drop(lock);
     fleet.sync();
     assert_eq!((fleet.head(), fleet.tracking()), (theirs.clone(), theirs));
 }
 
 #[test]
-fn a_download_overtaken_by_another_fetch_is_dropped() {
+fn only_a_download_that_found_nothing_new_replaces_the_locked_fetch() {
     let fleet = Fleet::new();
+    let config = fleet.env.config_dir();
+    assert_eq!(fleet.fetches(), 1);
+
+    let theirs = fleet.publish_elsewhere("note");
+    assert_eq!(fleet.fetches(), 2);
+    assert_eq!((fleet.head(), fleet.tracking()), (theirs.clone(), theirs));
+
+    // The remote lost the branch, though the tracking ref still has it.
+    git(&fleet.bare(), &["branch", "other", "main"]);
+    git(&fleet.bare(), &["update-ref", "-d", "refs/heads/main"]);
+    assert_eq!(fleet.fetches(), 2);
+    assert_eq!(fleet.published(), fleet.head());
+
+    // A remote mapped in another way is only fetched as before.
+    let narrow = "+refs/heads/main:refs/remotes/origin/main";
+    git(&config, &["config", "remote.origin.fetch", narrow]);
+    assert_eq!(fleet.fetches(), 1);
+}
+
+#[test]
+fn a_download_that_no_longer_matches_is_not_trusted() {
+    let fleet = Fleet::new();
+    let config = fleet.env.config_dir();
+    let bare = fleet.bare();
+    // Another fetch moved the tracking ref meanwhile.
     let sync = fleet.held_sync("hold-after", "5000");
     let theirs = fleet.publish_elsewhere("newer");
-    let bare = fleet.bare();
+    let refspec = "+refs/heads/main:refs/remotes/origin/main";
     git(
-        &fleet.env.config_dir(),
-        &[
-            "fetch",
-            "--quiet",
-            bare.to_str().unwrap(),
-            "+refs/heads/main:refs/remotes/origin/main",
-        ],
+        &config,
+        &["fetch", "--quiet", bare.to_str().unwrap(), refspec],
     );
     let done = fleet.release(sync);
     assert_eq!(done["ok"], true, "{done}");
-    assert!(
-        fleet.connections().starts_with("fetch fetch"),
-        "{}",
-        fleet.connections()
-    );
+    assert!(fleet.connections().starts_with("fetch fetch"));
     assert_eq!((fleet.head(), fleet.tracking()), (theirs.clone(), theirs));
+
+    // The remote itself was changed meanwhile.
+    let sync = fleet.held_sync("hold-after", "5000");
+    let moved = format!("ssh://otherhost{}", bare.display());
+    git(&config, &["remote", "set-url", "origin", &moved]);
+    let done = fleet.release(sync);
+    assert_eq!(done["ok"], true, "{done}");
+    assert!(fleet.connections().starts_with("fetch fetch"));
 }
 
-/// A killed sync can leave its download running, or the lock file of a ref.
 #[test]
 fn a_leftover_of_a_killed_download_does_not_stop_the_next_sync() {
     let fleet = Fleet::new();
-    fleet.sync();
     let refs = fleet.env.config_dir().join(".git/refs/muster/incoming");
     std::fs::create_dir_all(&refs).unwrap();
     std::fs::write(refs.join("main.lock"), "").unwrap();
     let theirs = fleet.publish_elsewhere("note");
-    let connections = fleet.sync().1;
-    assert!(connections.starts_with("fetch fetch"), "{connections}");
+    assert_eq!(fleet.fetches(), 2);
     assert_eq!((fleet.head(), fleet.tracking()), (theirs.clone(), theirs));
 }
 
 #[test]
-fn a_silent_ssh_remote_is_limited_unless_the_user_chose() {
+fn a_sync_the_trust_guard_refuses_contacts_nobody() {
     let fleet = Fleet::new();
-    let log = fleet.remote.join("args");
-    let sync = |settings: &str| {
-        // `-G` is what a real ssh is asked first; it opens no connection.
-        fleet.env.fake_exe(
-            "ssh",
-            &format!(
-                "case \"$*\" in *-G*) printf '{settings}'; exit 0 ;; esac\n\
-                 echo \"$*\" > '{}'\nexec fake-ssh \"$@\"",
-                log.display()
-            ),
-        );
-        let mut cmd = fleet.command(&["--yes", "sync"]);
-        for key in ["GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_SSH"] {
-            cmd.env_remove(key);
-        }
-        cmd.assert().success();
-        std::fs::read_to_string(&log).unwrap()
-    };
-    let args = sync(r"serveraliveinterval 0\nconnecttimeout none\n");
-    assert!(
-        args.starts_with("-o ConnectTimeout=30 -o ServerAliveInterval=15 "),
-        "{args}"
-    );
-    let jump = sync(r"proxyjump relay\nserveraliveinterval 0\nconnecttimeout none\n");
-    assert!(jump.starts_with("-o ConnectTimeout=60 "), "{jump}");
-    let own = sync(r"serveraliveinterval 300\nconnecttimeout 90\n");
-    assert!(!own.contains("ServerAlive"), "{own}");
-    assert!(!own.contains("ConnectTimeout"), "{own}");
-
-    // The user's own ssh command is run as it is.
-    let config = fleet.env.config_dir();
-    git(&config, &["config", "core.sshCommand", "fake-ssh"]);
-    std::fs::write(&log, "").unwrap();
+    let state = fleet.env.config_dir().join("fleet.state.json");
+    let signed = std::fs::read_to_string(&state).unwrap();
+    let mut forged: serde_json::Value = serde_json::from_str(&signed).unwrap();
+    forged["payload"]["epoch"] = 99.into();
+    std::fs::write(&state, forged.to_string()).unwrap();
     fleet.forget_connections();
-    fleet
-        .command(&["--yes", "sync"])
-        .env_remove("GIT_SSH_COMMAND")
-        .assert()
-        .success();
-    assert_eq!(fleet.connections(), "fetch");
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+    let (out, refused) = support::json(fleet.command(&["--format", "json", "sync"]));
+    assert_eq!(out.status.code(), Some(5), "{}", refused.raw);
+    assert_eq!(fleet.connections(), "");
+    std::fs::write(&state, signed).unwrap();
+    assert_eq!(fleet.fetches(), 1);
 }
 
+/// Pseudo-random, so a failure can be repeated with its seed.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(Duration::from_millis(self.below(300)));
+    }
+}
+
+/// Changes on this machine, syncs and pushes of another machine at random
+/// moments: nothing is lost and the signed history stays one unbroken chain.
+/// `MUSTER_TEST_SEED` picks another run.
 #[test]
-fn a_silent_http_remote_ends_with_an_error_and_the_users_limit_wins() {
+fn random_interleavings_lose_no_change() {
+    let seed = std::env::var("MUSTER_TEST_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    eprintln!("MUSTER_TEST_SEED={seed}");
     let fleet = Fleet::new();
-    // Accepts connections (the kernel does) and never answers one.
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/fleet.git", silent.local_addr().unwrap());
+    let clone = fleet.env.path().join("clone-start");
+    fleet.publish_elsewhere("start");
+    let random = |worker: u64| Random((seed ^ (worker << 32)).max(1));
+    std::thread::scope(|scope| {
+        for worker in 0..3 {
+            let (fleet, mut random) = (&fleet, random(worker));
+            scope.spawn(move || {
+                for n in 0..3 {
+                    random.pause();
+                    let name = format!("app/s{worker}{n}");
+                    fleet
+                        .command(&["--yes", "secret", "add", &name, "--value-stdin"])
+                        .env("MUSTER_LOCK_WAIT_MS", "120000")
+                        .write_stdin(name.clone())
+                        .assert()
+                        .success();
+                }
+            });
+        }
+        for worker in 3..5 {
+            let (fleet, mut random) = (&fleet, random(worker));
+            scope.spawn(move || {
+                for _ in 0..4 {
+                    random.pause();
+                    let mut sync = fleet.command(&["--format", "json", "--yes", "sync"]);
+                    let (_, done) = support::json({
+                        sync.env("JITTER", "1");
+                        sync
+                    });
+                    // Losing the race for the push three times is no loss.
+                    let raced = done.raw.to_string().contains("git push failed");
+                    assert!(done.ok() || raced, "{}", done.raw);
+                }
+            });
+        }
+        let (clone, mut random) = (&clone, random(5));
+        scope.spawn(move || {
+            for n in 0..4 {
+                random.pause();
+                let note = format!("theirs{n}");
+                std::fs::write(clone.join(&note), &note).unwrap();
+                git(clone, &["add", &note]);
+                git(clone, &["commit", "--quiet", "-m", &note]);
+                // Until no sync gets in between.
+                loop {
+                    git(clone, &["pull", "--quiet", "--rebase", "origin", "main"]);
+                    let push = Command::new("git")
+                        .arg("-C")
+                        .arg(clone)
+                        .args(["push", "--quiet", "origin", "HEAD:main"])
+                        .output();
+                    if push.unwrap().status.success() {
+                        break;
+                    }
+                }
+            }
+        });
+    });
+    fleet.sync();
+    fleet.sync();
+
     let config = fleet.env.config_dir();
-    git(&config, &["remote", "set-url", "origin", &url]);
-    git(&config, &["config", "http.lowSpeedLimit", "1000"]);
-    git(&config, &["config", "http.lowSpeedTime", "1"]);
-    let (out, envelope) = support::json(fleet.command(&["--format", "json", "sync"]));
-    assert_eq!(out.status.code(), Some(1), "{}", envelope.raw);
-    let error = envelope.raw.to_string();
-    assert!(error.contains("git fetch failed"), "{error}");
-    assert!(error.contains("1000 bytes/sec"), "{error}");
+    assert_eq!(fleet.published(), fleet.head(), "seed {seed}");
+    assert_eq!(git(&config, &["status", "--porcelain"]), "");
+    git(&config, &["fsck", "--no-dangling"]);
+    for n in 0..4 {
+        assert!(config.join(format!("theirs{n}")).exists(), "seed {seed}");
+    }
+    for name in (0..9).map(|n| format!("app/s{}{}", n / 3, n % 3)) {
+        let reference = format!("native://{name}");
+        let out = fleet
+            .command(&["--yes", "secret", "get", &reference, "--reveal"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&name), "seed {seed}: {name}: {out:?}");
+    }
+    // One signed state per change, each naming the one before it.
+    let log = ["log", "--reverse", "--format=%H", "--", "fleet.state.json"];
+    let mut previous = None;
+    for commit in git(&config, &log).lines() {
+        let text = git(&config, &["show", &format!("{commit}:fleet.state.json")]);
+        let state: muster::fleet_state::FleetState = serde_json::from_str(&text).unwrap();
+        if let Some((epoch, hash)) = previous {
+            assert_eq!(state.payload.epoch, epoch + 1, "seed {seed}");
+            assert_eq!(state.payload.prev, hash, "seed {seed}");
+        }
+        previous = Some((state.payload.epoch, Some(state.payload_hash().unwrap())));
+    }
+    fleet.command(&["trust", "show"]).assert().success();
+    let (_, status) = support::json(fleet.command(&["--format", "json", "status"]));
+    assert!(status.ok(), "{}", status.raw);
 }

@@ -41,7 +41,7 @@ pub fn execute(
     let read_only_override = spec.name == "skill.add" && params.get_bool("list");
     // A sync that pulls downloads before it takes the mutation lock. Not when
     // it also sets the remote: that is a change, made under the lock.
-    let fetch_first = spec.name == "sync"
+    let prefetch = spec.name == "sync"
         && params.get_string("remote").is_none()
         && (params.get_bool("pull") || !params.get_bool("push"));
     execute_with(
@@ -53,7 +53,7 @@ pub fn execute(
             expect_state,
             sync_cloud_pull,
             read_only_override,
-            fetch_first,
+            prefetch,
         ),
         read_only,
         |ctx| (spec.handler)(ctx, params),
@@ -65,7 +65,7 @@ pub(crate) fn execute_with(
     spec: &'static CommandSpec,
     globals: Globals,
     interactive: bool,
-    (expect_signer, expect_state, sync_cloud_pull, read_only_override, fetch_first): (
+    (expect_signer, expect_state, sync_cloud_pull, read_only_override, prefetch): (
         Option<String>,
         Option<String>,
         bool,
@@ -110,14 +110,14 @@ pub(crate) fn execute_with(
                 };
                 // The WebAssembly build has no network to wait for.
                 #[cfg(feature = "native")]
-                let lock = if fetch_first {
-                    crate::commands::sync::fetch_then_lock(&mut ctx)
+                let lock = if prefetch {
+                    crate::commands::sync::lock_after_prefetch(&mut ctx)
                 } else {
                     crate::lock::acquire_for(&ctx.state_dir, wait)
                 };
                 #[cfg(not(feature = "native"))]
                 let lock = {
-                    let _ = fetch_first;
+                    let _ = prefetch;
                     crate::lock::acquire_for(&ctx.state_dir, wait)
                 };
                 lock.map(Some)
