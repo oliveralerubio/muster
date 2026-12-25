@@ -3860,7 +3860,8 @@ give freed memory back at once. The glibc and macOS builds keep the system
 allocator. On arm64 jemalloc is built for 64K pages (`.cargo/config.toml`),
 which also runs on 4K and 16K kernels; without that setting the binary aborts
 on kernels with larger pages than the build machine.
-`scripts/release/smoke-test.sh` checks all of this except the wiping.
+`scripts/release/smoke-test.sh` checks all of this except the wiping, which the
+build job checks with the tests of `crates/muster-alloc`.
 
 ## Bump the minor or major version
 

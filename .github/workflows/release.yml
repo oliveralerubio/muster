@@ -213,6 +213,9 @@ jobs:
               # configure would find no atomics at all.
               export "CFLAGS_${TARGET//-/_}=-mno-outline-atomics"
             fi
+            # Only this job builds for musl: check here that the allocator of
+            # the static binary wipes freed memory.
+            cargo test --release --locked --target "$TARGET" -p muster-alloc
           fi
           cargo build --release --locked --target "$TARGET"
 
