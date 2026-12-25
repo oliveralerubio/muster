@@ -1268,7 +1268,7 @@ fn authorize_secret_use(
     project: Option<&str>,
     runtime: bool,
     example: Option<&dyn Fn(&str) -> String>,
-) -> Result<Option<crate::secret_leases::Store>, MusterError> {
+) -> Result<Option<crate::secret_leases::ReadLock>, MusterError> {
     if scope.is_empty() {
         return Ok(None);
     }
@@ -2831,9 +2831,7 @@ pub const REVOKE: CommandSpec = CommandSpec {
 };
 
 fn requests(ctx: &mut Context, _: &Params) -> Result<Value, MusterError> {
-    let requests = crate::secret_leases::Store::open(&ctx.state_dir)?
-        .data
-        .requests;
+    let requests = crate::secret_leases::list(&ctx.state_dir)?.requests;
     if ctx.format == crate::output::Format::Text {
         let serialized = serde_json::to_value(&requests).unwrap_or(Value::Array(Vec::new()));
         let empty = Vec::new();
@@ -2843,9 +2841,7 @@ fn requests(ctx: &mut Context, _: &Params) -> Result<Value, MusterError> {
     Ok(json!(requests))
 }
 fn leases(ctx: &mut Context, _: &Params) -> Result<Value, MusterError> {
-    let leases = crate::secret_leases::Store::open(&ctx.state_dir)?
-        .data
-        .leases;
+    let leases = crate::secret_leases::list(&ctx.state_dir)?.leases;
     if ctx.format == crate::output::Format::Text {
         let serialized = serde_json::to_value(&leases).unwrap_or(Value::Array(Vec::new()));
         let empty = Vec::new();

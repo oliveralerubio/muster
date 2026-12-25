@@ -106,6 +106,8 @@ mod test_providers;
 mod test_remote_mcp;
 #[path = "../test_review_fixes.rs"]
 mod test_review_fixes;
+#[path = "../test_secret_leases.rs"]
+mod test_secret_leases;
 #[path = "../test_secrets.rs"]
 mod test_secrets;
 #[path = "../test_security_properties.rs"]
