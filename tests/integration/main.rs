@@ -128,6 +128,8 @@ mod test_skills_lifecycle;
 mod test_subagents;
 #[path = "../test_support_host_path.rs"]
 mod test_support_host_path;
+#[path = "../test_sync_fetch_lock.rs"]
+mod test_sync_fetch_lock;
 #[path = "../test_sync_recovery.rs"]
 mod test_sync_recovery;
 #[path = "../test_teams.rs"]

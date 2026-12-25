@@ -24,6 +24,11 @@ pub enum Pulled {
 }
 
 const JOIN_BACKUP_REF: &str = "refs/muster/pre-join";
+/// Where [`prefetch`] keeps what the remote serves until [`pull`] takes it.
+#[cfg(feature = "native")]
+const INCOMING: &str = "refs/muster/incoming/";
+#[cfg(feature = "native")]
+const TRACKING: &str = "refs/remotes/origin/";
 
 pub fn is_repo(dir: &Path) -> bool {
     crate::platform::exists(&dir.join(".git"))
@@ -463,7 +468,48 @@ pub fn push(dir: &Path) -> Result<(), MusterError> {
     }
     let branch = current_branch(dir)?;
     let refspec = format!("HEAD:refs/heads/{branch}");
-    check(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
+    check_network(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
+}
+
+/// Whether a [`push`] in the run that just [`prefetch`]ed would change
+/// nothing: the remote served exactly this branch tip, the upstream is already
+/// set, and pushes go where it fetched from. When in doubt, `false`.
+#[cfg(feature = "native")]
+pub(crate) fn already_published(dir: &Path) -> bool {
+    let (Ok(branch), Some(config)) = (current_branch(dir), origin_config(dir)) else {
+        return false;
+    };
+    let elsewhere = config.iter().any(|(key, value)| match key.as_str() {
+        "remote.origin.pushurl" | "remote.origin.mirror" => true,
+        "push.followtags" => is_true(value),
+        _ => key.ends_with(".pushinsteadof"),
+    });
+    let urls = config.iter().filter(|(k, _)| k == "remote.origin.url");
+    if elsewhere || urls.count() != 1 {
+        return false;
+    }
+    let [local, tracking, served] =
+        ["refs/heads/", TRACKING, INCOMING].map(|prefix| format!("{prefix}{branch}"));
+    // A branch the remote lost keeps its tracking ref, but is not `served`.
+    let format = "--format=%(refname) %(objectname) %(upstream)";
+    let Ok(out) = run(dir, &["for-each-ref", format, &local, &tracking, &served]) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let of = |name: &str| {
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+        line.and_then(|line| line.split_once(' '))
+    };
+    matches!((of(&local), of(&tracking), of(&served)),
+        (Some((tip, upstream)), Some((tracked, _)), Some((remote, _)))
+            if tip == tracked && tip == remote && upstream == tracking)
+}
+
+#[cfg(not(feature = "native"))]
+pub(crate) fn already_published(_: &Path) -> bool {
+    false
 }
 
 /// Whether `error` is a [`push`] git refused because the remote gained commits
@@ -479,9 +525,183 @@ pub fn push_was_behind(error: &MusterError) -> bool {
 /// an unborn repository aligns its HEAD with the remote's branch; a repository
 /// with its own history is refused by name instead of silently looking empty.
 pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
+    pull_with(dir, None)
+}
+
+/// [`pull`] that takes what [`prefetch`] already downloaded instead of
+/// connecting again. When the repository changed since (another command
+/// fetched, pushed or changed the remote), it is dropped and fetched anew.
+pub(crate) fn pull_with(
+    dir: &Path,
+    prefetched: Option<Result<Prefetched, MusterError>>,
+) -> Result<Pulled, MusterError> {
     require_remote(dir)?;
     ensure_no_pending_operation(dir)?;
-    check(dir, &["fetch", "--quiet", REMOTE])?;
+    #[cfg(feature = "native")]
+    let taken = match prefetched.transpose()? {
+        Some(prefetched) => prefetched.take(dir),
+        None => false,
+    };
+    #[cfg(not(feature = "native"))]
+    let taken = prefetched.transpose()?.is_some();
+    if !taken {
+        check_network(dir, &["fetch", "--quiet", REMOTE])?;
+    }
+    integrate(dir)
+}
+
+/// The network half of a [`pull`], for a caller that does not hold the
+/// mutation lock: other commands keep running, so nothing they read changes.
+/// The remote's branches go to [`INCOMING`], never to the remote-tracking
+/// refs, which decide what counts as published or as made on this machine.
+#[cfg(feature = "native")]
+pub(crate) struct Prefetched {
+    config: Vec<(String, String)>,
+    /// `(ref, commit)` below [`TRACKING`] before the fetch.
+    tracking: Vec<(String, String)>,
+    /// `(ref, commit)` below [`INCOMING`] after it: all the remote serves.
+    incoming: Vec<(String, String)>,
+}
+
+/// The WebAssembly build never fetches ahead.
+#[cfg(not(feature = "native"))]
+pub(crate) enum Prefetched {}
+
+/// `None` when a plain fetch under the lock has to do it: no remote, a Git
+/// operation in progress, a remote that does not map branches as usual, or
+/// refs that could not be written.
+#[cfg(feature = "native")]
+pub(crate) fn prefetch(dir: &Path) -> Option<Result<Prefetched, MusterError>> {
+    if !has_remote(dir) || !matches!(pending_operation(dir), Ok(None)) {
+        return None;
+    }
+    let config = origin_config(dir)?;
+    let mut refspecs = config.iter().filter(|(k, _)| k == "remote.origin.fetch");
+    if !matches!(
+        (refspecs.next(), refspecs.next()),
+        (Some((_, only)), None) if only == "+refs/heads/*:refs/remotes/origin/*"
+    ) {
+        return None;
+    }
+    let tracking = refs_below(dir, TRACKING)?;
+    let refspec = format!("+refs/heads/*:{INCOMING}*");
+    // An empty `--refmap` keeps git from also updating the tracking refs.
+    let fetch = ["fetch", "--quiet", "--prune", "--refmap=", REMOTE, &refspec];
+    match check_network(dir, &fetch) {
+        Ok(()) => {}
+        // The refs could not be written, for instance because a download whose
+        // sync was killed is still finishing: the plain fetch does not use them.
+        Err(e) if e.to_string().contains(INCOMING) => return None,
+        Err(e) => return Some(Err(e)),
+    }
+    let incoming = refs_below(dir, INCOMING)?;
+    Some(Ok(Prefetched {
+        config,
+        tracking,
+        incoming,
+    }))
+}
+
+#[cfg(feature = "native")]
+impl Prefetched {
+    /// Moves the remote-tracking refs as `git fetch origin` would have done.
+    /// `false` when anything it was based on is no longer the same.
+    fn take(&self, dir: &Path) -> bool {
+        if origin_config(dir).as_ref() != Some(&self.config)
+            || refs_below(dir, TRACKING).as_ref() != Some(&self.tracking)
+            || refs_below(dir, INCOMING).as_ref() != Some(&self.incoming)
+        {
+            return false;
+        }
+        let find = |refs: &[(String, String)], name: &str| {
+            refs.iter()
+                .find(|(r, _)| r == name)
+                .map(|(_, id)| id.clone())
+        };
+        let moved = self.incoming.iter().all(|(name, id)| {
+            let target = format!("{TRACKING}{}", &name[INCOMING.len()..]);
+            let old = find(&self.tracking, &target);
+            // `origin/HEAD` is git's own pointer to another tracking ref.
+            !target.ends_with("/HEAD")
+                && (old.as_ref() == Some(id)
+                    || check(
+                        dir,
+                        &[
+                            "update-ref",
+                            "-m",
+                            "fetch origin",
+                            &target,
+                            id,
+                            &old.unwrap_or_else(|| "0".repeat(id.len())),
+                        ],
+                    )
+                    .is_ok())
+        });
+        let setting = |key: &str| self.config.iter().rev().find(|(k, _)| k == key);
+        let prune = setting("remote.origin.prune")
+            .or_else(|| setting("fetch.prune"))
+            .is_some_and(|(_, value)| is_true(value));
+        moved
+            && (!prune
+                || self.tracking.iter().all(|(name, id)| {
+                    let served = format!("{INCOMING}{}", &name[TRACKING.len()..]);
+                    name.ends_with("/HEAD")
+                        || find(&self.incoming, &served).is_some()
+                        || check(dir, &["update-ref", "-d", name, id]).is_ok()
+                }))
+    }
+}
+
+/// `(ref, commit)` of every ref below `prefix`; `None` when git cannot tell.
+#[cfg(feature = "native")]
+fn refs_below(dir: &Path, prefix: &str) -> Option<Vec<(String, String)>> {
+    let format = "--format=%(refname) %(objectname)";
+    let out = run(dir, &["for-each-ref", format, prefix]).ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    out.status.success().then(|| {
+        text.lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(name, id)| (name.to_owned(), id.to_owned()))
+            .collect()
+    })
+}
+
+/// Settings that decide where `origin` is fetched from and pushed to.
+#[cfg(feature = "native")]
+fn origin_config(dir: &Path) -> Option<Vec<(String, String)>> {
+    config_matching(
+        dir,
+        r"^(remote\.origin\..*|fetch\.prune|push\.followtags|url\..*\.(push)?insteadof)$",
+    )
+}
+
+/// `(key, value)` of the settings whose key matches, in git's order (the last
+/// one wins). A key without a value reads as `true`, like in git.
+#[cfg(feature = "native")]
+fn config_matching(dir: &Path, keys: &str) -> Option<Vec<(String, String)>> {
+    let out = run(dir, &["config", "-z", "--get-regexp", keys]).ok()?;
+    // Exit code 1: nothing matches.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let entries = text.split_terminator('\0');
+    Some(
+        entries
+            .map(|entry| entry.split_once('\n').unwrap_or((entry, "true")))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+    )
+}
+
+#[cfg(feature = "native")]
+fn is_true(value: &str) -> bool {
+    let off = ["", "false", "no", "off", "0"];
+    !off.iter().any(|v| value.eq_ignore_ascii_case(v))
+}
+
+/// The local half of a [`pull`]: brings the fetched branch into this one.
+fn integrate(dir: &Path) -> Result<Pulled, MusterError> {
     let branch = current_branch(dir)?;
     let upstream = format!("{REMOTE}/{branch}");
     let upstream_ref = format!("refs/remotes/{upstream}");
@@ -523,7 +743,7 @@ pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
                 dir,
                 &["symbolic-ref", "HEAD", &format!("refs/heads/{aligned}")],
             )?;
-            return pull(dir);
+            return integrate(dir);
         }
         return Err(MusterError::Operational(format!(
             "the remote serves {served} but this repository is on {branch} with its own \
@@ -587,7 +807,7 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
         let target = git_ref.unwrap_or("HEAD");
         let mut args = SOURCE_TRANSPORT.to_vec();
         args.extend(["fetch", "--quiet", "--depth", "1", "--", REMOTE, target]);
-        check(dest, &args)?;
+        check_network(dest, &args)?;
         check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
     } else {
         if crate::platform::exists(&dest) {
@@ -604,7 +824,7 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
             args.extend(["--branch", r]);
         }
         args.extend(["--", url, &dest_text]);
-        check(parent, &args)?;
+        check_network(parent, &args)?;
     }
     head_commit(dest)
 }
@@ -757,7 +977,7 @@ pub fn rebuild(dir: &Path, url: &str, aside: &Path) -> Result<(), MusterError> {
         .map_err(|e| MusterError::Operational(format!("{}: {e}", aside.display())))?;
     init_repo(dir)?;
     check(dir, &["remote", "add", REMOTE, url])?;
-    check(dir, &["fetch", "--quiet", REMOTE])?;
+    check_network(dir, &["fetch", "--quiet", REMOTE])?;
     let upstream = format!("{REMOTE}/{MAIN_BRANCH}");
     if run(dir, &["rev-parse", "--verify", "--quiet", &upstream])?
         .status
@@ -1110,21 +1330,92 @@ fn quoted_value(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
+    run_with(dir, args, &[])
+}
+
+fn run_with(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Output, MusterError> {
     // The WebAssembly build has no processes: an in-memory git interprets
     // the same arguments (see `platform::memgit`).
     #[cfg(not(feature = "native"))]
-    return Ok(crate::platform::memgit::run(dir, args));
+    {
+        let _ = env;
+        Ok(crate::platform::memgit::run(dir, args))
+    }
     #[cfg(feature = "native")]
     Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
+        .envs(env.iter().copied())
         .output()
         .map_err(|e| MusterError::Unavailable(format!("cannot run git: {e}")))
 }
 
 fn check(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
-    let out = run(dir, args)?;
+    succeeded(args, run(dir, args)?)
+}
+
+/// [`check`] for a command that talks to a remote: one that goes silent fails
+/// instead of blocking this machine for good.
+fn check_network(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
+    #[cfg(feature = "native")]
+    let limits = silence_limits(dir);
+    #[cfg(not(feature = "native"))]
+    let limits = [];
+    succeeded(args, run_with(dir, args, &limits)?)
+}
+
+/// Plain `ssh` plus the limits the user's ssh config leaves unset (`ssh -G`
+/// reads it without connecting). They measure silence, not duration: a slow
+/// link that still answers is never cut. A jump host's own handshake counts as
+/// connecting, so it gets longer. git appends the arguments.
+#[cfg(feature = "native")]
+const SSH_WITH_LIMITS: &str = r#"muster_ssh() {
+  set_=$(ssh -G "$@" </dev/null 2>/dev/null | tr '\n' ';')
+  wait_=30
+  case ";$set_" in *";proxyjump "*|*";proxycommand "*) wait_=60 ;; esac
+  case ";$set_" in *";serveraliveinterval 0;"*) set -- -o ServerAliveInterval=15 "$@" ;; esac
+  case ";$set_" in *";connecttimeout none;"*) set -- -o ConnectTimeout=$wait_ "$@" ;; esac
+  exec ssh "$@"
+}; muster_ssh"#;
+
+/// Environment that makes git give up on a remote that stays silent for about
+/// a minute. Whatever the user configured for ssh or http is left alone.
+#[cfg(feature = "native")]
+fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
+    let keys = r"^(core\.sshcommand|ssh\.variant|http\.(.*\.)?lowspeed(limit|time))$";
+    let Some(config) = config_matching(dir, keys) else {
+        return Vec::new();
+    };
+    let set = |key: &str| std::env::var_os(key).is_some();
+    let http = config.iter().any(|(key, _)| key.starts_with("http."));
+    let variant = config.iter().any(|(key, _)| key == "ssh.variant");
+    let ssh = match std::env::var("GIT_SSH_COMMAND") {
+        // What git runs by default, and what `repair_empty_ssh_command` sets.
+        Ok(command) => command.trim() != "ssh",
+        Err(std::env::VarError::NotPresent) => {
+            set("GIT_SSH") || config.iter().any(|(key, _)| key == "core.sshcommand")
+        }
+        Err(_) => true,
+    };
+    let mut limits = Vec::new();
+    if !(ssh || variant || set("GIT_SSH_VARIANT")) {
+        limits.extend([
+            ("GIT_SSH_COMMAND", SSH_WITH_LIMITS),
+            ("GIT_SSH_VARIANT", "ssh"),
+        ]);
+    }
+    if !(http || set("GIT_HTTP_LOW_SPEED_LIMIT") || set("GIT_HTTP_LOW_SPEED_TIME")) {
+        // One byte per second: a server that is still working sends keepalives.
+        limits.extend([
+            ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
+            ("GIT_HTTP_LOW_SPEED_TIME", "60"),
+        ]);
+    }
+    limits
+}
+
+fn succeeded(args: &[&str], out: Output) -> Result<(), MusterError> {
     if out.status.success() {
         Ok(())
     } else {
