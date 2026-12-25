@@ -685,10 +685,19 @@ fn mcp(
             }
             let mut server = server.clone();
             if is_builtin {
-                server = super::builtin_mcp_server(
+                let on_disk = files
+                    .get(adapter.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|(path, file)| (*path, file.text.clone()))
+                    .collect();
+                let command = super::kept_builtin_mcp_command(
+                    adapter,
+                    &on_disk,
                     server.command.as_deref().expect("built-in MCP command"),
-                    adapter.id,
+                    scoped,
                 );
+                server = super::builtin_mcp_server(&command, adapter.id);
             }
             let mcp = BTreeMap::from([(name.clone(), server)]);
             let desired = empty.desired_with_mcp(&config_dir, &mcp);
@@ -780,10 +789,14 @@ const MCP_ROOTS: [&str; 3] = ["mcpServers", "mcp", "mcp_servers"];
 /// touches that server's entry, so what the rest of the file says (every
 /// project Claude Code ever opened, the other servers) cancels out of the
 /// comparison. The file is parsed once and each server gets its own entry.
-enum McpFile {
-    /// The text as it is: YAML, a moved layout, or a file whose errors or
-    /// shape the renderer must see.
-    Whole(String),
+struct McpFile {
+    text: String,
+    /// `None` compares the text as it is: YAML, a moved layout, or a file
+    /// whose errors or shape the renderer must see.
+    servers: Option<McpEntries>,
+}
+
+enum McpEntries {
     /// The [`MCP_ROOTS`] of a JSON object.
     Json(Map<String, Value>),
     /// The `[mcp_servers.<name>]` tables of a TOML document.
@@ -809,7 +822,7 @@ fn mcp_files(selected: &[&'static Adapter], project: Option<&Path>, roots: &Root
                     let path = locate_file(roots, file, project);
                     let text = crate::platform::fs::read_to_string(path).ok()?;
                     let content = if moved {
-                        McpFile::Whole(text)
+                        McpFile::whole(text)
                     } else {
                         McpFile::parse(file.format, text)
                     };
@@ -822,26 +835,33 @@ fn mcp_files(selected: &[&'static Adapter], project: Option<&Path>, roots: &Root
 }
 
 impl McpFile {
+    fn whole(text: String) -> Self {
+        Self {
+            text,
+            servers: None,
+        }
+    }
+
     fn parse(format: adapters::FileFormat, text: String) -> Self {
-        let parsed = match format {
+        let servers = match format {
             adapters::FileFormat::Json => match serde_json::from_str(&text) {
                 Ok(Value::Object(mut object)) => {
                     object.retain(|key, _| MCP_ROOTS.contains(&key.as_str()));
-                    Some(Self::Json(object))
+                    Some(McpEntries::Json(object))
                 }
                 _ => None,
             },
-            adapters::FileFormat::Toml => toml_servers(&text).map(Self::Toml),
+            adapters::FileFormat::Toml => toml_servers(&text).map(McpEntries::Toml),
             _ => None,
         };
-        parsed.unwrap_or(Self::Whole(text))
+        Self { text, servers }
     }
 
     /// The file with no MCP server but `name`.
     fn of(&self, name: &str) -> Cow<'_, str> {
-        match self {
-            Self::Whole(text) => Cow::Borrowed(text),
-            Self::Json(roots) => {
+        match &self.servers {
+            None => Cow::Borrowed(&self.text),
+            Some(McpEntries::Json(roots)) => {
                 let mut object = Map::new();
                 for (root, servers) in roots {
                     let entry = match servers {
@@ -858,7 +878,7 @@ impl McpFile {
                 }
                 Cow::Owned(Value::Object(object).to_string())
             }
-            Self::Toml(servers) => {
+            Some(McpEntries::Toml(servers)) => {
                 let mut doc = toml_edit::DocumentMut::new();
                 if let Some(entry) = servers.get(name) {
                     let mut table = toml_edit::Table::new();
@@ -889,6 +909,44 @@ fn toml_servers(text: &str) -> Option<toml_edit::Table> {
     let servers = servers.into_table().ok()?;
     let all_plain = servers.iter().all(|(_, entry)| plain(entry).is_some());
     all_plain.then_some(servers)
+}
+
+/// Whether the adapter's files in `current` already hold the built-in MCP
+/// server started with `command`: writing it again would change nothing.
+pub(super) fn starts_builtin_mcp(
+    adapter: &Adapter,
+    current: &Current,
+    command: &str,
+    project: bool,
+) -> bool {
+    // Most files never name the path, and rendering them costs a parse.
+    if !current.values().any(|text| text.contains(command)) {
+        return false;
+    }
+    let empty = Empty::new();
+    let mcp = BTreeMap::from([(
+        super::BUILTIN_MCP_NAME.to_owned(),
+        super::builtin_mcp_server(command, adapter.id),
+    )]);
+    let config_dir = Path::new("");
+    let render = |desired: &Desired| adapter.render_scoped(desired, current, project, None);
+    let (Ok(with), Ok(without)) = (
+        render(&empty.desired_with_mcp(config_dir, &mcp)),
+        render(&empty.desired(config_dir, None)),
+    ) else {
+        return false;
+    };
+    // Compared as rendered, so that only the formatting may differ on disk.
+    !with.files.is_empty()
+        && with.files.iter().all(|file| {
+            without
+                .files
+                .iter()
+                .find(|base| base.file.path == file.file.path)
+                .map(|base| &base.contents)
+                .or_else(|| current.get(file.file.path))
+                == Some(&file.contents)
+        })
 }
 
 /// Subagents of the layer that declares `[agents.subagents]`: parsed from
@@ -1838,13 +1896,13 @@ mod tests {
                     (_, FileFormat::Toml) => edited_toml(&text, &mut pick),
                     _ => edited_json(&text, &mut pick),
                 };
-                let mut whole = vec![(file.path, McpFile::Whole(text.clone()))];
+                let mut whole = vec![(file.path, McpFile::whole(text.clone()))];
                 let mut parsed = vec![(file.path, McpFile::parse(file.format, text.clone()))];
-                split += usize::from(!matches!(parsed[0].1, McpFile::Whole(_)));
+                split += usize::from(parsed[0].1.servers.is_some());
                 if id == "claude" {
                     let settings = pick.of(&["{\"model\": \"m\"}", "{", "", "[]"]);
                     let path = ".claude/settings.json";
-                    whole.push((path, McpFile::Whole(settings.into())));
+                    whole.push((path, McpFile::whole(settings.into())));
                     parsed.push((path, McpFile::parse(FileFormat::Json, settings.into())));
                 }
                 let scoped = pick.below(2) == 0;
