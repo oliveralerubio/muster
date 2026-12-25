@@ -733,16 +733,11 @@ const SOURCE_TRANSPORT: [&str; 8] = [
 
 /// Shallow copy of `url` at `git_ref` (default: the remote HEAD) in `dest`:
 /// `git clone --depth 1` the first time, then `git fetch --depth 1` and a
-/// forced checkout of `FETCH_HEAD`. Returns the checked-out commit.
+/// forced checkout of `FETCH_HEAD`. `git clone` does not accept a commit id as
+/// the ref, so that one starts from an empty repository. Returns the
+/// checked-out commit.
 pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<String, MusterError> {
-    if is_repo(dest) {
-        check(dest, &["remote", "set-url", "--", REMOTE, url])?;
-        let target = git_ref.unwrap_or("HEAD");
-        let mut args = SOURCE_TRANSPORT.to_vec();
-        args.extend(["fetch", "--quiet", "--depth", "1", "--", REMOTE, target]);
-        check_network(dest, &args)?;
-        check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
-    } else {
+    if !is_repo(dest) {
         if crate::platform::exists(&dest) {
             crate::platform::fs::remove_dir_all(dest)
                 .map_err(|e| MusterError::Operational(format!("{}: {e}", dest.display())))?;
@@ -751,15 +746,33 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
         crate::platform::fs::create_dir_all(parent)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", parent.display())))?;
         let dest_text = dest.to_string_lossy();
-        let mut args = SOURCE_TRANSPORT.to_vec();
-        args.extend(["clone", "--quiet", "--depth", "1"]);
-        if let Some(r) = git_ref {
-            args.extend(["--branch", r]);
+        if git_ref.is_some_and(is_commit_id) {
+            check(parent, &["init", "--quiet", "--", &dest_text])?;
+        } else {
+            let mut args = SOURCE_TRANSPORT.to_vec();
+            args.extend(["clone", "--quiet", "--depth", "1"]);
+            if let Some(r) = git_ref {
+                args.extend(["--branch", r]);
+            }
+            args.extend(["--", url, &dest_text]);
+            check_network(parent, &args)?;
+            return head_commit(dest);
         }
-        args.extend(["--", url, &dest_text]);
-        check_network(parent, &args)?;
     }
+    // Unlike `remote set-url`, this also works in a new repository.
+    let key = format!("remote.{REMOTE}.url");
+    check(dest, &["config", "--replace-all", "--", &key, url])?;
+    let target = git_ref.unwrap_or("HEAD");
+    let mut args = SOURCE_TRANSPORT.to_vec();
+    args.extend(["fetch", "--quiet", "--depth", "1", "--", REMOTE, target]);
+    check_network(dest, &args)?;
+    check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
     head_commit(dest)
+}
+
+/// Whether `git_ref` is a full commit id (SHA-1 or SHA-256).
+fn is_commit_id(git_ref: &str) -> bool {
+    matches!(git_ref.len(), 40 | 64) && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The commit `HEAD` points at.
