@@ -34,10 +34,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
-use tiny_http::{Header, Method, Request, Response, Server};
+use tiny_http::{Header, Method, Request, Response};
 
 use crate::context::{Context, Globals};
 use crate::errors::MusterError;
+use crate::http_listener;
 use crate::output::{Envelope, Format};
 use crate::registry::{self, CommandSpec, ParamKind, Params};
 use crate::secrets::SecretValue;
@@ -275,7 +276,7 @@ const DRY_RUN: &str = "dry_run";
 /// the running server is printed (and opened) instead.
 pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, MusterError> {
     let wanted = port.unwrap_or(DEFAULT_PORT);
-    let server = match Server::http(("127.0.0.1", wanted)) {
+    let server = match http_listener::serve(("127.0.0.1", wanted)) {
         Ok(server) => server,
         Err(bind_error) => {
             if running_instance(&ctx.state_dir, &ctx.config_dir, wanted) {
@@ -289,7 +290,7 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
             ctx.progress(&format!(
                 "Port {wanted} is in use by another program; using a random port."
             ));
-            Server::http(("127.0.0.1", 0u16))
+            http_listener::serve(("127.0.0.1", 0u16))
                 .map_err(|e| MusterError::Operational(format!("cannot listen on 127.0.0.1: {e}")))?
         }
     };

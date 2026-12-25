@@ -1,8 +1,11 @@
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufReader, Read, Write};
+use std::fmt;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
@@ -228,6 +231,74 @@ pub(super) fn cwd_in_project(cwd: &str, project: &Path) -> bool {
     let cwd = cwd.strip_suffix('/').unwrap_or(cwd);
     let cwd = Path::new(cwd);
     cwd == project || cwd.starts_with(project)
+}
+
+/// Read `file` through the buffer of the previous file. A new 64 KiB buffer per
+/// transcript makes musl's allocator map and unmap memory for each one.
+fn reuse_reader<R: Read>(reader: &mut Option<BufReader<R>>, file: R) -> &mut BufReader<R> {
+    match reader {
+        Some(reader) => {
+            // A file that is not UTF-8 is left half read.
+            reader.consume(reader.buffer().len());
+            *reader.get_mut() = file;
+            reader
+        }
+        None => reader.insert(BufReader::with_capacity(64 * 1024, file)),
+    }
+}
+
+/// A JSON object key, borrowed from the line unless it has escapes. A plain
+/// `Cow<str>` always allocates: serde borrows it only in a field marked `borrow`.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Key<'a>(#[serde(borrow)] pub Cow<'a, str>);
+
+/// Accepts any JSON value, extracting `Some` if it is a string, or `None`
+/// otherwise (zero DOM). Borrows from the line unless the string has escapes.
+pub(super) struct OptStr<'de>(pub Option<Cow<'de, str>>);
+impl<'de> Deserialize<'de> for OptStr<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptStr(Some(Cow::Owned(v))))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptStr(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
 }
 
 mod claude;
