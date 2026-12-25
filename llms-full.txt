@@ -3342,7 +3342,7 @@ cargo +nightly fuzz list
 cargo +nightly fuzz run fuzz_skill_name
 scripts/fuzz_smoke.sh 200      # quick compile-and-run check of every target
 
-# TLC 1.8.0, signatures, Kani 0.68.0 and the WebAssembly trace
+# TLC 1.7.4, signatures, Kani 0.68.0 and the WebAssembly trace
 formal/check --all
 
 # WebAssembly vs native (wasm-pack, node, Java; downloads tla2tools.jar once)
