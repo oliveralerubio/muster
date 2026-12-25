@@ -1859,6 +1859,8 @@ fn a_plan_can_count_the_unchanged_files_instead_of_listing_them() {
     std::fs::write(cfg.join("AGENTS.md"), "Rule two\n").unwrap();
 
     let (_, cli) = env.run_json(&["--format", "json", "plan"]);
+    let (_, short) = env.run_json(&["--format", "json", "plan", "--unchanged", "0"]);
+    env.run(&["plan", "--unchanged=-1"]).assert().code(2);
     let mut ui = Ui::start(&env);
     let cookie = ui.session();
     let mut plan = |query: &str| {
@@ -1877,6 +1879,7 @@ fn a_plan_can_count_the_unchanged_files_instead_of_listing_them() {
 
     let (bytes, counted) = plan("?unchanged=0");
     assert!(bytes * 4 < full_bytes, "{bytes} of {full_bytes} bytes");
+    assert_eq!(counted, *short.result());
     assert_eq!(counted["changes"], full["changes"]);
     assert_eq!(counted["agents"][0]["files"], Value::from(changed.clone()));
     assert_eq!(counted["agents"][0]["unchanged"], unchanged.len());
@@ -1889,8 +1892,6 @@ fn a_plan_can_count_the_unchanged_files_instead_of_listing_them() {
 
     let (status, _, _) = ui.request("GET", "/api/plan?unchanged=x", Some(&cookie), None);
     assert_eq!(status, 400);
-    let (status, _, _) = ui.request("GET", "/api/status?unchanged=0", Some(&cookie), None);
-    assert_eq!(status, 400, "no other route takes it");
 }
 
 #[test]

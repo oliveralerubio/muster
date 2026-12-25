@@ -256,6 +256,59 @@ function diffPre(diff) {
   return el("pre", { class: "diff" }, diff || "(no changes)");
 }
 
+// One agent in the plan preview: the files that change, and a count of the ones
+// that do not. An account has thousands of those, so they are asked for and
+// drawn only on request: as many again as are already shown, up to a limit.
+const UNCHANGED_PAGE = 100;
+const UNCHANGED_PAGE_MAX = 500;
+
+function planAgent(agent) {
+  const changes = (f) => f.changed || f.drift;
+  const files = (list, empty) => table(["File", "Action", "Drift", "Diff"], list.map((f) => [
+    f.path, f.action, f.drift ? "yes" : "no",
+    f.diff ? diffPre(f.diff) : (f.private ? "private (redacted)" : ""),
+  ]), empty);
+  const total = agent.unchanged || 0;
+  const blocks = [
+    el("h2", {}, `${agent.id} (${agent.status})`),
+    files((agent.files || []).filter(changes), total ? "No changes." : "No files in this plan."),
+  ];
+  if (!total) return blocks;
+  let shown = [];
+  const list = el("div", {});
+  const note = el("span", { class: "muted", role: "status", tabindex: "-1" }, countFiles(total));
+  const more = button("Show unchanged files", async () => {
+    const data = await api(`plan?unchanged=${shown.length + Math.min(shown.length || UNCHANGED_PAGE, UNCHANGED_PAGE_MAX)}`);
+    if (!data.ok) return toast(failMessage(data));
+    const now = data.result.agents.find((a) => a.id === agent.id) || {};
+    const before = shown;
+    shown = (now.files || []).filter((f) => !changes(f));
+    // Only the new rows are added, so the page does not move. When a file
+    // changed in between, the rows on screen are out of date: draw them all.
+    const body = list.querySelector("tbody");
+    if (body && shown.length > before.length && before.every((f, i) => f.path === shown[i].path)) {
+      body.append(...files(shown.slice(before.length)).querySelector("tbody").children);
+    } else {
+      list.replaceChildren(files(shown));
+    }
+    const partial = shown.length < now.unchanged;
+    note.replaceChildren(partial
+      ? `Showing the first ${shown.length.toLocaleString()} of ${countFiles(now.unchanged)}.`
+      : `Showing all ${countFiles(shown.length)}.`);
+    syncScrollRegions();
+    if (!partial) {
+      more.hidden = true;
+      note.focus({ preventScroll: true });
+    }
+  });
+  more.setAttribute("aria-label", `Show unchanged files for ${agent.id}`);
+  return [...blocks, list, el("div", { class: "actions table-more" }, note, more)];
+}
+
+function countFiles(n) {
+  return `${n.toLocaleString()} unchanged ${n === 1 ? "file" : "files"}`;
+}
+
 function failMessage(data) {
   return (data.diagnostics || [])
     .map((d) => (d.suggestion ? `${d.message} (${d.suggestion})` : d.message))
@@ -801,59 +854,6 @@ function machineIdentity(m, current) {
       el("span", { class: "board-name" }, m.name),
       current ? el("span", { class: "badge info" }, "this machine") : null),
     el("code", { class: "data muted" }, sub));
-}
-
-// One agent in the plan preview: the files that change, and a count of the ones
-// that do not. An account has thousands of those, so they are asked for and
-// drawn only on request: as many again as are already shown, up to a limit.
-const UNCHANGED_PAGE = 100;
-const UNCHANGED_PAGE_MAX = 500;
-
-function planAgent(agent) {
-  const changes = (f) => f.changed || f.drift;
-  const files = (list, empty) => table(["File", "Action", "Drift", "Diff"], list.map((f) => [
-    f.path, f.action, f.drift ? "yes" : "no",
-    f.diff ? diffPre(f.diff) : (f.private ? "private (redacted)" : ""),
-  ]), empty);
-  const total = agent.unchanged || 0;
-  const blocks = [
-    el("h2", {}, `${agent.id} (${agent.status})`),
-    files((agent.files || []).filter(changes), total ? "No changes." : "No files in this plan."),
-  ];
-  if (!total) return blocks;
-  let shown = [];
-  const list = el("div", {});
-  const note = el("span", { class: "muted", role: "status", tabindex: "-1" }, countFiles(total));
-  const more = button("Show unchanged files", async () => {
-    const data = await api(`plan?unchanged=${shown.length + Math.min(shown.length || UNCHANGED_PAGE, UNCHANGED_PAGE_MAX)}`);
-    if (!data.ok) return toast(failMessage(data));
-    const now = data.result.agents.find((a) => a.id === agent.id) || {};
-    const before = shown;
-    shown = (now.files || []).filter((f) => !changes(f));
-    // Only the new rows are added, so the page does not move. When a file
-    // changed in between, the rows on screen are out of date: draw them all.
-    const body = list.querySelector("tbody");
-    if (body && shown.length > before.length && before.every((f, i) => f.path === shown[i].path)) {
-      body.append(...files(shown.slice(before.length)).querySelector("tbody").children);
-    } else {
-      list.replaceChildren(files(shown));
-    }
-    const partial = shown.length < now.unchanged;
-    note.replaceChildren(partial
-      ? `Showing the first ${shown.length.toLocaleString()} of ${countFiles(now.unchanged)}.`
-      : `Showing all ${countFiles(shown.length)}.`);
-    syncScrollRegions();
-    if (!partial) {
-      more.hidden = true;
-      note.focus({ preventScroll: true });
-    }
-  });
-  more.setAttribute("aria-label", `Show unchanged files for ${agent.id}`);
-  return [...blocks, list, el("div", { class: "actions table-more" }, note, more)];
-}
-
-function countFiles(n) {
-  return `${n.toLocaleString()} unchanged ${n === 1 ? "file" : "files"}`;
 }
 
 const views = {

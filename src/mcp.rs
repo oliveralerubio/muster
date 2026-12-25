@@ -116,7 +116,7 @@ pub(crate) const TOOLS: &[Tool] = &[
     Tool {
         name: "plan",
         command: "plan",
-        hidden: &[],
+        hidden: &["unchanged"],
         forced: &[],
     },
     Tool {
