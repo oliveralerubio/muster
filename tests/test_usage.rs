@@ -690,3 +690,32 @@ fn codex_function_call_skill_reads_are_counted_without_arguments() {
     assert_eq!(result.result()["items"][1]["uses"], 1);
     assert_eq!(result.result()["items"][1]["agents"]["codex"]["uses"], 1);
 }
+
+/// Files share one read buffer: the rest of a file given up at bytes that are
+/// not UTF-8 must not be read as the start of the next one.
+#[test]
+fn lines_after_invalid_utf8_are_not_counted_in_the_next_file() {
+    let env = MusterEnv::new();
+    let event = "{\"type\":\"assistant\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Skill\",\"input\":{\"skill\":\"review\"}}]}}\n";
+    let meta = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+    let call = "{\"type\":\"event_msg\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"payload\":{\"type\":\"mcp_tool_call_end\",\"invocation\":{\"server\":\"docs\"}}}\n";
+    for (dir, rest) in [
+        (".claude/projects/p", event.to_owned()),
+        (".codex/sessions", format!("{meta}{call}")),
+    ] {
+        let dir = env.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.jsonl", "b.jsonl"] {
+            std::fs::write(dir.join(name), [b"\xff\n", rest.as_bytes()].concat()).unwrap();
+        }
+    }
+    let (output, result) = env.run_json(&["--format", "json", "usage"]);
+    assert!(output.status.success());
+    assert_eq!(result.result()["items"], serde_json::json!([]));
+    for source in [0, 1] {
+        assert_eq!(
+            result.result()["sources"][source]["skipped"]["unreadable"],
+            2
+        );
+    }
+}

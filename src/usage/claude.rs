@@ -14,11 +14,11 @@ struct ParsedToolUse {
     name: String,
 }
 
-struct ParsedClaudeLine {
-    kind: Option<String>,
-    cwd: Option<String>,
-    timestamp: Option<String>,
-    session_id: Option<String>,
+struct ParsedClaudeLine<'a> {
+    kind: Option<Cow<'a, str>>,
+    cwd: Option<Cow<'a, str>>,
+    timestamp: Option<Cow<'a, str>>,
+    session_id: Option<Cow<'a, str>>,
     tools: Vec<ParsedToolUse>,
 }
 
@@ -26,13 +26,13 @@ struct ParsedClaudeLine {
 /// Never buffers unknown fields or non-object JSON values into a `Content` tree
 /// (avoiding `#[serde(untagged)]` overhead), while still validating 100% of
 /// JSON syntax so `malformed` line counts match `serde_json::from_str::<Value>`.
-struct MaybeClaudeLine(Option<ParsedClaudeLine>);
+struct MaybeClaudeLine<'a>(Option<ParsedClaudeLine<'a>>);
 
-impl<'de> Deserialize<'de> for MaybeClaudeLine {
+impl<'de> Deserialize<'de> for MaybeClaudeLine<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct LineVisitor;
         impl<'de> Visitor<'de> for LineVisitor {
-            type Value = MaybeClaudeLine;
+            type Value = MaybeClaudeLine<'de>;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a JSON value")
             }
@@ -59,17 +59,17 @@ impl<'de> Deserialize<'de> for MaybeClaudeLine {
                 Ok(MaybeClaudeLine(None))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind: Option<String> = None;
-                let mut cwd: Option<String> = None;
-                let mut timestamp: Option<String> = None;
-                let mut session_id: Option<String> = None;
+                let mut kind: Option<Cow<'de, str>> = None;
+                let mut cwd: Option<Cow<'de, str>> = None;
+                let mut timestamp: Option<Cow<'de, str>> = None;
+                let mut session_id: Option<Cow<'de, str>> = None;
                 let mut tools: Vec<ParsedToolUse> = Vec::new();
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
-                        "type" => kind = map.next_value::<OptStr>()?.0,
-                        "cwd" => cwd = map.next_value::<OptStr>()?.0,
-                        "timestamp" => timestamp = map.next_value::<OptStr>()?.0,
-                        "sessionId" => session_id = map.next_value::<OptStr>()?.0,
+                        "type" => kind = map.next_value::<OptStr<'de>>()?.0,
+                        "cwd" => cwd = map.next_value::<OptStr<'de>>()?.0,
+                        "timestamp" => timestamp = map.next_value::<OptStr<'de>>()?.0,
+                        "sessionId" => session_id = map.next_value::<OptStr<'de>>()?.0,
                         "message" => {
                             // If `type` was already seen and isn't "assistant", skip the
                             // entire message payload with zero allocations.
@@ -94,50 +94,6 @@ impl<'de> Deserialize<'de> for MaybeClaudeLine {
             }
         }
         deserializer.deserialize_any(LineVisitor)
-    }
-}
-
-/// Accepts any JSON value, extracting `Some(String)` if it is a string, or `None` otherwise (zero DOM).
-struct OptStr(Option<String>);
-impl<'de> Deserialize<'de> for OptStr {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = OptStr;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("any")
-            }
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptStr(Some(v.to_owned())))
-            }
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(OptStr(Some(v)))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(OptStr(None))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptStr(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptStr(None))
-            }
-        }
-        deserializer.deserialize_any(V)
     }
 }
 
@@ -174,7 +130,7 @@ impl<'de> DeserializeSeed<'de> for MessageSeed<'_> {
                 Ok(())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     if key.as_ref() == "content" {
                         map.next_value_seed(ContentSeed(self.0))?;
                     } else {
@@ -263,20 +219,20 @@ impl<'de> DeserializeSeed<'de> for BlockSeed<'_> {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
                 let mut is_tool_use: Option<bool> = None;
-                let mut name: Option<String> = None;
-                let mut skill: Option<String> = None;
-                let mut subagent_type: Option<String> = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                let mut name: Option<Cow<'de, str>> = None;
+                let mut skill: Option<Cow<'de, str>> = None;
+                let mut subagent_type: Option<Cow<'de, str>> = None;
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
                         "type" => {
-                            let t = map.next_value::<OptStr>()?.0;
+                            let t = map.next_value::<OptStr<'de>>()?.0;
                             is_tool_use = Some(t.as_deref() == Some("tool_use"));
                         }
                         "name" => {
                             if is_tool_use == Some(false) {
                                 let _ = map.next_value::<IgnoredAny>()?;
                             } else {
-                                name = map.next_value::<OptStr>()?.0;
+                                name = map.next_value::<OptStr<'de>>()?.0;
                             }
                         }
                         "input" => {
@@ -298,9 +254,9 @@ impl<'de> DeserializeSeed<'de> for BlockSeed<'_> {
                 if is_tool_use == Some(true) {
                     let tool = name.as_deref().unwrap_or("");
                     let item = if tool == "Skill" {
-                        skill.map(|n| ("skill", n))
+                        skill.map(|n| ("skill", n.into_owned()))
                     } else if tool == "Agent" {
-                        subagent_type.map(|n| ("subagent", n))
+                        subagent_type.map(|n| ("subagent", n.into_owned()))
                     } else {
                         tool.strip_prefix("mcp__")
                             .and_then(|s| s.split_once("__"))
@@ -322,12 +278,12 @@ impl<'de> DeserializeSeed<'de> for BlockSeed<'_> {
     }
 }
 
-struct InputSeed<'a>(&'a mut Option<String>, &'a mut Option<String>);
-impl<'de> DeserializeSeed<'de> for InputSeed<'_> {
+struct InputSeed<'a, 'de>(&'a mut Option<Cow<'de, str>>, &'a mut Option<Cow<'de, str>>);
+impl<'de> DeserializeSeed<'de> for InputSeed<'_, 'de> {
     type Value = ();
     fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        struct V<'a>(&'a mut Option<String>, &'a mut Option<String>);
-        impl<'de> Visitor<'de> for V<'_> {
+        struct V<'a, 'de>(&'a mut Option<Cow<'de, str>>, &'a mut Option<Cow<'de, str>>);
+        impl<'de> Visitor<'de> for V<'_, 'de> {
             type Value = ();
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("any")
@@ -355,10 +311,10 @@ impl<'de> DeserializeSeed<'de> for InputSeed<'_> {
                 Ok(())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Key(key)) = map.next_key::<Key<'de>>()? {
                     match key.as_ref() {
-                        "skill" => *self.0 = map.next_value::<OptStr>()?.0,
-                        "subagent_type" => *self.1 = map.next_value::<OptStr>()?.0,
+                        "skill" => *self.0 = map.next_value::<OptStr<'de>>()?.0,
+                        "subagent_type" => *self.1 = map.next_value::<OptStr<'de>>()?.0,
                         _ => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
@@ -425,6 +381,7 @@ pub(super) fn scan(
         let mut local_sessions: BTreeSet<String> = BTreeSet::new();
         let mut new_cache_entries: Vec<(String, CachedFileSummary)> = Vec::new();
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        let mut reader = None;
         let mut session_hashes: HashMap<String, String> = HashMap::new();
 
         for path in chunk {
@@ -480,8 +437,7 @@ pub(super) fn scan(
             let mut file_session_max_ts: BTreeMap<String, i128> = BTreeMap::new();
             let mut file_events: Vec<CachedEvent> = Vec::new();
 
-            let mut reader =
-                BufReader::with_capacity(64 * 1024, file.take(options.max.saturating_add(1)));
+            let reader = reuse_reader(&mut reader, file.take(options.max.saturating_add(1)));
             loop {
                 buf.clear();
                 match reader.read_until(b'\n', &mut buf) {
@@ -531,28 +487,24 @@ pub(super) fn scan(
                 let Some(raw_session) = parsed.session_id.as_deref() else {
                     continue;
                 };
-                let session = if let Some(h) = session_hashes.get(raw_session) {
-                    h.clone()
-                } else {
+                if !session_hashes.contains_key(raw_session) {
                     let h = format!("{:x}", Sha256::digest(raw_session.as_bytes()));
-                    session_hashes.insert(raw_session.to_owned(), h.clone());
-                    h
-                };
+                    session_hashes.insert(raw_session.to_owned(), h);
+                }
+                let session = &session_hashes[raw_session];
 
                 let ts_ns = timestamp.unix_timestamp_nanos();
                 if options.project.is_none() {
-                    file_session_max_ts
-                        .entry(session.clone())
-                        .and_modify(|prev| {
-                            if ts_ns > *prev {
-                                *prev = ts_ns;
-                            }
-                        })
-                        .or_insert(ts_ns);
+                    match file_session_max_ts.get_mut(session) {
+                        Some(prev) => *prev = ts_ns.max(*prev),
+                        None => {
+                            file_session_max_ts.insert(session.clone(), ts_ns);
+                        }
+                    }
                 }
 
                 let in_window = timestamp >= options.cutoff;
-                if in_window {
+                if in_window && !local_sessions.contains(session) {
                     local_sessions.insert(session.clone());
                 }
 

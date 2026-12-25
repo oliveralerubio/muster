@@ -78,6 +78,11 @@ path = "tests/integration/main.rs"
 name = "test_effective_engine"
 path = "tests/test_effective_engine.rs"
 
+# Counts allocations with a global allocator of its own.
+[[test]]
+name = "test_usage_allocations"
+path = "tests/test_usage_allocations.rs"
+
 # Tests spend most of their time in dependencies (age, scrypt, git transport,
 # JSON/TOML parsing) run by hundreds of `muster` processes: optimize them once
 # (sccache keeps them) and keep only line tables for this crate's backtraces.
