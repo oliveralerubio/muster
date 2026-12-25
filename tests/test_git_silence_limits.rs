@@ -129,7 +129,8 @@ fn network_commands_and_only_those_get_an_http_limit() {
     machine.env.fake_exe(
         "git",
         &format!(
-            "echo \"$3 ${{GIT_HTTP_LOW_SPEED_LIMIT-unset}} ${{GIT_HTTP_LOW_SPEED_TIME-unset}}\" >> '{}'\n\
+            "kind=local; for a; do case $a in fetch | push) kind=$a; break ;; esac; done\n\
+             echo \"$kind ${{GIT_HTTP_LOW_SPEED_LIMIT-unset}} ${{GIT_HTTP_LOW_SPEED_TIME-unset}}\" >> '{}'\n\
              PATH='{}' exec git \"$@\"",
             log.display(),
             // The fake ssh stays reachable for git.
@@ -147,15 +148,14 @@ fn network_commands_and_only_those_get_an_http_limit() {
         env.push(("GIT_SSH_COMMAND", own.to_str().unwrap()));
         machine.sync(UNSET, &env);
         let text = std::fs::read_to_string(&log).unwrap();
-        let (network, local): (Vec<&str>, Vec<&str>) = text
-            .lines()
-            .partition(|l| l.starts_with("fetch ") || l.starts_with("push "));
+        let (network, local): (Vec<&str>, Vec<&str>) =
+            text.lines().partition(|l| !l.starts_with("local "));
         assert!(!local.is_empty() && !network.is_empty(), "{text}");
         if env.len() == 1 {
             assert!(local.iter().all(|l| l.ends_with(" unset unset")), "{text}");
         }
         let mut network: Vec<String> = network.into_iter().map(str::to_owned).collect();
-        // The first sync records what it applied and pushes again.
+        // How often a sync fetches or pushes is not what this is about.
         network.dedup();
         network
     };
