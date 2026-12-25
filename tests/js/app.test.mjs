@@ -252,6 +252,7 @@ const sandbox = {
     return true;
   },
   alert() {},
+  URLSearchParams,
   async fetch(path, options) {
     const body = options && options.body ? JSON.parse(options.body) : undefined;
     const call = { path: path.replace(/^\/api\//, ""), method: (options && options.method) || "GET", body };
@@ -536,6 +537,76 @@ async function testMcpFormUsesJsonArrayValues() {
   assert.equal(save.disabled, true, "unparsable JSON keeps Save disabled");
   assert.ok(need("mcp-error").textContent.includes("JSON array"), "the parse error is shown");
   assert.equal(need("mcp-diff").hidden, true, "a failed parse clears the old diff");
+  setResponder();
+}
+
+async function testFindContextDrawsTheFirstMatchesAndShowsMoreOnRequest() {
+  const TOTAL = 42669;
+  let total = TOTAL;
+  const match = (n) => ({ file: `/skills/${n}/SKILL.md`, line: n, layer: "native", agents: ["claude"], excerpt: `deploy ${n}` });
+  const answer = (call) => {
+    const params = new URLSearchParams(call.path.split("?")[1]);
+    const count = Math.min(Number(params.get("limit") || total), total);
+    return { ok: true, diagnostics: [], cli: "muster why deploy", result: { total, matches: Array.from({ length: count }, (_, i) => match(i + 1)) } };
+  };
+  setResponder(answer);
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const rows = () => view.querySelector("tbody").children;
+  const search = async (query) => {
+    await sandbox.show("why");
+    view.querySelector("input").value = query;
+    liveButton("Search").fire("click");
+    await flush();
+  };
+  const created = allElements.length;
+  await search("deploy");
+  assert.equal(rows().length, 100, "only the first matches are drawn");
+  assert.ok(allElements.length - created < 2000, `${allElements.length - created} elements created`);
+  assert.match(text(view), /Showing the first 100 of 42,669 matches\./, "the view says the list is partial");
+
+  const more = liveButton("Show more matches");
+  const firstRow = rows()[0];
+  // What is typed after the search does not change what "more" means.
+  view.querySelector("input").value = "other";
+  for (const shown of [200, 400, 800, 1300]) {
+    more.fire("click");
+    await flush();
+    assert.equal(rows().length, shown);
+  }
+  assert.equal(lastCall().path, "why?text=deploy&limit=1300");
+  assert.match(text(rows()[1299]), /deploy 1300/);
+  assert.equal(rows()[0], firstRow, "only the new rows are drawn");
+  assert.match(text(view), /Showing the first 1,300 of 42,669 matches\./);
+
+  // A failed request keeps the rows, so the click can be repeated.
+  setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "unreadable" }] }));
+  more.fire("click");
+  await flush();
+  assert.equal(rows().length, 1300);
+  assert.equal(more.hidden, false);
+
+  // When a file changed in between, every row is drawn again.
+  total = 1500;
+  setResponder((call) => {
+    const page = answer(call);
+    page.result.matches[0].excerpt = "deploy edited";
+    return page;
+  });
+  more.fire("click");
+  await flush();
+  assert.equal(rows().length, 1500);
+  assert.match(text(rows()[0]), /deploy edited/);
+  assert.equal(more.hidden, true, "nothing is left to ask for");
+  assert.match(text(view), /Showing all 1,500 matches\./);
+
+  total = 7;
+  setResponder(answer);
+  await search("rare");
+  assert.equal(rows().length, 7);
+  assert.doesNotMatch(text(view), /Showing/, "a complete list needs no note");
+  total = 0;
+  await search("absent");
+  assert.match(text(view), /No matches\./);
   setResponder();
 }
 
@@ -2058,6 +2129,7 @@ const tests = {
   testProfileSaveIsGatedOnPreview,
   testPlanPreviewDrawsChangesAndCountsTheRest,
   testMcpFormUsesJsonArrayValues,
+  testFindContextDrawsTheFirstMatchesAndShowsMoreOnRequest,
   testMcpPreviewIgnoresStaleResponse,
   testMcpEditClearsPreviewAndGuardsSave,
   testApiDistinguishes401From403AndPreservesSession,

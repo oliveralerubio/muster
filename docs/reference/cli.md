@@ -1511,3 +1511,4 @@ Changes state: no.
 | `--project` | `string` | no | Apply the project layer in DIR/.muster/muster.toml to DIR's project files |
 | `--agent` | `string` | no | Limit to one agent |
 | `--regex` | `bool` | no | Interpret text as a regular expression |
+| `--limit` | `int` | no | Return only the first matches, and add `total` with how many there are (default: every match) |
