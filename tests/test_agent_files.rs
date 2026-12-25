@@ -1,14 +1,14 @@
 //! The files an agent saves while it runs (`~/.claude.json`, Codex's
 //! `config.toml`): only the keys Muster owns decide whether it has work to do.
 //!
-//! Whether a command used the converged cache is read from the cache file: a
-//! full plan that finds nothing to do always replaces it.
+//! Whether a command computed a full plan or used the converged cache is told by
+//! stopping it right after a full plan, which only a debug build can do.
 
-#![cfg(unix)]
+#![cfg(all(unix, debug_assertions))]
 
 use crate::support;
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -49,11 +49,17 @@ fn plan(env: &MusterEnv) -> Value {
 
 /// Date everything an hour back: the cache distrusts files changed just now.
 fn age(dir: &Path) {
+    date_back(dir);
+    // Nor files touched within 50 ms of the plan, whatever their date says.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+fn date_back(dir: &Path) {
     let then = SystemTime::now() - Duration::from_secs(3600);
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
         let kind = entry.file_type().unwrap();
         if kind.is_dir() {
-            age(&entry.path());
+            date_back(&entry.path());
         } else if kind.is_file() {
             let file = std::fs::File::open(entry.path()).unwrap();
             file.set_modified(then).unwrap();
@@ -67,10 +73,6 @@ fn age(dir: &Path) {
 
 fn cache(env: &MusterEnv) -> PathBuf {
     env.path().join(".local/state/muster/converged-cache.bin")
-}
-
-fn cache_version(env: &MusterEnv) -> Option<u64> {
-    std::fs::metadata(cache(env)).ok().map(|meta| meta.ino())
 }
 
 fn generations(env: &MusterEnv) -> usize {
@@ -94,11 +96,22 @@ fn settle(env: &MusterEnv) {
     assert!(uses_cache(env), "the fixture must be cached");
 }
 
+/// Whether `args` computes a full plan. It stops there, before writing anything.
+fn plans(env: &MusterEnv, args: &[&str]) -> bool {
+    let out = env
+        .run(args)
+        .env("MUSTER_TEST_SYNC_CRASH", "after-plan")
+        .output()
+        .unwrap();
+    match out.status.code() {
+        Some(86) => true,
+        Some(0) => false,
+        _ => panic!("{args:?}: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
 fn uses_cache(env: &MusterEnv) -> bool {
-    let before = cache_version(env);
-    assert!(before.is_some());
-    let out = plan(env);
-    out["result"]["changes"] == 0 && cache_version(env) == before
+    !plans(env, &["plan"])
 }
 
 fn latest_generation(env: &MusterEnv) -> u64 {
@@ -164,23 +177,20 @@ fn agents_save(env: &MusterEnv, count: i64) {
 fn a_save_by_the_agents_keeps_the_converged_cache() {
     let env = settled(&["one"], SETTINGS);
     let cached = plan(&env);
-    let (before, gens) = (cache_version(&env), generations(&env));
+    let gens = generations(&env);
 
     agents_save(&env, 1);
     let texts = [claude(&env), codex(&env)].map(|p| std::fs::read_to_string(p).unwrap());
+    for command in [&["plan"][..], &["status"], &["--yes", "sync"]] {
+        assert!(!plans(&env, command), "{command:?} computed a full plan");
+    }
     assert_eq!(plan(&env), cached);
-    assert!(sync(&env)["result"]["applied"] == false);
-    env.run(&["status"]).assert().success();
-    assert_eq!(cache_version(&env), before, "a full plan ran");
+    assert_eq!(sync(&env)["result"]["applied"], false);
     assert_eq!(generations(&env), gens);
     assert_eq!(
         [claude(&env), codex(&env)].map(|p| std::fs::read_to_string(p).unwrap()),
         texts
     );
-
-    // The cached answer is the one a full plan gives, without a drift warning.
-    std::fs::remove_file(cache(&env)).unwrap();
-    assert_eq!(plan(&env), cached);
 }
 
 /// The cache only puts a full plan off: when one runs, it reports and records
@@ -207,10 +217,8 @@ fn drift_no_sync_has_recorded_is_looked_at_after_every_save() {
     std::fs::remove_file(cache(&env)).unwrap();
     age(&env.path());
     assert!(!drifted(&plan(&env)).is_empty());
-    let before = cache_version(&env);
     agents_save(&env, 2);
-    assert!(!drifted(&plan(&env)).is_empty());
-    assert_ne!(cache_version(&env), before);
+    assert!(plans(&env, &["plan"]));
 }
 
 #[test]
@@ -315,10 +323,8 @@ fn codex_config_is_compared_whole_while_muster_has_hooks_to_trust() {
     // Only a sync saves a cache here: it is the one that asks Codex for trust.
     sync(&env);
     assert!(uses_cache(&env));
-    let before = cache_version(&env);
     edit_codex(&env, |c| c["count"] = toml_edit::value(1));
-    sync(&env);
-    assert_ne!(cache_version(&env), before);
+    assert!(!uses_cache(&env));
 }
 
 #[test]

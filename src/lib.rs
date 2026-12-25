@@ -41,6 +41,8 @@ pub mod fleet_state;
 pub mod git;
 pub mod hash;
 #[cfg(feature = "native")]
+pub(crate) mod http_listener;
+#[cfg(feature = "native")]
 pub mod hub;
 pub mod identity;
 pub mod importers;

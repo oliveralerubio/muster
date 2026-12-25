@@ -792,9 +792,10 @@ fn skill_view(
     })
 }
 
-/// Skill directories present in the skills source (non-hidden directories).
-fn disk_skills(dir: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>, MusterError> {
-    let mut out = BTreeMap::new();
+/// Names of the skill directories present in the skills source (non-hidden
+/// directories). Opens none of their files.
+fn disk_skill_names(dir: &Path) -> Result<BTreeSet<String>, MusterError> {
+    let mut out = BTreeSet::new();
     let entries = match crate::platform::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -810,9 +811,25 @@ fn disk_skills(dir: &Path) -> Result<BTreeMap<String, BTreeMap<String, String>>,
         {
             continue;
         }
-        out.insert(name, read_skill_files(&entry.path())?);
+        out.insert(name);
     }
     Ok(out)
+}
+
+/// The `SKILL.md` entry of [`read_skill_files`], without reading the rest of
+/// the skill: only a regular file counts, not a symlink.
+fn read_skill_md(skill_dir: &Path) -> Result<BTreeMap<String, String>, MusterError> {
+    let path = skill_dir.join("SKILL.md");
+    match crate::platform::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            let text =
+                crate::platform::fs::read_to_string(&path).map_err(|e| io_error(&path, e))?;
+            Ok(BTreeMap::from([("SKILL.md".to_string(), text)]))
+        }
+        Ok(_) => Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(io_error(&path, e)),
+    }
 }
 
 fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
@@ -827,7 +844,17 @@ pub fn listing(ctx: &mut Context) -> Result<Value, MusterError> {
     let (dir, source) = skills_dir(ctx, &manifest)?;
     let lock = SkillsLock::load(&ctx.config_dir)?;
     let cache = StatusCache::load(&ctx.state_dir);
-    let disk = disk_skills(&dir)?;
+    // Only a pinned skill needs all its files, to compare its content hash.
+    let mut disk = BTreeMap::new();
+    for name in disk_skill_names(&dir)? {
+        let path = dir.join(&name);
+        let files = if lock.get(&name).is_some() {
+            read_skill_files(&path)?
+        } else {
+            read_skill_md(&path)?
+        };
+        disk.insert(name, files);
+    }
     let layers = crate::engine::layer::global_layers(
         &ctx.config_dir,
         &manifest,
@@ -1389,11 +1416,10 @@ pub(crate) fn onboarding_skill_stats(
     let dir = relative(source, "agents.skills.source")
         .map(|rel| config_dir.join(rel))
         .unwrap_or_else(|_| config_dir.join(DEFAULT_SOURCE));
-    let disk = disk_skills(&dir).unwrap_or_default();
     let lock = SkillsLock::load(config_dir).unwrap_or_default();
-    let names: BTreeSet<String> = disk
-        .keys()
-        .cloned()
+    let names: BTreeSet<String> = disk_skill_names(&dir)
+        .unwrap_or_default()
+        .into_iter()
         .chain(lock.skills.into_iter().map(|e| e.name))
         .collect();
     let has_managed = !names.is_empty();
@@ -1787,8 +1813,8 @@ fn import_from(
     );
     let merged = crate::engine::layer::merge(&layers);
     let managed: BTreeSet<String> = if all {
-        disk_skills(&dir)?
-            .into_keys()
+        disk_skill_names(&dir)?
+            .into_iter()
             .chain(lock.skills.iter().map(|e| e.name.clone()))
             .collect()
     } else {
@@ -1893,8 +1919,12 @@ fn import_from(
     let mut checkouts: Vec<Checkout> = Vec::new();
     if !plans.is_empty() {
         let fetcher = GitFetcher::from_env()?;
+        let remotes = plans.iter().map(|p| p.remote.clone()).collect();
+        let origins: Vec<&str> = plans.iter().map(|p| p.remote.name.as_str()).collect();
+        let mut sources = lifecycle::Sources::from_remotes(remotes, &fetcher);
+        sources.prefetch_parallel(&origins, &fetcher);
         for plan in &plans {
-            let checkout = fetcher.fetch(&plan.remote).map_err(|e| {
+            let (_, checkout) = sources.checkout(&plan.remote.name).map_err(|e| {
                 MusterError::Operational(format!(
                     "cannot fetch upstream {} for skill(s) {}: {e}; nothing was imported \
                      (the on-disk copy is not used as a fallback)",

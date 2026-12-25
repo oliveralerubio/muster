@@ -65,6 +65,8 @@ assert_cmd = "2.0"
 insta = "1.49.0"
 predicates = "3.1"
 proptest = "1.5"
+# A terminal for `secret approve`, which refuses to run without one.
+rustix = { version = "1.1", features = ["fs", "pty"] }
 tempfile = "3.10"
 
 [[test]]
@@ -75,6 +77,11 @@ path = "tests/integration/main.rs"
 [[test]]
 name = "test_effective_engine"
 path = "tests/test_effective_engine.rs"
+
+# Counts allocations with a global allocator of its own.
+[[test]]
+name = "test_usage_allocations"
+path = "tests/test_usage_allocations.rs"
 
 # Tests spend most of their time in dependencies (age, scrypt, git transport,
 # JSON/TOML parsing) run by hundreds of `muster` processes: optimize them once

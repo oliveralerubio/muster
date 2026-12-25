@@ -6,7 +6,6 @@
 use crate::platform::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -326,23 +325,28 @@ impl AuditSink for LocalAudit {
     }
 }
 
-/// Values from the configured secret providers (the vault first of all).
+/// Values from the configured secret providers (the vault first of all), read
+/// again on every call so a rotated or removed secret is never served from
+/// memory, however long this is kept.
 pub struct ProviderCredentials {
-    providers: Mutex<Providers>,
+    config_dir: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl ProviderCredentials {
     pub fn new(config_dir: &Path, state_dir: &Path) -> Self {
         Self {
-            providers: Mutex::new(Providers::new(config_dir, state_dir)),
+            config_dir: config_dir.to_owned(),
+            state_dir: state_dir.to_owned(),
         }
     }
 }
 
 impl CredentialResolver for ProviderCredentials {
     fn resolve(&self, reference: &SecretRef) -> Result<Option<SecretValue>, MusterError> {
-        let mut providers = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-        providers.resolve_ref(reference).map(Some)
+        Providers::new(&self.config_dir, &self.state_dir)
+            .resolve_ref(reference)
+            .map(Some)
     }
 }
 
@@ -370,5 +374,29 @@ mod tests {
         assert_eq!(store.status("claude-web").unwrap(), IdentityStatus::Revoked);
         assert_eq!(store.status("claude").unwrap(), IdentityStatus::Active);
         assert_eq!(store.status("nobody").unwrap(), IdentityStatus::Unknown);
+    }
+
+    /// A server may keep the resolver for as long as it runs.
+    #[test]
+    fn credentials_are_read_again_on_every_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::identity::Identity::generate();
+        id.save(dir.path()).unwrap();
+        let mut vault = crate::vault::Vault::open(dir.path()).unwrap();
+        let secret = |text: &str| SecretValue::new(text.into());
+        vault
+            .add("app", "a", secret("old"), &[id.recipient()], &id)
+            .unwrap();
+        vault
+            .add("app", "b", secret("other"), &[id.recipient()], &id)
+            .unwrap();
+        let credentials = ProviderCredentials::new(dir.path(), dir.path());
+        let reference = SecretRef::parse("native://app/a").unwrap();
+        let resolve = || credentials.resolve(&reference).map(Option::unwrap);
+        assert_eq!(resolve().unwrap().expose(), "old");
+        vault.rotate("app", "a", secret("new"), &id).unwrap();
+        assert_eq!(resolve().unwrap().expose(), "new");
+        vault.remove("app", "a", &id).unwrap();
+        assert_eq!(resolve().unwrap_err().code(), "secret_not_found");
     }
 }
