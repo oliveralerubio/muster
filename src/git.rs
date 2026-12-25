@@ -746,18 +746,15 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
         crate::platform::fs::create_dir_all(parent)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", parent.display())))?;
         let dest_text = dest.to_string_lossy();
-        if git_ref.is_some_and(is_commit_id) {
-            check(parent, &["init", "--quiet", "--", &dest_text])?;
-        } else {
+        if git_ref.is_none() {
             let mut args = SOURCE_TRANSPORT.to_vec();
-            args.extend(["clone", "--quiet", "--depth", "1"]);
-            if let Some(r) = git_ref {
-                args.extend(["--branch", r]);
-            }
-            args.extend(["--", url, &dest_text]);
+            args.extend(["clone", "--quiet", "--depth", "1", "--", url, &dest_text]);
             check_network(parent, &args)?;
             return head_commit(dest);
         }
+        // `clone --branch` takes only the short name of a branch or tag. The
+        // fetch below takes any ref, and is what every later update runs.
+        check(parent, &["init", "--quiet", "--", &dest_text])?;
     }
     // Unlike `remote set-url`, this also works in a new repository.
     let key = format!("remote.{REMOTE}.url");
@@ -768,11 +765,6 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
     check_network(dest, &args)?;
     check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
     head_commit(dest)
-}
-
-/// Whether `git_ref` is a full commit id (SHA-1 or SHA-256).
-fn is_commit_id(git_ref: &str) -> bool {
-    matches!(git_ref.len(), 40 | 64) && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The commit `HEAD` points at.

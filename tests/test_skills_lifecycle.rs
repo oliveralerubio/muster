@@ -1464,15 +1464,30 @@ fn a_late_fetch_of_one_ref_leaves_the_files_of_another_alone() {
 }
 
 #[test]
-fn a_commit_id_is_a_valid_ref_for_a_new_checkout() {
+fn any_kind_of_ref_works_for_a_new_checkout_and_for_an_update() {
     let up = two_versions_upstream();
-    let first = git(up.path(), &["rev-parse", "v1"]);
+    let commit = |rev: &str| git(up.path(), &["rev-parse", rev]);
+    let first = commit("v1");
     let cache = tempfile::TempDir::new().unwrap();
-    let dest = cache.path().join("checkout");
-    for _ in 0..2 {
-        let commit = muster::git::shallow_fetch(&up.url(), Some(&first), &dest).unwrap();
-        assert_eq!(commit, first);
-        assert_eq!(read(&dest.join("skills/pdf/SKILL.md")), PDF_V1);
+    for (i, (git_ref, text)) in [
+        (Some(first.as_str()), PDF_V1),
+        (Some("v1"), PDF_V1),
+        (Some("heads/v1"), PDF_V1),
+        (Some("refs/heads/v1"), PDF_V1),
+        (Some("v2"), PDF_V2),
+        (Some("refs/tags/v2"), PDF_V2),
+        (Some("HEAD"), PDF_V2),
+        (None, PDF_V2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dest = cache.path().join(i.to_string());
+        for _ in 0..2 {
+            let got = muster::git::shallow_fetch(&up.url(), git_ref, &dest).unwrap();
+            assert_eq!(got, commit(git_ref.unwrap_or("HEAD")), "{git_ref:?}");
+            assert_eq!(read(&dest.join("skills/pdf/SKILL.md")), text, "{git_ref:?}");
+        }
     }
 }
 
