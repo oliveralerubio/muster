@@ -329,6 +329,12 @@ pub struct Adapter {
     render: Option<RenderFn>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes of current files handed to the renderers on this thread.
+    pub(crate) static RENDERED_AGAINST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Adapter {
     pub fn available(&self) -> bool {
         self.render.is_some()
@@ -446,6 +452,9 @@ impl Adapter {
         project: bool,
         overlay: Option<&str>,
     ) -> Result<RenderPlan, MusterError> {
+        #[cfg(test)]
+        RENDERED_AGAINST
+            .set(RENDERED_AGAINST.get() + current.values().map(String::len).sum::<usize>());
         let layout = definitions::layout(self);
         let logical;
         let current = match &layout {

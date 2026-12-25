@@ -18,6 +18,7 @@
 //! the registry, the MCP tool and the web panel) only parses parameters,
 //! calls [`compute`] and serializes the result.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -449,7 +450,7 @@ fn scope(
         layers,
         &selected,
         project,
-        &roots,
+        &mcp_files(&selected, project, &roots),
         &empty,
         register_builtin_mcp,
     )?;
@@ -618,7 +619,7 @@ fn mcp(
     layers: &[layer::Layer],
     selected: &[&'static Adapter],
     project: Option<&Path>,
-    roots: &Roots,
+    files: &McpFiles,
     empty: &Empty,
     register_builtin_mcp: bool,
 ) -> Result<Vec<McpItem>, MusterError> {
@@ -649,21 +650,6 @@ fn mcp(
     });
     let scoped = project.is_some();
     let baseline_desired = empty.desired(inputs.config_dir, None);
-    let raw_adapter_files: HashMap<&'static str, Vec<(&'static str, String)>> = selected
-        .iter()
-        .map(|&adapter| {
-            let files = adapter
-                .files
-                .iter()
-                .filter_map(|file| {
-                    crate::platform::fs::read_to_string(locate_file(roots, file, project))
-                        .ok()
-                        .map(|content| (file.path, content))
-                })
-                .collect();
-            (adapter.id, files)
-        })
-        .collect();
     let mut baseline_empty_by_adapter: HashMap<&'static str, adapters::RenderPlan> =
         HashMap::with_capacity(selected.len());
     for &adapter in selected {
@@ -707,11 +693,11 @@ fn mcp(
             let mcp = BTreeMap::from([(name.clone(), server)]);
             let desired = empty.desired_with_mcp(&config_dir, &mcp);
             let mut current = Current::new();
-            if let Some(files) = raw_adapter_files.get(adapter.id) {
+            if let Some(files) = files.get(adapter.id) {
                 for (path, content) in files {
                     current.insert(
                         path,
-                        scrub_mcp_secrets(content, name, &env_secrets, &header_secrets),
+                        scrub_mcp_secrets(&content.of(name), name, &env_secrets, &header_secrets),
                     );
                 }
             }
@@ -785,6 +771,124 @@ fn mcp(
         });
     }
     Ok(items)
+}
+
+/// Tables that hold MCP servers in the native JSON configs.
+const MCP_ROOTS: [&str; 3] = ["mcpServers", "mcp", "mcp_servers"];
+
+/// A native config file as [`mcp`] compares it. Rendering one server only
+/// touches that server's entry, so what the rest of the file says (every
+/// project Claude Code ever opened, the other servers) cancels out of the
+/// comparison. The file is parsed once and each server gets its own entry.
+enum McpFile {
+    /// The text as it is: YAML, a moved layout, or a file whose errors or
+    /// shape the renderer must see.
+    Whole(String),
+    /// The [`MCP_ROOTS`] of a JSON object.
+    Json(Map<String, Value>),
+    /// The `[mcp_servers.<name>]` tables of a TOML document.
+    Toml(toml_edit::Table),
+}
+
+/// Files of each adapter, by adapter id and logical path.
+type McpFiles = HashMap<&'static str, Vec<(&'static str, McpFile)>>;
+
+/// The files on disk that can hold MCP servers, or that the renderer parses
+/// beside them.
+fn mcp_files(selected: &[&'static Adapter], project: Option<&Path>, roots: &Roots) -> McpFiles {
+    selected
+        .iter()
+        .map(|&adapter| {
+            // A moved native layout is translated from the whole file.
+            let moved = adapters::definitions::layout(adapter).is_some();
+            let files = adapter
+                .files
+                .iter()
+                .filter(|file| moved || file.format != adapters::FileFormat::Markdown)
+                .filter_map(|file| {
+                    let path = locate_file(roots, file, project);
+                    let text = crate::platform::fs::read_to_string(path).ok()?;
+                    let content = if moved {
+                        McpFile::Whole(text)
+                    } else {
+                        McpFile::parse(file.format, text)
+                    };
+                    Some((file.path, content))
+                })
+                .collect();
+            (adapter.id, files)
+        })
+        .collect()
+}
+
+impl McpFile {
+    fn parse(format: adapters::FileFormat, text: String) -> Self {
+        let parsed = match format {
+            adapters::FileFormat::Json => match serde_json::from_str(&text) {
+                Ok(Value::Object(mut object)) => {
+                    object.retain(|key, _| MCP_ROOTS.contains(&key.as_str()));
+                    Some(Self::Json(object))
+                }
+                _ => None,
+            },
+            adapters::FileFormat::Toml => toml_servers(&text).map(Self::Toml),
+            _ => None,
+        };
+        parsed.unwrap_or(Self::Whole(text))
+    }
+
+    /// The file with no MCP server but `name`.
+    fn of(&self, name: &str) -> Cow<'_, str> {
+        match self {
+            Self::Whole(text) => Cow::Borrowed(text),
+            Self::Json(roots) => {
+                let mut object = Map::new();
+                for (root, servers) in roots {
+                    let entry = match servers {
+                        Value::Object(servers) => Value::Object(
+                            servers
+                                .get(name)
+                                .map(|entry| (name.to_owned(), entry.clone()))
+                                .into_iter()
+                                .collect(),
+                        ),
+                        other => other.clone(),
+                    };
+                    object.insert(root.clone(), entry);
+                }
+                Cow::Owned(Value::Object(object).to_string())
+            }
+            Self::Toml(servers) => {
+                let mut doc = toml_edit::DocumentMut::new();
+                if let Some(entry) = servers.get(name) {
+                    let mut table = toml_edit::Table::new();
+                    table.set_implicit(true);
+                    table.insert(name, entry.clone());
+                    doc.insert("mcp_servers", toml_edit::Item::Table(table));
+                }
+                Cow::Owned(doc.to_string())
+            }
+        }
+    }
+}
+
+/// The MCP servers of a TOML config, when each is a `[mcp_servers.<name>]`
+/// table: replacing one then leaves the rest of the document valid. Inline
+/// and dotted tables have no such guarantee.
+fn toml_servers(text: &str) -> Option<toml_edit::Table> {
+    fn plain(item: &toml_edit::Item) -> Option<&toml_edit::Table> {
+        item.as_table().filter(|table| !table.is_dotted())
+    }
+    let mut doc: toml_edit::DocumentMut = text.parse().ok()?;
+    // [`same_config`] reads any other document as drift.
+    toml::from_str::<toml::Value>(text).ok()?;
+    let Some(servers) = doc.remove("mcp_servers") else {
+        return Some(toml_edit::Table::new());
+    };
+    plain(&servers)?;
+    let servers = servers.into_table().ok()?;
+    let all_plain = servers.iter().all(|(_, entry)| plain(entry).is_some());
+    all_plain.then_some(servers)
 }
 
 /// Subagents of the layer that declares `[agents.subagents]`: parsed from
@@ -1371,7 +1475,7 @@ fn scrub_mcp_secrets(content: &str, name: &str, env: &[String], headers: &[Strin
 /// dropping fields left empty so an env map this view cannot resolve never
 /// differs from an absent one.
 fn scrub_json_entry(value: &mut Value, name: &str, env: &[String], headers: &[String]) {
-    for root in ["mcpServers", "mcp", "mcp_servers"] {
+    for root in MCP_ROOTS {
         let Some(entry) = value
             .get_mut(root)
             .and_then(|root| root.get_mut(name))
@@ -1490,5 +1594,314 @@ fn yaml_value(yaml: yaml_rust2::Yaml) -> Value {
                 .collect(),
         ),
         _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::FileFormat;
+
+    const SERVERS: &str = r#"
+        version = 1
+        [mcp.plain]
+        command = "tool"
+        [mcp.args]
+        command = "npx"
+        args = ["-y", "pkg"]
+        [mcp.env]
+        command = "tool"
+        env = { MODE = "x" }
+        [mcp.secret]
+        command = "tool"
+        env = { MODE = "x", TOKEN = "native://app/token" }
+        [mcp.only-secret]
+        command = "tool"
+        env = { TOKEN = "native://app/token" }
+        [mcp.runtime]
+        command = "tool"
+        args = ["serve"]
+        env = { MODE = "x", TOKEN = "native://app/token" }
+        runtime_secrets = true
+        [mcp.remote]
+        url = "https://example.invalid/mcp"
+        [mcp.header]
+        url = "https://example.invalid/mcp"
+        headers = { Accept = "x", Authorization = "Bearer ${native://app/token}", Key = "native://app/token" }
+        [mcp.timeouts]
+        command = "tool"
+        startup_timeout_sec = 5
+        tool_timeout_sec = 7
+        [mcp."dotted.name"]
+        command = "tool"
+        [mcp.off]
+        command = "tool"
+    "#;
+
+    /// `mcp` for one adapter, or for all of `ids`, against `files`.
+    fn view(manifest: &str, ids: &[&str], scoped: bool, files: &McpFiles) -> String {
+        let dir = Path::new("/config");
+        let manifest = Manifest::parse(manifest, "muster.toml").unwrap();
+        let layers = [layer::Layer::from_manifest("team", "team", dir, &manifest)];
+        let selected: Vec<_> = ids.iter().map(|id| adapters::find(id).unwrap()).collect();
+        let result = mcp(
+            &Inputs {
+                config_dir: dir,
+                state_dir: dir,
+                agent: None,
+                project: None,
+                skill_listing: &Value::Null,
+            },
+            &layer::merge(&layers),
+            &layers,
+            &selected,
+            scoped.then_some(Path::new("/project")),
+            files,
+            &Empty::new(),
+            true,
+        );
+        format!("{result:?}")
+    }
+
+    /// Small deterministic generator, so a failing case can be replayed.
+    struct Pick(u64);
+
+    impl Pick {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+
+        fn of<T: Clone>(&mut self, options: &[T]) -> T {
+            options[self.below(options.len())].clone()
+        }
+    }
+
+    /// What Muster writes for every server of [`SERVERS`], secrets resolved.
+    fn synced(adapter: &'static Adapter) -> (&'static adapters::ManagedFile, String) {
+        let manifest = Manifest::parse(SERVERS, "muster.toml").unwrap();
+        let mut empty = Empty::new();
+        empty.secrets.insert(
+            "native://app/token".to_owned(),
+            SecretValue::new("resolved-value".to_owned()),
+        );
+        let desired = empty.desired_with_mcp(Path::new("/config"), &manifest.mcp);
+        let plan = adapter.render(&desired, &Current::new()).unwrap();
+        let file = plan
+            .files
+            .into_iter()
+            .find(|file| file.contents.contains("only-secret"))
+            .unwrap();
+        (file.file, file.contents)
+    }
+
+    fn edited_json(text: &str, pick: &mut Pick) -> String {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        let root = if value.get("mcp").is_some() {
+            "mcp"
+        } else {
+            "mcpServers"
+        };
+        let odd = [json!(null), json!(5), json!("x"), json!([]), json!({})];
+        let servers = value[root].as_object_mut().unwrap();
+        for name in servers.keys().cloned().collect::<Vec<_>>() {
+            let entry = &mut servers[&name];
+            match pick.below(12) {
+                0 => {
+                    servers.shift_remove(&name);
+                }
+                1 => entry["command"] = json!("other"),
+                2 => entry["extra"] = json!(1.5),
+                3 => *entry = pick.of(&odd),
+                4 => {
+                    // Same fields in another order.
+                    let fields = entry.as_object().unwrap().clone();
+                    *entry = Value::Object(fields.into_iter().rev().collect());
+                }
+                5 => entry["env"] = pick.of(&odd),
+                6 => entry["headers"] = json!({"Authorization": "changed"}),
+                _ => {}
+            }
+        }
+        if pick.below(2) == 0 {
+            servers.insert("by-hand".into(), json!({"command": "mine", "n": 1e300}));
+        }
+        if pick.below(8) == 0 {
+            value[root] = pick.of(&odd);
+        }
+        if pick.below(8) == 0 {
+            value.as_object_mut().unwrap().shift_remove(root);
+        }
+        if pick.below(2) == 0 {
+            value["projects"] = json!({"/work/a": {"mcpServers": {"plain": {"command": "p"}}}});
+        }
+        if pick.below(3) == 0 {
+            // Another agent's spelling of the table, which this one ignores.
+            value["mcp_servers"] = json!({"secret": {"env": {"TOKEN": "t"}}});
+        }
+        let text = if pick.below(2) == 0 {
+            value.to_string()
+        } else {
+            serde_json::to_string_pretty(&value).unwrap()
+        };
+        match pick.below(14) {
+            0 => format!("// a comment\n{text}"),
+            1 => text[..text.len() / 2].to_owned(),
+            2 => format!("[{text}]"),
+            3 => format!("\u{feff}{text}"),
+            4 => pick.of(&["", "  \n", "{}", "null", "not json", "a: b"]).into(),
+            // A repeated root and a repeated server: the last one wins.
+            5 => format!(
+                "{},\"{root}\":{{\"plain\":{{\"command\":\"a\"}},\"plain\":{{\"command\":\"tool\"}}}}}}",
+                text.trim_end().strip_suffix('}').unwrap().trim_end(),
+            ),
+            _ => text,
+        }
+    }
+
+    fn edited_toml(text: &str, pick: &mut Pick) -> String {
+        let mut text = text.to_owned();
+        for (from, to) in [
+            ("command = \"npx\"", "command = \"other\""),
+            ("command = \"npx\"", "command = \"npx\" # note"),
+            ("[mcp_servers.plain]", "# note\n[ mcp_servers . \"plain\" ]"),
+            ("[mcp_servers.plain]", "[mcp_servers.by-hand]\ncommand = \"mine\"\n[mcp_servers.plain]\nextra = nan"),
+            ("[mcp_servers.plain]", "[mcp_servers.plain]\nsince = 2026-01-01\n[mcp_servers.plain.tools.a]\nx = 1\n[[mcp_servers.plain.list]]\ny = 1\n[mcp_servers.renamed]"),
+            ("[mcp_servers.args]", "[mcp_servers.plain]"),
+            ("[mcp_servers.env]", "[[mcp_servers.env]]"),
+            ("[mcp_servers.env]", "[mcp_servers.gone]"),
+            ("env = { MODE = \"x\", TOKEN = \"resolved-value\" }", "env.TOKEN = \"other\"\nenv.MODE = \"x\""),
+            ("env = { TOKEN = \"resolved-value\" }", "[mcp_servers.only-secret.env]\nTOKEN = \"other\""),
+            ("[mcp_servers.off]", "[mcp_servers.off]\n[mcp_servers.off.env]\nTOKEN = \"t\"\n[profiles.x]"),
+        ] {
+            if pick.below(5) == 0 {
+                text = text.replacen(from, to, 1);
+            }
+        }
+        let head = pick.of(&[
+            "",
+            "",
+            "",
+            "",
+            "model = \"m\" # mine\n",
+            "[projects.\"/work/a\"]\ntrust = 1979-05-27T07:32:00Z\n[[rules]]\na = 1\n[rules.sub]\nb = 2\n",
+            "[mcp_servers]\n",
+            "[mcp_servers]\nlimit = 1\n",
+            "[mcp_servers]\ntool.command = \"dotted\"\n",
+            "[mcp_servers]\ntool = { command = \"inline\" }\n",
+            "mcp_servers.tool.command = \"dotted\"\n",
+        ]);
+        match pick.below(14) {
+            0 => text[..text.len() / 2].to_owned(),
+            1 => pick
+                .of(&[
+                    "",
+                    "\n",
+                    "# only a comment\n",
+                    "{}",
+                    "mcp_servers = 5\n",
+                    "mcp_servers = { plain = { command = \"tool\" } }\n",
+                    "[[mcp_servers]]\nplain = 1\n",
+                    "a = 1\na = 2\n",
+                ])
+                .into(),
+            2 => format!("{head}{text}\n[tail]\nx = [1, 2.5, inf]\n# end"),
+            _ => format!("{head}{text}"),
+        }
+    }
+
+    /// Comparing one entry of a file parsed once must give what comparing the
+    /// whole file gives, errors included.
+    #[test]
+    fn servers_compare_the_same_against_their_entry_and_the_whole_file() {
+        let manifest = format!("{SERVERS}\n[agents]\n[agents.toggles]\ndisable = [\"mcp:off\"]\n");
+        let mut seen = BTreeSet::new();
+        let mut split = 0;
+        for id in [
+            "claude",
+            "codex",
+            "opencode",
+            "antigravity",
+            "pi",
+            "cursor",
+            "copilot",
+        ] {
+            let adapter = adapters::find(id).unwrap();
+            let (file, text) = synced(adapter);
+            for seed in 0..250 {
+                let mut pick = Pick(seed);
+                let text = match (seed, file.format) {
+                    (0, _) => text.clone(),
+                    (_, FileFormat::Toml) => edited_toml(&text, &mut pick),
+                    _ => edited_json(&text, &mut pick),
+                };
+                let mut whole = vec![(file.path, McpFile::Whole(text.clone()))];
+                let mut parsed = vec![(file.path, McpFile::parse(file.format, text.clone()))];
+                split += usize::from(!matches!(parsed[0].1, McpFile::Whole(_)));
+                if id == "claude" {
+                    let settings = pick.of(&["{\"model\": \"m\"}", "{", "", "[]"]);
+                    let path = ".claude/settings.json";
+                    whole.push((path, McpFile::Whole(settings.into())));
+                    parsed.push((path, McpFile::parse(FileFormat::Json, settings.into())));
+                }
+                let scoped = pick.below(2) == 0;
+                let expected = view(&manifest, &[id], scoped, &HashMap::from([(id, whole)]));
+                let actual = view(&manifest, &[id], scoped, &HashMap::from([(id, parsed)]));
+                assert_eq!(actual, expected, "{id}, seed {seed}:\n{text}");
+                for word in ["InSync", "Drifted", "Disabled", "Err("] {
+                    if actual.contains(word) {
+                        seen.insert((id, word));
+                    }
+                }
+            }
+            let none = view(&manifest, &[id], false, &McpFiles::new());
+            assert!(none.contains("Missing"), "{none}");
+        }
+        assert_eq!(seen.len(), 7 * 4, "{seen:?}");
+        assert!(split > 7 * 100, "{split}");
+    }
+
+    /// Claude Code keeps every project it opened beside its MCP servers. The
+    /// renderers must not go through all of it again for each server.
+    #[test]
+    fn unrelated_config_is_not_rendered_once_per_server() {
+        let home = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            home: home.path().into(),
+            xdg_config: home.path().join(".config"),
+        };
+        let mut manifest = String::from("version = 1\n");
+        let mut servers = Map::new();
+        for i in 0..40 {
+            manifest += &format!("[mcp.srv-{i}]\ncommand = \"tool\"\nargs = [\"{i}\"]\n");
+            servers.insert(
+                format!("srv-{i}"),
+                json!({"command": "tool", "args": [i.to_string()]}),
+            );
+        }
+        let projects: Map<_, _> = (0..2_000)
+            .map(|i| (format!("/work/{i}"), json!({"lastCost": 2.85})))
+            .collect();
+        let text = json!({"mcpServers": servers, "projects": projects}).to_string();
+        std::fs::write(home.path().join(".claude.json"), &text).unwrap();
+        let codex = format!("notes = \"{}\"\n", "x".repeat(text.len()));
+        std::fs::create_dir(home.path().join(".codex")).unwrap();
+        std::fs::write(home.path().join(".codex/config.toml"), codex).unwrap();
+
+        let ids = ["claude", "codex"];
+        let selected = ids.map(|id| adapters::find(id).unwrap());
+        adapters::RENDERED_AGAINST.set(0);
+        let view = view(&manifest, &ids, false, &mcp_files(&selected, None, &roots));
+
+        assert_eq!(view.matches("InSync").count(), 40, "{view}");
+        let bytes = adapters::RENDERED_AGAINST.get();
+        assert!(
+            bytes < text.len(),
+            "{bytes} bytes for a {}-byte file",
+            text.len()
+        );
     }
 }
