@@ -3,6 +3,7 @@ use crate::support;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -281,18 +282,13 @@ fn ui_doctor_uses_only_the_simulated_machine_path() {
     assert_eq!(api["ok"], true);
 }
 
-/// The panel answers quick reads while a command runs, and a change sent
-/// meanwhile still waits for that command. Nothing here is timed: the slow
-/// command ends only once the quick answers have arrived.
-#[test]
-fn ui_quick_reads_do_not_wait_for_a_running_command() {
-    let env = support::MusterEnv::new();
-    env.run(&["--yes", "init"]).assert().success();
+/// A secret manager that hangs. Returns the file it creates once it runs, and
+/// the one that lets it end (it gives up alone if the test does).
+fn hanging_secret_manager(env: &support::MusterEnv) -> (PathBuf, PathBuf) {
     for tool in ["touch", "sleep"] {
         env.link_system_exe(tool);
     }
     let (started, gate) = (env.path().join("started"), env.path().join("gate"));
-    // A secret manager that hangs until the gate opens (or this test gave up).
     env.fake_exe(
         "op",
         &format!(
@@ -301,39 +297,60 @@ fn ui_quick_reads_do_not_wait_for_a_running_command() {
             gate.display()
         ),
     );
+    (started, gate)
+}
+
+/// Send a request without waiting for its reply.
+fn send(ui: &Ui, cookie: &str, method: &str, path: &str, body: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(&ui.address).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nCookie: {cookie}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        ui.address,
+        body.len()
+    )
+    .unwrap();
+    stream
+}
+
+fn receive(mut stream: TcpStream) -> String {
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+fn wait_for(file: &Path) {
+    while !file.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The panel answers quick reads while a command runs, and a change sent
+/// meanwhile still waits for that command. Nothing here is timed: the slow
+/// command ends only once the quick answers have arrived.
+#[test]
+fn ui_quick_reads_do_not_wait_for_a_running_command() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (started, gate) = hanging_secret_manager(&env);
     let mut ui = Ui::start(&env);
     let cookie = ui.session();
     let manifest = env.config_dir().join("muster.toml");
-    let send = |ui: &Ui, method: &str, path: &str, body: &str| {
-        let mut stream = TcpStream::connect(&ui.address).unwrap();
-        write!(
-            stream,
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nCookie: {cookie}\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            ui.address,
-            body.len()
-        )
-        .unwrap();
-        stream
-    };
-    let read = |mut stream: TcpStream| {
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
-        reply
-    };
 
-    let slow = send(&ui, "GET", "/api/secret/check", "");
-    while !started.exists() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
+    wait_for(&started);
     let set = r#"{"name":"queued","toml":"","confirm":true}"#;
-    let change = send(&ui, "POST", "/api/profile/set", set);
+    let change = send(&ui, &cookie, "POST", "/api/profile/set", set);
 
-    let quick = ["/", "/style.css", "/app.js", "/api/onboarding"];
-    let views = ["machines", "members", "groups", "agents", "schedule"];
-    let views = views.iter().map(|v| format!("/api/{v}"));
-    for path in quick.iter().map(ToString::to_string).chain(views) {
-        let (status, _, body) = ui.request("GET", &path, Some(&cookie), None);
+    for path in [
+        "/",
+        "/style.css",
+        "/app.js",
+        "/api/onboarding",
+        "/api/machines",
+    ] {
+        let (status, _, body) = ui.request("GET", path, Some(&cookie), None);
         assert_eq!(status, 200, "{path}: {body}");
     }
     // Checked before anything waits: a bad request is refused at once.
@@ -347,11 +364,72 @@ fn ui_quick_reads_do_not_wait_for_a_running_command() {
     );
 
     std::fs::write(&gate, "").unwrap();
-    assert!(read(slow).starts_with("HTTP/1.1 200"));
-    let change = read(change);
+    assert!(receive(slow).starts_with("HTTP/1.1 200"));
+    let change = receive(change);
     assert!(change.starts_with("HTTP/1.1 200"), "{change}");
     let (_, _, body) = ui.request("GET", "/api/profiles", Some(&cookie), None);
     assert!(body.contains("queued"), "{body}");
+}
+
+/// What each quick route answers.
+fn quick_answers(ui: &mut Ui, cookie: &str) -> Vec<(String, String)> {
+    [
+        "agents",
+        "machines",
+        "members",
+        "groups",
+        "profiles",
+        "profile?name=p",
+        "mcp-servers",
+        "schedule",
+        "history",
+        "proposals",
+        "connections",
+        "connection/providers",
+        "skills/files?name=demo",
+        "skills/file?name=demo&path=SKILL.md",
+    ]
+    .iter()
+    .map(|route| {
+        let path = format!("/api/{route}");
+        let (status, _, body) = ui.request("GET", &path, Some(cookie), None);
+        assert_eq!(status, 200, "{path}: {body}");
+        (path, body)
+    })
+    .collect()
+}
+
+/// Beside a running command a quick read skips the guard. It must answer as it
+/// does alone, also in a repo from before signed fleet states, which neither
+/// way migrates.
+#[test]
+fn ui_quick_reads_answer_the_same_beside_a_running_command() {
+    for legacy in [false, true] {
+        let env = support::MusterEnv::new();
+        env.run(&["--yes", "init"]).assert().success();
+        env.run(&["--yes", "profile", "set", "p", "--toml", ""])
+            .assert()
+            .success();
+        let skill = env.config_dir().join("skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let state = env.config_dir().join("fleet.state.json");
+        if legacy {
+            std::fs::remove_file(&state).unwrap();
+            std::fs::remove_file(env.path().join(".local/state/muster/trust.json")).unwrap();
+        }
+        let (started, gate) = hanging_secret_manager(&env);
+        let mut ui = Ui::start(&env);
+        let cookie = ui.session();
+
+        let alone = quick_answers(&mut ui, &cookie);
+        let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
+        wait_for(&started);
+        assert_eq!(quick_answers(&mut ui, &cookie), alone, "legacy: {legacy}");
+        std::fs::write(&gate, "").unwrap();
+        assert!(receive(slow).starts_with("HTTP/1.1 200"));
+        assert_eq!(state.exists(), !legacy, "a read never migrates the repo");
+    }
 }
 
 #[test]

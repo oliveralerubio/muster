@@ -46,9 +46,6 @@ const STYLE_CSS: &str = include_str!("assets/style.css");
 const APP_JS: &str = include_str!("assets/app.js");
 
 const COOKIE: &str = "muster_session";
-/// `<page>/<number>`: which view load of which open page asks. A page that
-/// sends a higher number has given up what its earlier loads asked for.
-const LOAD_HEADER: &str = "X-Muster-Load";
 const MAX_BODY: u64 = 64 * 1024;
 /// `POST /api/skills/file` carries a whole file (up to 256 KB, JSON-escaped).
 const MAX_FILE_BODY: u64 = 600 * 1024;
@@ -252,8 +249,9 @@ const QUICK: &[&str] = &[
     "skills/file",
 ];
 
-/// Requests that may wait for the worker. Past that the loop itself waits, so
-/// none is refused or dropped.
+/// Reads, and apart from them changes, that may wait for the worker. A read past
+/// that is refused; a change never is: the loop itself waits. One browser holds
+/// about six requests open, so it cannot get there.
 const MAX_WAITING: usize = 64;
 /// Stack of the worker: what the main thread of a CLI run gets.
 const WORKER_STACK: usize = 8 * 1024 * 1024;
@@ -546,26 +544,17 @@ struct Call {
 }
 
 impl Work {
-    /// The call, when it only reads: a GET.
-    fn read(&self) -> Option<&Call> {
-        match self {
-            Self::Command(call) if !call.route.post => Some(call),
-            _ => None,
-        }
-    }
-
-    /// Whether one run answers both: the same GET with the same parameters.
-    fn same_read(&self, other: &Self) -> bool {
-        matches!((self.read(), other.read()), (Some(a), Some(b))
-            if a.route.path == b.route.path && a.params == b.params && a.flags == b.flags)
+    /// Whether it only reads: a GET.
+    fn is_read(&self) -> bool {
+        matches!(self, Self::Command(call) if !call.route.post)
     }
 }
 
-/// One run of a command and the requests it answers, each with the session
-/// cookie its reply sets. Only a GET ever answers more than one.
+/// A command, the request it answers and the session cookie its reply sets.
 struct Job {
     work: Work,
-    requests: Vec<(Request, Option<String>)>,
+    request: Request,
+    cookie: Option<String>,
 }
 
 /// The commands waiting for the worker, in the order they came.
@@ -598,52 +587,26 @@ impl Queue {
         !state.running && state.jobs.is_empty()
     }
 
-    /// Add `work` at the end. A GET that already waits is not run twice, unless
-    /// a change waits behind it: the answer must show that change. Nor when a
-    /// request of the same connection waits behind it: replies leave a
-    /// connection in the order of its requests, so that run would never end.
-    fn push(&self, work: Work, request: Request, cookie: Option<String>) {
+    /// Add `job` at the end, or give it back: a read when too many wait.
+    fn push(&self, job: Job) -> Option<Job> {
+        let read = job.work.is_read();
         let mut state = self.lock();
         while !state.stopped
-            && state.jobs.iter().map(|j| j.requests.len()).sum::<usize>() >= MAX_WAITING
+            && state
+                .jobs
+                .iter()
+                .filter(|j| j.work.is_read() == read)
+                .count()
+                >= MAX_WAITING
         {
+            if read {
+                return Some(job);
+            }
             state = self.wait(state);
         }
-        let waiting = state
-            .jobs
-            .iter_mut()
-            .rev()
-            .take_while(|job| {
-                let same_client = |(r, _): &(Request, _)| r.remote_addr() == request.remote_addr();
-                job.work.read().is_some() && !job.requests.iter().any(same_client)
-            })
-            .find(|job| job.work.same_read(&work));
-        match waiting {
-            Some(job) => job.requests.push((request, cookie)),
-            None => state.jobs.push_back(Job {
-                work,
-                requests: vec![(request, cookie)],
-            }),
-        }
+        state.jobs.push_back(job);
         self.changed.notify_all();
-    }
-
-    /// Drop the reads that `page` still waits for from a view load before
-    /// `number`: nobody would see them. A change is never dropped.
-    fn forget(&self, page: &str, number: u64) {
-        let mut gone: Vec<Vec<_>> = Vec::new();
-        let mut state = self.lock();
-        for job in state.jobs.iter_mut().filter(|j| j.work.read().is_some()) {
-            let (old, kept) = std::mem::take(&mut job.requests)
-                .into_iter()
-                .partition(|(r, _)| view_load(r).is_some_and(|(p, n)| p == page && n < number));
-            job.requests = kept;
-            gone.push(old);
-        }
-        state.jobs.retain(|job| !job.requests.is_empty());
-        drop(state);
-        self.changed.notify_all();
-        drop(gone);
+        None
     }
 
     /// The next job, once there is one; `None` after [`Queue::stop`].
@@ -667,9 +630,7 @@ impl Queue {
         while let Some(job) = self.next() {
             let reply = api.run(job.work);
             self.lock().running = false;
-            for (request, cookie) in job.requests {
-                respond(request, &reply, cookie.as_deref());
-            }
+            respond(job.request, &reply, job.cookie.as_deref());
         }
     }
 
@@ -678,16 +639,6 @@ impl Queue {
         self.lock().stopped = true;
         self.changed.notify_all();
     }
-}
-
-/// The page and view load a request names in [`LOAD_HEADER`].
-fn view_load(request: &Request) -> Option<(&str, u64)> {
-    let header = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv(LOAD_HEADER))?;
-    let (page, number) = header.value.as_str().split_once('/')?;
-    Some((page, number.parse().ok()?))
 }
 
 fn respond(request: Request, reply: &Reply, cookie: Option<&str>) {
@@ -714,7 +665,17 @@ impl Ui {
         let (answer, cookie) = self.answer(&mut request);
         match answer {
             Answer::Now(reply) => respond(request, &reply, cookie.as_deref()),
-            Answer::Queued(work) => self.queue.push(work, request, cookie),
+            Answer::Queued(work) => {
+                let job = Job {
+                    work,
+                    request,
+                    cookie,
+                };
+                if let Some(job) = self.queue.push(job) {
+                    let busy = Reply::error(503, "too many requests are waiting; try again");
+                    respond(job.request, &busy, job.cookie.as_deref());
+                }
+            }
         }
     }
 
@@ -743,9 +704,6 @@ impl Ui {
             ));
             self.sessions.push(session);
             self.persist_sessions();
-        }
-        if let Some((page, number)) = view_load(request) {
-            self.queue.forget(page, number);
         }
         (self.route(request, &method, &path, &query), cookie)
     }
@@ -1238,7 +1196,7 @@ impl Ui {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Flags {
     confirm: bool,
     dry_run: bool,
@@ -1639,112 +1597,125 @@ fn scrub_remote_url(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    /// A queued request for `route`, from a connection of its own per `port`.
-    fn push(queue: &Queue, route: &str, post: bool, port: u16) {
-        push_from(queue, route, post, port, "");
-    }
-
-    fn push_from(queue: &Queue, route: &str, post: bool, port: u16, load: &str) {
+    fn job(route: &str, post: bool) -> Job {
         let route = ROUTES
             .iter()
             .find(|r| r.path == route && r.post == post)
             .unwrap();
-        let call = Call {
-            route,
-            params: Vec::new(),
-            flags: Flags::default(),
-            secret: None,
-        };
-        let request = tiny_http::TestRequest::new()
-            .with_remote_addr(([127, 0, 0, 1], port).into())
-            .with_header(header(LOAD_HEADER, load));
-        queue.push(Work::Command(call), request.into(), None);
-    }
-
-    /// What the worker would run, in order: route and number of requests answered.
-    fn drain(queue: &Queue) -> Vec<(&'static str, usize)> {
-        let mut runs = Vec::new();
-        while !queue.lock().jobs.is_empty() {
-            let job = queue.next().unwrap();
-            let Work::Command(call) = &job.work else {
-                unreachable!()
-            };
-            runs.push((call.route.path, job.requests.len()));
+        Job {
+            work: Work::Command(Call {
+                route,
+                params: Vec::new(),
+                flags: Flags::default(),
+                secret: None,
+            }),
+            request: tiny_http::TestRequest::new().into(),
+            cookie: None,
         }
-        runs
+    }
+
+    fn route_of(job: &Job) -> &'static str {
+        let Work::Command(call) = &job.work else {
+            unreachable!()
+        };
+        call.route.path
     }
 
     #[test]
-    fn waiting_reads_share_a_run_but_never_across_a_change() {
+    fn commands_run_in_the_order_they_came() {
         let queue = Queue::default();
-        push(&queue, "status", false, 1);
-        push(&queue, "plan", false, 2);
-        push(&queue, "status", false, 3);
-        push(&queue, "sync", true, 4);
-        push(&queue, "status", false, 5);
-        push(&queue, "sync", true, 6);
-        push(&queue, "sync", true, 7);
-        push(&queue, "plan", false, 8);
-        push(&queue, "plan", false, 9);
-        assert_eq!(
-            drain(&queue),
-            [
-                ("status", 2),
-                ("plan", 1),
-                ("sync", 1),
-                ("status", 1),
-                ("sync", 1),
-                ("sync", 1),
-                ("plan", 2),
-            ]
-        );
+        assert!(queue.idle());
+        let sent = [("status", false), ("sync", true), ("status", false)];
+        for (route, post) in sent {
+            assert!(queue.push(job(route, post)).is_none());
+        }
+        for (route, _) in sent {
+            assert_eq!(route_of(&queue.next().unwrap()), route);
+        }
+        assert!(!queue.idle(), "the last one still runs");
     }
 
     #[test]
-    fn a_read_already_running_is_not_shared() {
+    fn past_the_limit_a_read_is_refused_and_a_change_waits() {
         let queue = Queue::default();
-        push(&queue, "status", false, 1);
-        let running = queue.next().unwrap();
-        push(&queue, "status", false, 2);
-        assert_eq!(running.requests.len(), 1);
-        assert_eq!(drain(&queue), [("status", 1)]);
-    }
-
-    #[test]
-    fn a_shared_run_never_answers_a_connection_out_of_order() {
-        let queue = Queue::default();
-        push(&queue, "status", false, 1);
-        push(&queue, "plan", false, 2);
-        // Connection 2 gets its plan first, so this one runs after it.
-        push(&queue, "status", false, 2);
-        assert_eq!(drain(&queue), [("status", 1), ("plan", 1), ("status", 1)]);
-    }
-
-    #[test]
-    fn a_page_that_moves_on_drops_only_the_reads_it_left() {
-        let queue = Queue::default();
-        push_from(&queue, "doctor", false, 1, "a/1");
-        push_from(&queue, "status", false, 2, "a/1");
-        push_from(&queue, "status", false, 3, "b/1");
-        push_from(&queue, "sync", true, 4, "a/1");
-        push(&queue, "skills", false, 5);
-        push_from(&queue, "plan", false, 6, "a/2");
-        queue.forget("a", 2);
-        assert_eq!(
-            drain(&queue),
-            [("status", 1), ("sync", 1), ("skills", 1), ("plan", 1)]
-        );
+        for _ in 0..MAX_WAITING {
+            assert!(queue.push(job("status", false)).is_none());
+        }
+        assert_eq!(route_of(&queue.push(job("plan", false)).unwrap()), "plan");
+        for _ in 0..MAX_WAITING {
+            assert!(queue.push(job("sync", true)).is_none());
+        }
+        std::thread::scope(|scope| {
+            let last = scope.spawn(|| queue.push(job("rollback", true)).is_none());
+            let mut runs = Vec::new();
+            for _ in 0..=2 * MAX_WAITING {
+                runs.push(route_of(&queue.next().unwrap()));
+            }
+            assert!(last.join().unwrap());
+            assert_eq!(runs.last(), Some(&"rollback"));
+        });
     }
 
     #[test]
     fn stopping_starts_nothing_that_waits() {
         let queue = Queue::default();
-        push(&queue, "status", false, 1);
-        push(&queue, "sync", true, 2);
+        queue.push(job("status", false));
+        queue.push(job("sync", true));
         let _running = queue.next().unwrap();
-        assert!(!queue.idle());
         queue.stop();
         assert!(queue.next().is_none());
+    }
+
+    /// Why `execute_beside` may leave the guard out: apart from its crash
+    /// recovery it does nothing for a quick route, whatever the repo holds.
+    #[test]
+    fn the_guard_does_nothing_for_a_quick_route() {
+        let signed = [
+            ("config", crate::fleet_state::STATE_FILE),
+            ("state", crate::fleet_state::TRUST_FILE),
+        ];
+        // A repo from before signed fleet states, and one whose state is forged.
+        for forged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            for part in ["config", "state"] {
+                std::fs::create_dir(dir.path().join(part)).unwrap();
+            }
+            let manifest = dir.path().join("config").join(crate::manifest::FILE_NAME);
+            std::fs::write(&manifest, "version = 1\n").unwrap();
+            for (part, file) in signed.iter().filter(|_| forged) {
+                std::fs::write(dir.path().join(part).join(file), "forged").unwrap();
+            }
+            let files = || {
+                let mut found = Vec::new();
+                for part in ["config", "state"] {
+                    for entry in std::fs::read_dir(dir.path().join(part)).unwrap() {
+                        let path = entry.unwrap().path();
+                        found.push((path.clone(), std::fs::read(path).unwrap()));
+                    }
+                }
+                found.sort();
+                found
+            };
+            let context = || {
+                let mut ctx = Context::new(Globals::default()).unwrap();
+                ctx.config_dir = dir.path().join("config");
+                ctx.state_dir = dir.path().join("state");
+                ctx
+            };
+            let before = files();
+            for name in QUICK {
+                let route = ROUTES.iter().find(|r| r.path == *name && !r.post).unwrap();
+                let mut ctx = context();
+                crate::trust::guard(&mut ctx, route.command, false).unwrap();
+                assert!(ctx.diagnostics().is_empty(), "{name}");
+                assert!(ctx.signed_snapshot.is_none(), "{name}");
+                assert!(!ctx.governance_pending && !ctx.fleet_state_invalid);
+                assert_eq!(files(), before, "{name}");
+            }
+            // The same repo does stop a command that the guard verifies.
+            let status = crate::trust::guard(&mut context(), "status", false);
+            assert_eq!(status.is_err(), forged);
+        }
     }
 
     #[test]

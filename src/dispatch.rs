@@ -168,7 +168,9 @@ pub(crate) fn execute_with(
 /// [`execute`] without the guard's crash recovery. A journal found now can be
 /// the live one of that command (a plain `doctor` writes one without the
 /// mutation lock), never debris to undo. Only for commands the guard does not
-/// verify (absent from `trust::SECURITY_CONSUMING`).
+/// verify (absent from `trust::SECURITY_CONSUMING`): recovery is then all it
+/// does. Not even the migration of a legacy repo is left out, since only a
+/// command that changes something runs it.
 #[cfg(feature = "native")]
 pub(crate) fn execute_beside(
     spec: &'static CommandSpec,
