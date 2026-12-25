@@ -475,10 +475,9 @@ async function testPlanPreviewDrawsChangesAndCountsTheRest() {
   assert.match(text(view), /codex \(unchanged\) No changes\. .*1 unchanged file /);
   assert.match(text(view), /pi \(unchanged\) No files in this plan\./);
 
-  const showFor = (agent) => allElements.filter((node) => node.attributes["aria-label"] === `Show unchanged files for ${agent}`).at(-1);
-  const more = showFor("claude");
+  const showFor = (agent) => findButton(view, `Show unchanged files for ${agent}`);
   for (const shown of [100, 200, 400, 800, 1300]) {
-    more.fire("click");
+    showFor("claude").fire("click");
     await flush();
     assert.deepEqual(rows(), [2, shown], "the unchanged files stay reachable, a page at a time");
   }
@@ -486,17 +485,130 @@ async function testPlanPreviewDrawsChangesAndCountsTheRest() {
 
   // A failed request keeps the rows, so the click can be repeated.
   setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "locked" }] }));
-  more.fire("click");
+  showFor("claude").fire("click");
   await flush();
   assert.deepEqual(rows(), [2, 1300]);
-  assert.equal(more.hidden, false);
+  assert.ok(showFor("claude"));
 
   setResponder(answer);
   showFor("codex").fire("click");
   await flush();
   assert.deepEqual(rows(), [2, 1300, 1]);
-  assert.equal(showFor("codex").hidden, true, "nothing is left to ask for");
+  assert.ok(!showFor("codex"), "nothing is left to ask for");
   assert.match(text(view), /Showing all 1 unchanged file\./);
+  setResponder();
+}
+
+// The live button with this aria-label or text.
+function findButton(node, label) {
+  if (!(node instanceof FakeElement)) return null;
+  if (node.tagName === "BUTTON" && (node.attributes["aria-label"] === label || node.children[0] === label)) return node;
+  for (const child of node.children) {
+    const found = findButton(child, label);
+    if (found) return found;
+  }
+  return null;
+}
+
+// Between opening the view and a click, one file is put back and another one
+// changes: the page must show the new plan whole, and apply only what it shows.
+async function testPlanPreviewShowsAndAppliesOnePlan() {
+  const file = (path, changed) => ({
+    path, action: changed ? "modify" : "unchanged", changed, drift: false, private: false, diff: changed ? `+edit of ${path}` : "",
+  });
+  let changed = "A";
+  let extra = {};
+  const plan = (keep) => {
+    const files = ["A", "B", "C"].map((path) => file(path, path === changed));
+    const rest = files.filter((f) => !f.changed);
+    return Object.assign({
+      target: "global", changes: 1,
+      agents: [{ id: "claude", status: "planned", unchanged: rest.length, files: [...files.filter((f) => f.changed), ...rest.slice(0, keep)] }],
+    }, extra);
+  };
+  const answer = (call) => {
+    const keep = call.path.match(/^plan\?unchanged=(\d+)$/);
+    return { ok: true, diagnostics: [], result: keep ? plan(Number(keep[1])) : {} };
+  };
+  setResponder(answer);
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const actionsOf = (path) => {
+    const found = [];
+    const walk = (node) => {
+      if (!(node instanceof FakeElement)) return;
+      if (node.tagName === "TR" && text(node.children[0]) === path) found.push(text(node.children[1]));
+      node.children.forEach(walk);
+    };
+    walk(view);
+    return found;
+  };
+  const open = async () => {
+    await sandbox.show("profiles");
+    await flush();
+  };
+  const apply = async () => {
+    const mark = baseline();
+    findButton(actions, "Apply (sync)").fire("click");
+    await flush();
+    await flush();
+    return callSince(mark, "sync");
+  };
+
+  await open();
+  assert.deepEqual([actionsOf("A"), actionsOf("B")], [["modify"], []]);
+  changed = "B";
+  findButton(view, "Show unchanged files for claude").fire("click");
+  await flush();
+  assert.deepEqual([actionsOf("A"), actionsOf("B"), actionsOf("C")], [["unchanged"], ["modify"], ["unchanged"]], "every file is shown once, as the new plan has it");
+  assert.match(text(view), /\+edit of B/);
+  assert.doesNotMatch(text(view), /\+edit of A/);
+  assert.ok(await apply(), "the plan on screen can be applied");
+
+  // The plan changes after it was drawn: nothing is applied, the new one is shown.
+  await open();
+  changed = "A";
+  assert.equal(await apply(), undefined, "a plan nobody has seen is never applied");
+  assert.match(text(view), /\+edit of A/);
+  assert.doesNotMatch(text(view), /\+edit of B/);
+  assert.ok(await apply(), "once it was shown it can be applied");
+
+  // Changes that belong to no agent are part of what is applied: they are shown too.
+  await open();
+  extra = {
+    files: [file("/home/.gitconfig", true)], unchanged: 0,
+    installs: [{ agent: "codex", version: "9.9.9", action: "install" }],
+    approvals: [{ kind: "mcp_server", name: "tools", detail: "run-tools" }],
+  };
+  assert.equal(await apply(), undefined);
+  assert.match(text(view), /edit of \/home\/\.gitconfig/);
+  assert.match(text(view), /Install codex 9\.9\.9/);
+  assert.match(text(view), /Needs approval tools run-tools/);
+  assert.ok(await apply());
+
+  // A plan that cannot be read is not applied.
+  setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "locked" }], result: null }));
+  assert.equal(await apply(), undefined);
+
+  // Of two clicks in flight, only the newest plan is drawn.
+  extra = {};
+  changed = "A";
+  setResponder(answer);
+  await open();
+  const pending = [];
+  setResponder((call) => new Promise((resolve) => pending.push(() => resolve(answer(call)))));
+  const button = findButton(view, "Show unchanged files for claude");
+  button.fire("click");
+  await flush();
+  const applying = apply();
+  await flush();
+  changed = "B";
+  pending[1]();
+  await flush();
+  changed = "C";
+  pending[0]();
+  await flush();
+  assert.equal(await applying, undefined);
+  assert.match(text(view), /\+edit of B/, "a late reply does not replace a newer plan");
   setResponder();
 }
 
@@ -2151,6 +2263,7 @@ const tests = {
   testHistoryDrawsOnePageAndShowsOlderOnRequest,
   testProfileSaveIsGatedOnPreview,
   testPlanPreviewDrawsChangesAndCountsTheRest,
+  testPlanPreviewShowsAndAppliesOnePlan,
   testMcpFormUsesJsonArrayValues,
   testFindContextDrawsTheFirstMatchesAndShowsMoreOnRequest,
   testMcpPreviewIgnoresStaleResponse,

@@ -306,53 +306,116 @@ function diffPre(diff) {
   return el("pre", { class: "diff" }, diff || "(no changes)");
 }
 
-// One agent in the plan preview: the files that change, and a count of the ones
-// that do not. An account has thousands of those, so they are asked for and
-// drawn only on request: as many again as are already shown, up to a limit.
+// The plan preview: what applying would do, and per agent a count of the files
+// that stay as they are. An account has thousands of those, so they are asked
+// for and drawn only on request: as many again as are already shown, up to a
+// limit. Every reply is a new plan, so all of the preview is drawn from it.
 const UNCHANGED_PAGE = 100;
 const UNCHANGED_PAGE_MAX = 500;
 
-function planAgent(agent) {
-  const changes = (f) => f.changed || f.drift;
-  const files = (list, empty) => table(["File", "Action", "Drift", "Diff"], list.map((f) => [
-    f.path, f.action, f.drift ? "yes" : "no",
-    f.diff ? diffPre(f.diff) : (f.private ? "private (redacted)" : ""),
-  ]), empty);
-  const total = agent.unchanged || 0;
-  const blocks = [
-    el("h2", {}, `${agent.id} (${agent.status})`),
-    files((agent.files || []).filter(changes), total ? "No changes." : "No files in this plan."),
-  ];
-  if (!total) return blocks;
-  let shown = [];
-  const list = el("div", {});
-  const note = el("span", { class: "muted", role: "status", tabindex: "-1" }, countFiles(total));
-  const more = button("Show unchanged files", async () => {
-    const data = await api(`plan?unchanged=${shown.length + Math.min(shown.length || UNCHANGED_PAGE, UNCHANGED_PAGE_MAX)}`);
-    if (!data.ok) return toast(failMessage(data));
-    const now = data.result.agents.find((a) => a.id === agent.id) || {};
-    const before = shown;
-    shown = (now.files || []).filter((f) => !changes(f));
-    // Only the new rows are added, so the page does not move. When a file
-    // changed in between, the rows on screen are out of date: draw them all.
-    const body = list.querySelector("tbody");
-    if (body && shown.length > before.length && before.every((f, i) => f.path === shown[i].path)) {
-      body.append(...files(shown.slice(before.length)).querySelector("tbody").children);
-    } else {
-      list.replaceChildren(files(shown));
-    }
-    const partial = shown.length < now.unchanged;
-    note.replaceChildren(partial
-      ? `Showing the first ${shown.length.toLocaleString()} of ${countFiles(now.unchanged)}.`
-      : `Showing all ${countFiles(shown.length)}.`);
+const touched = (f) => f.changed || f.drift;
+
+// The agents of a plan, and the managed files that belong to no agent.
+function planOwners(plan) {
+  const own = plan.files || [];
+  const files = own.length || plan.unchanged
+    ? [{ id: "Managed files", status: own.some(touched) ? "planned" : "unchanged", files: own, unchanged: plan.unchanged }]
+    : [];
+  return [...(plan.agents || []), ...files];
+}
+
+// What the plan would do, to tell whether two plans are the same.
+function planEffect(plan) {
+  return JSON.stringify([plan.installs || [], plan.approvals || [],
+    planOwners(plan).map((o) => [o.id, o.status, (o.files || []).filter(touched)])]);
+}
+
+function planPreview(first) {
+  const token = navToken;
+  const box = el("div", { class: "plan-preview" });
+  // Unchanged files asked for, by owner.
+  const wanted = {};
+  let drawn = first;
+  let requests = 0;
+  let controls = {};
+  const ask = () => api(`plan?unchanged=${Math.max(0, ...Object.values(wanted))}`);
+
+  const owner = (o) => {
+    const files = (list, empty) => table(["File", "Action", "Drift", "Diff"], list.map((f) => [
+      f.path, f.action, f.drift ? "yes" : "no",
+      f.diff ? diffPre(f.diff) : (f.private ? "private (redacted)" : ""),
+    ]), empty);
+    const total = o.unchanged || 0;
+    const blocks = [
+      el("h2", {}, `${o.id} (${o.status})`),
+      files((o.files || []).filter(touched), total ? "No changes." : "No files in this plan."),
+    ];
+    if (!total) return blocks;
+    const shown = (o.files || []).filter((f) => !touched(f)).slice(0, wanted[o.id] || 0);
+    const note = el("span", { class: "muted", role: "status", tabindex: "-1" }, !shown.length ? countFiles(total)
+      : shown.length < total ? `Showing the first ${shown.length.toLocaleString()} of ${countFiles(total)}.`
+        : `Showing all ${countFiles(total)}.`);
+    const more = shown.length < total ? button("Show unchanged files", () => showMore(o.id, shown.length)) : null;
+    if (more) more.setAttribute("aria-label", `Show unchanged files for ${o.id}`);
+    controls[o.id] = more || note;
+    return [...blocks, shown.length ? files(shown) : null, el("div", { class: "actions table-more" }, note, more)];
+  };
+
+  const draw = (data) => {
+    const plan = data.result || {};
+    drawn = data;
+    controls = {};
+    const also = [
+      ...(plan.installs || []).map((i) => ["Install", i.agent, i.version]),
+      ...(plan.approvals || []).map((a) => ["Needs approval", a.name, a.detail]),
+    ];
+    box.replaceChildren(...[
+      el("p", {}, `${plan.changes || 0} change(s) planned for ${plan.target || "global"}.`),
+      also.length ? table(["Kind", "Name", "Detail"], also) : null,
+      planOwners(plan).map(owner),
+      diagnostics(data),
+    ].flat(Infinity).filter(Boolean));
     syncScrollRegions();
-    if (!partial) {
-      more.hidden = true;
-      note.focus({ preventScroll: true });
+  };
+
+  const showMore = async (id, shown) => {
+    wanted[id] = shown + Math.min(shown || UNCHANGED_PAGE, UNCHANGED_PAGE_MAX);
+    const request = requests += 1;
+    const data = await ask();
+    // A later request asked for these files too, and its plan is newer.
+    if (token !== navToken || request !== requests) return;
+    if (!data.result) {
+      wanted[id] = shown;
+      toast(failMessage(data));
+      return;
     }
-  });
-  more.setAttribute("aria-label", `Show unchanged files for ${agent.id}`);
-  return [...blocks, list, el("div", { class: "actions table-more" }, note, more)];
+    const changed = planEffect(data.result) !== planEffect(drawn.result || {});
+    const scrollers = [document.scrollingElement, $("#main")].filter(Boolean).map((node) => [node, node.scrollTop]);
+    draw(data);
+    for (const [node, top] of scrollers) node.scrollTop = top;
+    const lost = !document.activeElement || document.activeElement === document.body;
+    if (lost && controls[id]) controls[id].focus({ preventScroll: true });
+    if (changed) toast("The plan changed since it was shown. This is the new one.", "info");
+  };
+
+  // Apply what was on screen when the button was pressed, or nothing.
+  const apply = () => {
+    const seen = planEffect(drawn.result || {});
+    return act("Apply this plan now?", "sync", undefined, undefined, async () => {
+      const request = requests += 1;
+      const data = await ask();
+      const same = Boolean(data.result) && planEffect(data.result) === seen;
+      if (same && token === navToken) return true;
+      if (token === navToken && request === requests && data.result) draw(data);
+      toast(!data.result ? failMessage(data)
+        : same ? "Nothing was applied, because you left the plan before it was checked."
+          : "The plan changed after it was shown, so nothing was applied. Review the new plan and apply it again.", "error", true);
+      return false;
+    });
+  };
+
+  draw(first);
+  return { box, apply };
 }
 
 function countFiles(n) {
@@ -586,7 +649,8 @@ async function startConnect(service, id) {
 }
 
 // Run a state-changing command after an explicit confirmation, then reload.
-async function act(question, path, body, trigger) {
+// `check` runs once the user has confirmed; when it answers false nothing is sent.
+async function act(question, path, body, trigger, check) {
   const ctx = trigger ? { node: trigger } : triggerCtx;
   triggerCtx = null;
   if (ctx && !trigger) ctx.claimed = true;
@@ -594,6 +658,7 @@ async function act(question, path, body, trigger) {
   const label = ctx && ctx.node.textContent ? ctx.node.textContent.trim() : "";
   if (!(await askConfirm(question, label || undefined, label || undefined))) return;
   const run = async () => {
+    if (check && !(await check())) return undefined;
     const data = await api(path, Object.assign({ confirm: true }, body || {}));
     if (!data.ok) toast(failMessage(data));
     await show(current);
@@ -1852,7 +1917,7 @@ const views = {
   async profiles(token) {
     const [planData, listData, mcpData] = await Promise.all([api("plan?unchanged=0"), api("profiles"), api("mcp-servers")]);
     if (token !== undefined && token !== navToken) return;
-    const plan = planData.result || {};
+    const preview = planPreview(planData);
     const profiles = (listData.result && listData.result.profiles) || [];
     const servers = (mcpData.result && mcpData.result.servers) || [];
     const usage = (u) => {
@@ -1863,10 +1928,9 @@ const views = {
       if (used.machines && used.machines.length) parts.push(`machines: ${used.machines.join(", ")}`);
       return parts.join("; ") || "unused";
     };
-    const planBlocks = (plan.agents || []).flatMap(planAgent);
     render("Profiles & diff preview", [
       button("New profile", () => openProfileEdit(null), "primary"),
-      button("Apply (sync)", () => act("Apply this plan now?", "sync")),
+      button("Apply (sync)", preview.apply),
       button("Refresh", () => show("profiles")),
     ],
       el("p", {}, "Agent profiles and MCP servers declared in muster.toml. Every edit shows its diff before saving."),
@@ -1911,9 +1975,7 @@ const views = {
       el("p", { id: "mcp-error", class: "form-error", role: "alert" }),
       diagnostics(mcpData),
       el("h2", {}, "Plan preview"),
-      el("p", {}, `${plan.changes || 0} change(s) planned for ${plan.target || "global"}.`),
-      planBlocks,
-      diagnostics(planData));
+      preview.box);
   },
 
   async history(token) {
