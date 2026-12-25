@@ -3,7 +3,8 @@
 //! `tests/*.rs` file here with a `#[path]` module line (`autotests` is off in
 //! `Cargo.toml`); `every_test_file_runs` fails until you do.
 //! `test_effective_engine` stays its own binary because it changes `HOME` for
-//! the whole process.
+//! the whole process, and `test_usage_allocations` because it also replaces the
+//! global allocator.
 
 #[path = "../fake_oauth/mod.rs"]
 mod fake_oauth;
