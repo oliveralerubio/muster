@@ -11,7 +11,7 @@ use crate::adapters::FileFormat;
 use crate::errors::MusterError;
 
 /// `entry` for the version its agent saved after the plan read the file.
-/// `None`: nothing was saved, or only the planned text is safe to write.
+/// `None`: nothing was saved. Without a safe merge it keeps the planned text.
 /// `recorded`: what Muster last wrote there.
 pub(super) fn refreshed(
     entry: &Entry,
@@ -46,17 +46,17 @@ pub(super) fn refreshed(
         .filter(|key| !entry.owned.contains(key))
         .collect();
     let after = entry.after.as_deref();
-    let Some(text) = ownership::rebase(entry.format, before, after, &now, &stale, &entry.owned)
-    else {
-        return Ok(None);
+    let after = match ownership::rebase(entry.format, before, after, &now, &stale, &entry.owned) {
+        Some(text) if after.is_none() && ownership::is_empty(entry.format, &text) => None,
+        Some(text) => Some(text),
+        None => entry.after.clone(),
     };
-    let gone = after.is_none() && ownership::is_empty(entry.format, &text);
     Ok(Some(Entry {
         path: entry.path.clone(),
         agents: entry.agents.clone(),
         format: entry.format,
         before: Some(now),
-        after: (!gone).then_some(text),
+        after,
         managed: entry.managed,
         owned: entry.owned.clone(),
         private: entry.private,

@@ -2229,9 +2229,12 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                 record.set_contents(text.clone());
             }
         }
+        // A planned change is written also when the agent just made it: writing
+        // is what closes the file to other users.
+        let planned_change = refreshed.is_some();
         let entry = refreshed.as_ref().unwrap_or(entry);
         let record = next.files.get(path.as_ref());
-        if entry.action() == Action::Unchanged {
+        if entry.action() == Action::Unchanged && !planned_change {
             if record != base_state.files.get(path.as_ref()) {
                 let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
                 interrupt_sync("staged");
