@@ -506,6 +506,74 @@ fn ui_changes_keep_their_order_across_connections() {
     }
 }
 
+/// A client that sends many requests behind a slow one and stops reading: a
+/// change that came before them still runs.
+#[test]
+fn ui_a_client_that_stops_reading_does_not_hold_up_an_earlier_change() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (started, gate) = hanging_secret_manager(&env);
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let signed = format!("Cookie: {cookie}\r\n");
+
+    let mut deaf = TcpStream::connect(&ui.address).unwrap();
+    let slow = request_text(&ui, &signed, "GET", "/api/secret/check", "");
+    deaf.write_all(slow.as_bytes()).unwrap();
+    wait_for(&started);
+    let set = r#"{"name":"earlier","toml":"","confirm":true}"#;
+    let change = send(&ui, &cookie, "POST", "/api/profile/set", set);
+    change
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    // Two sockets are read in no fixed order: let the change arrive.
+    std::thread::sleep(Duration::from_millis(300));
+    let script = request_text(&ui, &signed, "GET", "/app.js", "");
+    deaf.write_all(script.repeat(200).as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    std::fs::write(&gate, "").unwrap();
+    let change = receive(change);
+    assert!(change.starts_with("HTTP/1.1 200"), "{change}");
+}
+
+/// Requests that wait are kept as they came: their replies are built one at a
+/// time, not all in memory at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn ui_waiting_requests_do_not_hold_their_replies_in_memory() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (started, gate) = hanging_secret_manager(&env);
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let signed = format!("Cookie: {cookie}\r\n");
+    let peak = format!("/proc/{}/status", ui.child.id());
+    let peak = || -> u64 {
+        let status = std::fs::read_to_string(&peak).unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+
+    let mut greedy = TcpStream::connect(&ui.address).unwrap();
+    let slow = request_text(&ui, &signed, "GET", "/api/secret/check", "");
+    greedy.write_all(slow.as_bytes()).unwrap();
+    wait_for(&started);
+    let before = peak();
+    let script = request_text(&ui, &signed, "GET", "/app.js", "");
+    greedy.write_all(script.repeat(3000).as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let grown = (peak() - before) / 1024;
+    // Built at once, the replies would take about 400 MB.
+    assert!(grown < 100, "{grown} MB more");
+
+    // The client goes away, and the panel goes on.
+    drop(greedy);
+    std::fs::write(&gate, "").unwrap();
+    let (status, _, _) = ui.request("GET", "/style.css", Some(&cookie), None);
+    assert_eq!(status, 200);
+}
+
 /// Ctrl-D ends the panel once the running command has answered, whatever else
 /// waits: a connection with several requests, or one that never reads.
 #[cfg(target_os = "linux")]
