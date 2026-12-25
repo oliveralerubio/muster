@@ -121,14 +121,6 @@ struct Change {
     effect: Effect,
     record: Option<Record>,
     backup: Option<DiskBackup>,
-    /// Directories above `path` that did not exist yet, nearest first.
-    /// Cancelling removes those still empty.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    new_parents: usize,
-}
-
-fn is_zero(n: &usize) -> bool {
-    *n == 0
 }
 
 pub(in crate::engine) struct Applying {
@@ -172,7 +164,6 @@ impl Applying {
         effect: Effect,
         record: Option<&Record>,
         before: Option<&str>,
-        new_parents: usize,
     ) -> Result<Staged, MusterError> {
         let backup = if let Some(before) = before {
             self.generation.backup(path, before)?;
@@ -185,7 +176,6 @@ impl Applying {
             effect,
             record: record.cloned(),
             backup,
-            new_parents,
         };
         let slot = self.dir.join("changes").join(index.to_string());
         let staged = slot.with_extension("staged");
@@ -195,26 +185,7 @@ impl Applying {
         Ok(Staged {
             slot,
             effect: change.effect,
-            new_parents,
         })
-    }
-
-    /// Number of backups taken, to [`Self::forget_backups`] later ones.
-    pub(in crate::engine) fn backups(&self) -> usize {
-        self.generation.backups.len()
-    }
-
-    /// Drop the backups after the first `keep`: their changes were cancelled
-    /// before touching anything and will be staged again or never.
-    pub(in crate::engine) fn forget_backups(&mut self, keep: usize) -> Result<(), MusterError> {
-        while self.generation.backups.len() > keep {
-            let Some(backup) = self.generation.backups.pop() else {
-                break;
-            };
-            let path = self.generation.dir.join(&backup.file);
-            fs::remove_file(&path).map_err(|e| io_error(&path, e))?;
-        }
-        Ok(())
     }
 
     pub(in crate::engine) fn commit(self, state: &State) -> Result<u64, MusterError> {
@@ -227,7 +198,6 @@ impl Applying {
 pub(in crate::engine) struct Staged {
     slot: PathBuf,
     effect: Effect,
-    new_parents: usize,
 }
 
 impl Staged {
@@ -270,12 +240,6 @@ impl Staged {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(io_error(temporary, e)),
-            }
-            for dir in temporary.ancestors().skip(1).take(self.new_parents) {
-                // Fails (and stops) when something else is in there.
-                if fs::remove_dir(dir).is_err() {
-                    break;
-                }
             }
         }
         let staged = self.slot.with_extension("staged");
@@ -350,11 +314,6 @@ fn recover_generation(
     } else {
         super::load(state_dir, latest)?
     };
-    // Last staged first: a directory empties before the change that made it.
-    entries.sort_by_key(|path| {
-        let slot = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
-        std::cmp::Reverse(slot.unwrap_or(0_usize))
-    });
     // Validate the entire journal before cancelling even one staged file.
     let mut changes = Vec::with_capacity(entries.len());
     for path in entries {
@@ -391,7 +350,6 @@ fn recover_generation(
         let staged = Staged {
             slot: path.with_extension(""),
             effect: change.effect,
-            new_parents: change.new_parents,
         };
         if !staged.was_applied()? {
             staged.cancel(confine)?;

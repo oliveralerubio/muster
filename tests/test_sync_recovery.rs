@@ -443,20 +443,48 @@ fn external_xdg_config_remains_valid_but_cannot_be_pruned_from_another_home() {
     assert_eq!(fs::read_to_string(path).unwrap(), before);
 }
 
-/// Enough files for two flush batches (`src/engine/batch.rs`).
-const MANY: usize = 150;
-const BATCH: usize = 128;
-
-fn many() -> Vec<String> {
-    (0..MANY).map(|i| format!("f{i:03}")).collect()
+/// Everything below `sample` (kind, mode, contents), the last generation's
+/// records, and the journals still open.
+fn outcome(env: &MusterEnv) -> (BTreeMap<String, String>, Value, usize) {
+    fn walk(dir: &std::path::Path, found: &mut BTreeMap<String, String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            #[cfg(unix)]
+            let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+            #[cfg(not(unix))]
+            let mode = 0;
+            let text = if meta.is_dir() {
+                walk(&path, found);
+                String::new()
+            } else {
+                fs::read_to_string(&path).unwrap()
+            };
+            found.insert(path.display().to_string(), format!("{mode:o} {text}"));
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(&env.path().join("sample"), &mut found);
+    // Another environment has another home.
+    let home = env.path().display().to_string();
+    let found = found
+        .into_iter()
+        .map(|(path, state)| (path.replace(&home, "~"), state))
+        .collect();
+    let all = generations(env);
+    let open = all.iter().filter(|name| name.parse::<u64>().is_err());
+    let last = all.iter().filter_map(|name| name.parse::<u64>().ok()).max();
+    let records = last.map_or(Value::Null, |n| {
+        let path = env.path().join(format!(
+            ".local/state/muster/generations/{n}/generation.json"
+        ));
+        let text = fs::read_to_string(path).unwrap().replace(&home, "~");
+        serde_json::from_str::<Value>(&text).unwrap()["files"].clone()
+    });
+    (found, records, open.count())
 }
 
-fn manifest_many(env: &MusterEnv) {
-    let names = many();
-    manifest(env, &names.iter().map(String::as_str).collect::<Vec<_>>());
-}
-
-/// `(event, file name)` for every flush and rename of a successful sync.
+/// `(step, file name)` for every flush and rename of a successful sync.
 fn trace(env: &MusterEnv) -> Vec<(String, String)> {
     let log = env.path().join("trace.log");
     env.run_isolated(&["--yes", "sync"])
@@ -467,200 +495,190 @@ fn trace(env: &MusterEnv) -> Vec<(String, String)> {
         .unwrap()
         .lines()
         .map(|line| {
-            let (event, path) = line.split_once(' ').unwrap();
+            let (step, path) = line.split_once(' ').unwrap();
             let name = path.rsplit('/').next().unwrap();
-            (event.to_string(), name.to_string())
+            (step.to_string(), name.to_string())
         })
         .collect()
 }
 
+fn numbered(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("f{i:03}")).collect()
+}
+
+fn manifest_of(env: &MusterEnv, names: &[String]) {
+    manifest(env, &names.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
 #[test]
-fn many_files_are_flushed_together_and_each_before_its_own_rename() {
+fn many_new_files_are_flushed_together_and_each_before_its_own_rename() {
     let env = fixture();
-    manifest_many(&env);
-    let events = trace(&env);
+    let names = numbered(170);
+    manifest_of(&env, &names);
+    let steps = trace(&env);
 
     let mut flushed = std::collections::BTreeSet::new();
     let mut renamed = Vec::new();
-    for (event, name) in &events {
-        if event == "flush" {
+    for (step, name) in &steps {
+        if step == "flush" {
             assert!(flushed.insert(name.clone()), "{name} flushed twice");
         } else {
             assert!(flushed.contains(name), "{name} renamed before its flush");
             renamed.push(name.clone());
         }
     }
-    assert_eq!(renamed, many(), "renames keep the plan order");
-    assert_eq!(flushed.len(), MANY);
+    assert_eq!(renamed, names, "renames keep the plan order");
 
     // Whole batches reach the disk between renames, not one file at a time.
-    let batches: Vec<usize> = events
+    let batches: Vec<usize> = steps
         .chunk_by(|a, b| a.0 == b.0)
         .filter(|run| run[0].0 == "flush")
         .map(<[_]>::len)
         .collect();
-    assert_eq!(batches, [BATCH, MANY - BATCH]);
-    assert_eq!(files(&env).len(), MANY + 1);
-    assert_eq!(ownership(&env, "1").len(), MANY);
+    assert_eq!(batches, [128, 42]);
+    assert_eq!(ownership(&env, "1").len(), names.len());
 }
 
 #[test]
-fn a_few_files_are_still_written_one_at_a_time() {
+fn files_that_exist_and_short_runs_are_written_one_at_a_time() {
+    let alone = |names: &[String]| -> Vec<(String, String)> {
+        names
+            .iter()
+            .flat_map(|name| ["flush", "rename"].map(|step| (step.into(), name.clone())))
+            .collect()
+    };
     let env = fixture();
-    manifest(&env, &["a", "b", "c"]);
-    let expected: Vec<(String, String)> = ["a", "b", "c"]
-        .iter()
-        .flat_map(|name| ["flush", "rename"].map(|event| (event.into(), name.to_string())))
-        .collect();
-    assert_eq!(trace(&env), expected);
+    let few = numbered(20);
+    manifest_of(&env, &few);
+    assert_eq!(trace(&env), alone(&few));
+
+    let env = fixture();
+    let many = numbered(40);
+    for name in &many {
+        fs::write(env.path().join("sample").join(name), PREEXISTING).unwrap();
+    }
+    manifest_of(&env, &many);
+    assert_eq!(trace(&env), alone(&many));
 }
 
+/// Stops a sync at every step there is, for several batch sizes. The next one
+/// must end exactly like a sync that nothing interrupted.
 #[test]
-fn a_crash_inside_a_batch_keeps_only_the_published_files() {
-    let control = fixture();
-    manifest_many(&control);
-    sync(&control);
-    for (point, published) in [
-        ("before-batch-flush", 0),
-        ("after-batch-flush", 0),
-        ("before-file-rename#20", 19),
-        ("after-file-rename#20", 20),
-        ("before-batch-flush#2", BATCH),
-        ("after-file-rename#140", 140),
-    ] {
-        let visible = |env: &MusterEnv| -> Vec<String> {
-            files(env)
-                .into_keys()
-                .filter(|name| name != "adopted" && !name.starts_with(".muster-tmp-"))
-                .collect()
-        };
-        // Retrying ends like a sync that was never interrupted.
-        let retried = fixture();
-        manifest_many(&retried);
-        interrupt(&retried, point);
-        assert_eq!(visible(&retried), many()[..published], "{point}");
-        sync(&retried);
-        assert_eq!(files(&retried), files(&control), "{point}");
-        let last = generations(&retried).pop().unwrap();
-        assert_eq!(ownership(&retried, &last), ownership(&control, "1"));
-
-        // Withdrawing removes what was published and nothing else.
-        let withdrawn = fixture();
-        manifest_many(&withdrawn);
-        interrupt(&withdrawn, point);
-        let foreign = withdrawn.path().join("sample").join(&many()[MANY - 1]);
-        fs::write(&foreign, FIXTURE).unwrap();
-        manifest(&withdrawn, &[]);
-        sync(&withdrawn);
-        assert_eq!(
-            files(&withdrawn),
-            BTreeMap::from([
-                ("adopted".into(), PREEXISTING.into()),
-                (many()[MANY - 1].clone(), FIXTURE.into()),
-            ]),
-            "{point}"
+fn a_crash_at_any_step_of_any_batch_recovers_like_a_clean_sync() {
+    let before = |env: &MusterEnv| {
+        for dir in ["sample", ".local/state/muster"] {
+            let _ = fs::remove_dir_all(env.path().join(dir));
+        }
+        fs::create_dir(env.path().join("sample")).unwrap();
+        manifest(env, &["gone/file", "kept"]);
+        sync(env);
+        fs::write(env.path().join("sample/adopted"), PREEXISTING).unwrap();
+        // New files around one that is replaced, and one that is removed.
+        manifest(
+            env,
+            &[
+                "a/b/one", "a/b/two", "a/three", "adopted", "kept", "z", "zz/four",
+            ],
         );
+        let path = env.config_dir().join("muster.toml");
+        let text = fs::read_to_string(&path).unwrap().replace(
+            "[files.\"sample/a/three\"]\n",
+            "[files.\"sample/a/three\"]\nprivate = true\nexecutable = true\n",
+        );
+        fs::write(path, text).unwrap();
+    };
+    let control = fixture();
+    before(&control);
+    sync(&control);
+    let expected = outcome(&control);
+    assert_eq!(expected.2, 0);
+    assert_eq!(expected.1.as_object().unwrap().len(), 7);
+
+    let env = fixture();
+    for size in ["1", "2", "128"] {
+        let mut step = 0;
+        loop {
+            step += 1;
+            before(&env);
+            let run = env
+                .run_isolated(&["--yes", "sync"])
+                .env("MUSTER_TEST_SYNC_BATCH", size)
+                .env("MUSTER_TEST_SYNC_CRASH", format!("#{step}"))
+                .output()
+                .unwrap();
+            if run.status.success() {
+                break;
+            }
+            assert_eq!(run.status.code(), Some(86));
+            sync(&env);
+            assert_eq!(outcome(&env), expected, "batch of {size}, step {step}");
+        }
+        // Six steps for each of the six written files, and those of the rest.
+        assert!(step > 36, "batch of {size}: only {step} steps");
     }
 }
 
 #[test]
-fn a_failed_flush_inside_a_batch_affects_only_its_agent() {
-    let env = fixture();
-    let subagents = env.config_dir().join("subagents");
-    fs::create_dir(&subagents).unwrap();
-    let names: Vec<String> = (0..40).map(|i| format!("s{i:02}")).collect();
-    for name in &names {
+fn a_failure_inside_a_batch_affects_only_its_agent() {
+    for (fail, reported) in [
+        ("flush .claude/agents/s45.md", "injected flush failure"),
+        ("rename .claude/agents/s45.md", "injected rename failure"),
+    ] {
+        let env = fixture();
+        let subagents = env.config_dir().join("subagents");
+        fs::create_dir(&subagents).unwrap();
+        for i in 0..60 {
+            fs::write(
+                subagents.join(format!("s{i:02}.md")),
+                format!("---\nname: s{i:02}\ndescription: Example {i}\n---\nBody.\n"),
+            )
+            .unwrap();
+        }
         fs::write(
-            subagents.join(format!("{name}.md")),
-            format!("---\nname: {name}\ndescription: Example {name}\n---\nBody.\n"),
+            env.config_dir().join("muster.toml"),
+            "version = 1\n[agents]\nenabled = ['claude', 'codex']\n[agents.subagents]\nsource = 'subagents'\n",
         )
         .unwrap();
-    }
-    fs::write(
-        env.config_dir().join("muster.toml"),
-        "version = 1\n[agents]\nenabled = ['claude', 'codex']\n[agents.subagents]\nsource = 'subagents'\n",
-    )
-    .unwrap();
-    // Backed up when they are replaced: one before the failure, one after.
-    let claude = env.path().join(".claude/agents");
-    fs::create_dir_all(&claude).unwrap();
-    for name in ["s03", "s20"] {
-        fs::write(claude.join(format!("{name}.md")), PREEXISTING).unwrap();
-    }
+        let output = env
+            .run_isolated(&["--yes", "sync", "--format", "json"])
+            .env("MUSTER_TEST_SYNC_FAIL", fail)
+            .output()
+            .unwrap();
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let failures: Vec<&Value> = envelope["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "adapter_failed")
+            .collect();
+        assert_eq!(failures.len(), 1, "{envelope}");
+        assert_eq!(failures[0]["path"], "claude");
+        let message = failures[0]["message"].as_str().unwrap();
+        assert!(message.contains(reported), "{message}");
 
-    let output = env
-        .run_isolated(&["--yes", "sync", "--format", "json"])
-        .env("MUSTER_TEST_SYNC_FLUSH_FAIL", ".claude/agents/s05.md")
+        // Claude stops at that file, without temporaries; Codex is complete.
+        let count = |dir: &str| fs::read_dir(env.path().join(dir)).unwrap().count();
+        assert_eq!(count(".claude/agents"), 45, "{fail}");
+        assert!(!env.path().join(".claude/agents/s45.md").exists());
+        assert_eq!(count(".codex/agents"), 60, "{fail}");
+        sync(&env);
+        assert_eq!(count(".claude/agents"), 60, "{fail}");
+    }
+}
+
+#[test]
+fn a_failure_leaves_no_directories_of_files_that_were_not_written() {
+    let env = fixture();
+    let names: Vec<String> = (0..40).map(|i| format!("d{i:02}/deep/file")).collect();
+    manifest_of(&env, &names);
+    env.run_isolated(&["--yes", "sync"])
+        .env("MUSTER_TEST_SYNC_FAIL", "rename sample/d05/deep/file")
         .output()
         .unwrap();
-    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let failures: Vec<&Value> = envelope["diagnostics"]
-        .as_array()
+    let mut left: Vec<String> = fs::read_dir(env.path().join("sample"))
         .unwrap()
-        .iter()
-        .filter(|d| d["code"] == "adapter_failed")
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(failures.len(), 1, "{envelope}");
-    assert_eq!(failures[0]["path"], "claude");
-    let message = failures[0]["message"].as_str().unwrap();
-    assert!(message.contains("injected flush failure"), "{message}");
-
-    let listed = |dir: &str| -> Vec<String> {
-        let mut found: Vec<_> = fs::read_dir(env.path().join(dir))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        found.sort();
-        found
-    };
-    // Claude stops at the failed file, with no temporaries left; Codex is done.
-    assert_eq!(
-        listed(".claude/agents"),
-        ["s00.md", "s01.md", "s02.md", "s03.md", "s04.md", "s20.md"]
-    );
-    assert_eq!(
-        fs::read_to_string(claude.join("s20.md")).unwrap(),
-        PREEXISTING
-    );
-    assert_eq!(listed(".codex/agents").len(), names.len());
-    let generation: Value = serde_json::from_slice(
-        &fs::read(
-            env.path()
-                .join(".local/state/muster/generations/1/generation.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let backups = generation["backups"].as_array().unwrap();
-    assert_eq!(backups.len(), 1, "{backups:?}");
-    assert!(backups[0]["path"].as_str().unwrap().ends_with("s03.md"));
-
-    sync(&env);
-    assert_eq!(listed(".claude/agents").len(), names.len());
-}
-
-#[test]
-fn recovering_a_batch_leaves_no_empty_directories() {
-    let env = fixture();
-    let names: Vec<String> = (0..40).map(|i| format!("new{}/d{i:02}/f", i % 4)).collect();
-    manifest(&env, &names.iter().map(String::as_str).collect::<Vec<_>>());
-    interrupt(&env, "after-file-rename#5");
-    let entries = || fs::read_dir(env.path().join("sample")).unwrap().count();
-    assert_eq!(
-        entries(),
-        5,
-        "every directory exists while the batch is open"
-    );
-
-    manifest(
-        &env,
-        &names[..1].iter().map(String::as_str).collect::<Vec<_>>(),
-    );
-    sync(&env);
-    assert_eq!(entries(), 2, "only `adopted` and `new0` are left");
-    let kept: Vec<_> = fs::read_dir(env.path().join("sample/new0"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(kept, ["d00"]);
+    left.sort();
+    assert_eq!(left, ["adopted", "d00", "d01", "d02", "d03", "d04"]);
 }

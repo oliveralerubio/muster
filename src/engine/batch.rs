@@ -1,264 +1,232 @@
-//! Applying many files waits for the disk once per file when each one is
-//! flushed on its own. A batch writes its temporaries first, flushes them in
-//! parallel, and only then renames them, in plan order.
+//! Writing many new files waits for the disk once per file when each one is
+//! flushed on its own. A batch does the first half of the work ahead of time,
+//! for a run of files that do not exist yet: it stages them in the journal,
+//! as always before their temporaries exist, then writes and flushes the
+//! temporaries in parallel. The apply loop then goes over them one by one, in
+//! order, and finishes each: ready, rename, done.
 //!
-//! The journal sees the same steps as for a file written alone: staged before
-//! its temporary exists, ready after its flush, done after its rename. When
-//! anything in a batch fails, the failed entry and those after it are undone
-//! and go through the one-at-a-time path, which decides what the error means.
+//! Nothing a batch does replaces or removes anything, so undoing it is
+//! deleting temporaries. That is also what recovering a crash does with a
+//! change that is staged but not ready. Whatever cannot be prepared is left
+//! to the loop, which writes it alone and decides what an error means.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::store::recovery::{Applying, Effect, Staged};
-use super::store::Record;
-use super::{check_symlinks, interrupt_sync, publish_temporary, write_temporary};
-use super::{warn_symlink_replaced, Action, Entry, Written};
-use crate::context::Context;
+use super::store::State;
+use super::{interrupt_sync, write_temporary, Action, Entry};
 use crate::errors::MusterError;
-use crate::platform::fs::File;
 
-/// Plans that write fewer files keep the one-at-a-time path.
+/// Shorter runs of new files are written one at a time.
 const MIN_FILES: usize = 32;
-/// Also the most temporaries (and open files) that exist at once.
-const BATCH_FILES: usize = 128;
-/// Flushes in flight. They wait for the disk, not for a core.
-#[cfg(feature = "native")]
+/// The most temporaries that exist at once.
+const MAX_FILES: usize = 128;
+/// Files being flushed (and open) at once. They wait for the disk, not a core.
 const WORKERS: usize = 16;
 
-/// A staged change whose temporary is written but not flushed.
-struct Prepared {
-    index: usize,
-    change: Staged,
-    temporary: PathBuf,
-    file: Option<File>,
-    /// Backups taken before this one.
-    backups: usize,
-}
-
 pub(super) struct Batch<'a> {
-    entries: &'a [Entry],
     confine: Option<&'a Path>,
-    prepared: Vec<Prepared>,
-    /// Entries before this index are written one at a time.
-    alone: usize,
+    /// Staged, with the temporary flushed, by entry index.
+    changes: BTreeMap<usize, Staged>,
+    /// Directories that did not exist before their temporaries did.
+    new_dirs: BTreeSet<PathBuf>,
+    /// Entries before this index have been considered.
+    seen: usize,
 }
 
 impl<'a> Batch<'a> {
-    pub(super) fn new(entries: &'a [Entry], confine: Option<&'a Path>) -> Self {
-        let writes = entries
-            .iter()
-            .filter(|e| e.after.is_some() && e.action() != Action::Unchanged)
-            .count();
-        let batched = cfg!(feature = "native") && writes >= MIN_FILES;
+    pub(super) fn new(confine: Option<&'a Path>) -> Self {
+        // Projects have few files, in directories the user may not trust.
+        let enabled = cfg!(feature = "native") && confine.is_none();
         Self {
-            entries,
             confine,
-            prepared: Vec::new(),
-            alone: if batched { 0 } else { entries.len() },
+            changes: BTreeMap::new(),
+            new_dirs: BTreeSet::new(),
+            seen: if enabled { 0 } else { usize::MAX },
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.prepared.is_empty()
-    }
-
-    /// Prepare the entry at `index`. False when it does not fit in this batch:
-    /// [`Self::publish`] first, then offer it again or write it alone.
-    pub(super) fn add(
+    /// Prepare the run of new files that starts at `index`, unless an earlier
+    /// call already looked at it.
+    pub(super) fn prepare(
         &mut self,
         pending: &mut Applying,
+        entries: &[Entry],
         index: usize,
-        record: Option<&Record>,
-    ) -> Result<bool, MusterError> {
-        let entry = &self.entries[index];
-        let Some(after) = entry.after.as_deref() else {
-            return Ok(false);
-        };
-        if index < self.alone || self.prepared.len() == BATCH_FILES {
-            return Ok(false);
-        }
-        let backups = pending.backups();
-        let new_parents = missing_parents(&entry.path);
-        let mut staged = None;
-        let result = (|| {
-            check_symlinks(&entry.path, self.confine)?;
-            let effect = Effect::replace(&entry.path)?;
-            let before = entry.before.as_deref();
-            let change = staged.insert(pending.stage(
-                index,
-                &entry.path,
-                effect,
-                record,
-                before,
-                new_parents,
-            )?);
-            write_temporary(
-                &entry.path,
-                after,
-                entry.private,
-                entry.executable,
-                self.confine,
-                entry.forced_permissions().as_ref(),
-                Some(change),
-            )
-        })();
-        match (result, staged) {
-            (Ok((temporary, file)), Some(change)) => {
-                self.prepared.push(Prepared {
-                    index,
-                    change,
-                    temporary,
-                    file: Some(file),
-                    backups,
-                });
-                Ok(true)
-            }
-            (_, staged) => {
-                self.undo(pending, staged.as_ref(), backups)?;
-                self.alone = index + 1;
-                Ok(false)
-            }
-        }
-    }
-
-    /// Flush every prepared file, then rename them in order. Returns the index
-    /// to go on from: `next`, or the first entry that has to be written alone.
-    pub(super) fn publish(
-        &mut self,
-        ctx: &mut Context,
-        pending: &mut Applying,
-        next: usize,
-    ) -> Result<usize, MusterError> {
-        interrupt_sync("before-batch-flush");
-        let files: Vec<(&Path, File)> = self
-            .prepared
-            .iter_mut()
-            .filter_map(|p| Some((self.entries[p.index].path.as_path(), p.file.take()?)))
-            .collect();
-        // Closes the files too: the journal needs descriptors from here on.
-        let flushed = flush_all(files);
-        interrupt_sync("after-batch-flush");
-        let mut rest = std::mem::take(&mut self.prepared).into_iter();
-        let mut flushed = flushed.into_iter();
-        while let Some(item) = rest.next() {
-            let entry = &self.entries[item.index];
-            let result = match flushed.next() {
-                // The directory may have become a symlink since the first check.
-                Some(true) => check_symlinks(&entry.path, self.confine).and_then(|()| {
-                    publish_temporary(
-                        &entry.path,
-                        &item.temporary,
-                        entry.private,
-                        entry.executable,
-                        entry.forced_permissions(),
-                        Some(&item.change),
-                    )
-                }),
-                _ => Err(MusterError::Operational("not flushed".into())),
-            };
-            let Ok(written) = result else {
-                let first = item.index;
-                // Last to first, so backups come off in the order they went on.
-                for item in rest.rev().chain([item]) {
-                    self.undo(pending, Some(&item.change), item.backups)?;
-                }
-                self.alone = self.alone.max(next);
-                return Ok(first);
-            };
-            if let Err(error) = item.change.complete() {
-                // The sync stops here. Leave no temporaries behind; the next
-                // command recovers whatever cannot be undone now.
-                for item in rest.rev() {
-                    let _ = self.undo(pending, Some(&item.change), item.backups);
-                }
-                return Err(error);
-            }
-            if let Written::ReplacedSymlink { target } = written {
-                warn_symlink_replaced(ctx, &entry.path, &target);
-            }
-        }
-        Ok(next)
-    }
-
-    /// Leave no trace of a prepared entry, as if it had not been reached.
-    fn undo(
-        &self,
-        pending: &mut Applying,
-        change: Option<&Staged>,
-        backups: usize,
+        next: &State,
+        failed: &BTreeSet<&'static str>,
     ) -> Result<(), MusterError> {
-        if let Some(change) = change {
-            change.cancel(self.confine)?;
+        if index < self.seen {
+            return Ok(());
         }
-        pending.forget_backups(backups)
+        let (min, max) = limits();
+        let mut run = Vec::new();
+        self.seen = index;
+        for (i, entry) in entries.iter().enumerate().skip(index) {
+            let skipped = entry.action() == Action::Unchanged
+                || entry.agents.iter().any(|agent| failed.contains(agent));
+            if !skipped {
+                match &entry.after {
+                    Some(after)
+                        if entry.before.is_none()
+                            && is_free(&entry.path)
+                            // Sorted: a file declared below another follows it.
+                            && !run.last().is_some_and(|(_, last, _): &(usize, &Entry, _)| {
+                                entry.path.starts_with(&last.path)
+                            }) =>
+                    {
+                        run.push((i, entry, after));
+                    }
+                    // Order matters around anything that is already there.
+                    _ => break,
+                }
+            }
+            self.seen = i + 1;
+            if run.len() == max {
+                break;
+            }
+        }
+        if run.len() < min {
+            return Ok(());
+        }
+
+        let mut staged = Vec::with_capacity(run.len());
+        for (i, entry, after) in run {
+            self.new_dirs.extend(
+                entry
+                    .path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| is_free(dir))
+                    .map(Path::to_path_buf),
+            );
+            let record = next.files.get(entry.path.to_string_lossy().as_ref());
+            let Ok(change) = Effect::replace(&entry.path)
+                .and_then(|effect| pending.stage(i, &entry.path, effect, record, None))
+            else {
+                break;
+            };
+            interrupt_sync("staged");
+            staged.push((i, entry, after, change));
+        }
+        let written = in_parallel(&staged, |(_, entry, after, change)| {
+            change.temporary().is_some_and(|tmp| {
+                write_temporary(
+                    &entry.path,
+                    tmp,
+                    after,
+                    entry.private,
+                    entry.executable,
+                    None,
+                )
+                .is_ok()
+            })
+        });
+        // From the first failure on, give the space back and let the loop try.
+        let good = written.iter().take_while(|ok| **ok).count();
+        for (_, entry, _, change) in staged.drain(good..).rev() {
+            self.cancel(&change, &entry.path)?;
+        }
+        self.changes
+            .extend(staged.into_iter().map(|(i, _, _, change)| (i, change)));
+        Ok(())
+    }
+
+    /// The prepared change of the entry at `index`, to finish or cancel.
+    pub(super) fn take(&mut self, index: usize) -> Option<Staged> {
+        self.changes.remove(&index)
+    }
+
+    /// Cancel a change that was not renamed, with the directories that only
+    /// exist because a batch prepared it.
+    pub(super) fn cancel(&mut self, change: &Staged, path: &Path) -> Result<(), MusterError> {
+        change.cancel(self.confine)?;
+        for dir in path.ancestors().skip(1) {
+            // Fails (and stops) when the directory still holds anything.
+            if !self.new_dirs.contains(dir) || crate::platform::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            self.new_dirs.remove(dir);
+        }
+        Ok(())
     }
 }
 
-fn missing_parents(path: &Path) -> usize {
-    path.ancestors()
-        .skip(1)
-        .take_while(|dir| crate::platform::fs::symlink_metadata(dir).is_err())
-        .count()
+/// Whether nothing exists at `path`, not even a dangling symlink.
+fn is_free(path: &Path) -> bool {
+    crate::platform::fs::symlink_metadata(path)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Flush the contents of `file`, the temporary of `path`.
-pub(super) fn flush(path: &Path, file: &File) -> std::io::Result<()> {
+fn limits() -> (usize, usize) {
     #[cfg(debug_assertions)]
-    if crate::platform::env::var("MUSTER_TEST_SYNC_FLUSH_FAIL")
-        .is_ok_and(|name| path.to_string_lossy().contains(&name))
+    if let Some(size) = crate::platform::env::var("MUSTER_TEST_SYNC_BATCH")
+        .ok()
+        .and_then(|size| size.parse().ok())
     {
-        return Err(std::io::Error::other("injected flush failure"));
+        return (1, size);
     }
-    file.sync_all()?;
-    trace("flush", path);
-    Ok(())
+    (MIN_FILES, MAX_FILES)
 }
 
-/// Flush and close every file; true for each one that reached the disk.
-#[cfg(feature = "native")]
-fn flush_all(files: Vec<(&Path, File)>) -> Vec<bool> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let flushed: Vec<AtomicBool> = files.iter().map(|_| AtomicBool::new(false)).collect();
+/// Run `work` on every item with up to [`WORKERS`] threads; its answers, in order.
+fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> bool + Sync) -> Vec<bool> {
+    let done: Vec<AtomicBool> = items.iter().map(|_| AtomicBool::new(false)).collect();
     let next = AtomicUsize::new(0);
-    let work = || loop {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        let Some((path, file)) = files.get(i) else {
-            break;
-        };
-        flushed[i].store(flush(path, file).is_ok(), Ordering::Release);
+    let worker = || {
+        while let Some((item, done)) = {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            items.get(i).zip(done.get(i))
+        } {
+            done.store(work(item), Ordering::Release);
+        }
     };
+    #[cfg(feature = "native")]
     std::thread::scope(|scope| {
-        for _ in 1..WORKERS.min(files.len()) {
+        for _ in 1..WORKERS.min(items.len()) {
             // Without another thread, the ones there are do all the work.
             if std::thread::Builder::new()
-                .spawn_scoped(scope, work)
+                .spawn_scoped(scope, worker)
                 .is_err()
             {
                 break;
             }
         }
-        work();
+        worker();
     });
-    flushed.into_iter().map(AtomicBool::into_inner).collect()
+    #[cfg(not(feature = "native"))]
+    worker();
+    done.into_iter().map(AtomicBool::into_inner).collect()
 }
 
-#[cfg(not(feature = "native"))]
-fn flush_all(files: Vec<(&Path, File)>) -> Vec<bool> {
-    files.iter().map(|(p, f)| flush(p, f).is_ok()).collect()
+/// In debug builds, fail `step` for the paths a test asks for.
+pub(super) fn fail_point(step: &str, path: &Path) -> std::io::Result<()> {
+    #[cfg(debug_assertions)]
+    if crate::platform::env::var("MUSTER_TEST_SYNC_FAIL").is_ok_and(|wanted| {
+        wanted
+            .split_once(' ')
+            .is_some_and(|(at, end)| at == step && path.ends_with(end))
+    }) {
+        return Err(std::io::Error::other(format!("injected {step} failure")));
+    }
+    let _ = (step, path);
+    Ok(())
 }
 
-/// In debug builds, append what happened to `path` to a file tests can read.
-pub(super) fn trace(event: &str, path: &Path) {
+/// In debug builds, append `step` and `path` to a log that tests read.
+pub(super) fn trace(step: &str, path: &Path) {
     #[cfg(all(debug_assertions, feature = "native"))]
     if let Some(log) = crate::platform::env::var_os("MUSTER_TEST_SYNC_TRACE") {
         use std::io::Write;
-        if let Ok(mut log) = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .append(true)
             .create(true)
-            .open(log)
-        {
-            let _ = log.write_all(format!("{event} {}\n", path.display()).as_bytes());
+            .open(log);
+        if let Ok(mut file) = file {
+            let _ = file.write_all(format!("{step} {}\n", path.display()).as_bytes());
         }
     }
-    let _ = (event, path);
+    let _ = (step, path);
 }
