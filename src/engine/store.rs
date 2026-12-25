@@ -6,7 +6,8 @@
 //!
 //! The exact bytes of every managed file after a generation live once in
 //! `<state>/generation-blobs/<sha256>`. Generations written by Muster 0.2.16 or
-//! older hold their own copies in `files/<i>` until `migrate` moves them.
+//! older name them `files/<i>`: their own copies until `share` replaces them
+//! with hard links. Never write to either in place.
 //!
 //! Everything is 0600 in 0700 directories: snapshots may hold resolved
 //! secrets. A generation is written under `<n>.partial-<pid>` and renamed to
@@ -23,9 +24,9 @@ use super::Roots;
 use crate::adapters::FileFormat;
 use crate::errors::MusterError;
 
-#[cfg(feature = "native")]
-pub(super) mod migrate;
 pub(super) mod recovery;
+#[cfg(all(feature = "native", unix))]
+pub(super) mod share;
 
 const DIR: &str = "generations";
 const BLOBS: &str = "generation-blobs";

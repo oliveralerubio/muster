@@ -58,8 +58,8 @@ mod test_enroll_revoke;
 mod test_experimental_adapters;
 #[path = "../test_fleet_state.rs"]
 mod test_fleet_state;
-#[path = "../test_generation_migration.rs"]
-mod test_generation_migration;
+#[path = "../test_generation_sharing.rs"]
+mod test_generation_sharing;
 #[path = "../test_git_main_branch.rs"]
 mod test_git_main_branch;
 #[path = "../test_git_pending_operation.rs"]

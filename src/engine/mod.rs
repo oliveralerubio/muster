@@ -1989,18 +1989,18 @@ pub(crate) fn interrupted(state_dir: &std::path::Path) -> bool {
     store::recovery::interrupted(state_dir)
 }
 
-/// How long one sync may spend on generations in the old layout.
-#[cfg(feature = "native")]
-const MIGRATION_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long one sync may spend on the file copies of old generations.
+#[cfg(all(feature = "native", unix))]
+const SHARING_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Move some generations that still hold their own file copies to the shared
-/// blob store. Only under the mutation lock; it never fails the command.
-#[cfg(feature = "native")]
-pub(crate) fn migrate_generations(ctx: &Context) {
+/// Replace some of the file copies old generations hold with links to one shared
+/// file. Only under the mutation lock; it never fails the command.
+#[cfg(all(feature = "native", unix))]
+pub(crate) fn share_generation_files(ctx: &Context) {
     if ctx.dry_run || ctx.read_only || !crate::lock::held_by_this_thread() {
         return;
     }
-    for note in store::migrate::run(&ctx.state_dir, MIGRATION_BUDGET) {
+    for note in store::share::run(&ctx.state_dir, SHARING_BUDGET) {
         ctx.detail(&note);
     }
 }
