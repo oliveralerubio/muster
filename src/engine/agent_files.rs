@@ -3,7 +3,7 @@
 //!
 //! Muster owns a few keys in them, and any save used to switch the converged
 //! stat cache off. The cache now also stores a digest of those keys, and a
-//! regular file saved since then with the same mode is still converged when it
+//! private file saved since then with the same mode is still converged when it
 //! holds the same values. The digests are part of the cached answer: they are
 //! written with it and never without it.
 //!
