@@ -136,7 +136,9 @@ async function api(path, body, quiet) {
   }
   // Any answer means the server is back: stop reconnecting and drop the banner.
   stopReconnect();
-  const data = await response.json().catch(() => ({ ok: false, diagnostics: [] }));
+  const reply = await response.json().catch(() => null);
+  const data = reply && typeof reply === "object" ? reply
+    : { ok: false, error: "The reply from Muster was cut off or could not be read.", diagnostics: [] };
   if (response.status === 401) {
     attempt.failure = "Session expired. Reopen the panel with `muster ui`.";
     setConnBanner(attempt.failure);
@@ -1049,7 +1051,12 @@ const views = {
       ];
       const drift = r.drift || {};
       const driftCount = (drift.members || []).length + (drift.machines || []).length;
-      const diags = [...collectDiagnostics(status), ...collectDiagnostics(schedule)];
+      const found = collectDiagnostics(status);
+      // A failed check is a problem to show even when it does not say why.
+      if (!status.ok && !found.some((d) => d.severity === "error")) {
+        found.push({ severity: "error", code: "check_failed", message: "The check failed without giving a reason.", suggestion: "Open Dashboard again to repeat it." });
+      }
+      const diags = [...found, ...collectDiagnostics(schedule)];
       const flagged = diags.filter((d) => d.severity === "warning" || d.severity === "error").length;
       const attentionCount = pendingRows.length + driftCount + flagged;
       const attentionSub = attentionCount
@@ -1198,14 +1205,14 @@ const views = {
       const before = shown;
       const focused = document.activeElement;
       const key = focused && before.section.contains(focused) ? focusKey() : null;
-      shown = attention({ result: full.result || data.result, diagnostics: full.diagnostics, error: full.error }, false);
+      shown = attention(Object.assign({}, full, { result: full.result || data.result }), false);
       plateList.replaceChildren(...plates(shown));
       before.section.remove();
       viewEl.insertBefore(shown.section, shown.count > 0 ? fleetHead : null);
       syncScrollRegions();
       if (key) restoreFocus(key);
       const announcer = $("#status-announcer");
-      if (announcer) announcer.textContent = `Check finished. ${shown.sub}.`;
+      if (announcer) announcer.textContent = `${full.ok ? "Check finished" : "The check failed"}. ${shown.sub}.`;
     });
   },
 

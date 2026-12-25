@@ -259,7 +259,11 @@ const sandbox = {
     calls.push(call);
     const payload = await respond(call);
     const status = payload && typeof payload.__status === "number" ? payload.__status : 200;
-    return { status, ok: status >= 200 && status < 300, json: async () => payload };
+    const json = async () => {
+      if (payload && payload.__cut) throw new SyntaxError("Unexpected end of JSON input");
+      return payload;
+    };
+    return { status, ok: status >= 200 && status < 300, json };
   },
   document: {
     activeElement: null,
@@ -949,6 +953,25 @@ async function testDashboardIsDrawnBeforeTheFullStatus() {
   assert.match(text(view), /box/);
   assert.match(text(view), /unreadable file/);
   assert.doesNotMatch(text(view), /Nothing needs attention|converged/i);
+
+  // Nor is a reply that was cut off, is not an envelope, or fails without a reason.
+  const announcer = byId("status-announcer") || seed("p", "status-announcer");
+  for (const [answer, reason] of [
+    [{ __cut: true }, /cut off or could not be read/],
+    [null, /cut off or could not be read/],
+    [{ ok: false, diagnostics: [] }, /failed without giving a reason/],
+    [{ ok: false, diagnostics: [{ severity: "warning", code: "w", message: "minor" }], result: { machines, sync: null } }, /failed without giving a reason/],
+  ]) {
+    finish = await load();
+    await finish(answer);
+    assert.match(text(view), /box/, "what the quick status said stays");
+    assert.match(text(view), reason);
+    assert.match(announcer.textContent, /^The check failed\. /);
+    assert.doesNotMatch(text(view) + announcer.textContent, /Nothing needs attention|converged|Check finished/i);
+  }
+  finish = await load();
+  await finish({ ok: true, diagnostics: [], result: { machines, sync: null } });
+  assert.equal(announcer.textContent, "Check finished. Fleet converged.");
 
   // An answer that arrives after the user left changes nothing.
   finish = await load();
