@@ -1,14 +1,18 @@
 //! The two managed files an agent also uses for its own state, and saves while
 //! it runs: `~/.claude.json` and `~/.codex/config.toml`.
 //!
-//! Muster owns a few keys in them, so only those keys decide whether the file
-//! still is as Muster left it. The converged stat cache compares nothing but the
-//! file's existence and mode; `<state>/agent-files.json`, written by every full
-//! global plan, says what the owned keys must hold.
+//! Muster owns a few keys in them, and any save used to switch the converged
+//! stat cache off. The cache now compares only the existence and mode of these
+//! files; `<state>/agent-files.json`, written by every full global plan, says
+//! what the owned keys must hold.
 //!
-//! - Only a digest of those values is stored (they can hold credentials).
-//! - Whatever does not depend on owned keys alone is compared whole: a file in
-//!   another agent version's layout, or Codex's while Muster has hooks to trust.
+//! This only decides whether a full plan is needed. A full plan compares the
+//! whole file, reports drift and records it as it always did.
+//!
+//! - Only a digest of the owned values is stored (they can hold credentials).
+//! - The whole file is compared when owned keys alone do not decide: another
+//!   agent version's layout, Codex's file while Muster has hooks to trust, and
+//!   drift that no sync has recorded yet, so that it keeps being looked at.
 //! - No usable entry means "changed": the next command computes a full plan.
 
 use std::collections::BTreeMap;
@@ -16,8 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::store::Record;
-use super::{ownership, read_optional, Entry, Roots};
+use super::{ownership, read_optional, store, Entry, Roots};
 use crate::adapters::{self, FileFormat};
 use crate::context::Context;
 use crate::platform::fs;
@@ -46,32 +49,6 @@ fn written_keys(owned: &[Vec<String>]) -> Vec<Vec<String>> {
         .collect();
     keys.dedup();
     keys
-}
-
-/// Whether `text`, read from `path`, holds the owned keys exactly as `record`
-/// does. Always false for files only the user and Muster edit, and for a private
-/// file its agent saved readable by others: the next sync has to close it.
-pub(super) fn keeps_owned(path: &Path, record: &Record, text: &str) -> bool {
-    let keys = written_keys(&record.owned);
-    is_agent_file(path)
-        && !(record.private && readable_by_others(path))
-        && ownership::values(record.format, text, &keys).is_some_and(|now| {
-            record
-                .load_contents()
-                .is_ok_and(|then| ownership::values(record.format, &then, &keys) == Some(now))
-        })
-}
-
-#[cfg(unix)]
-fn readable_by_others(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o077 != 0)
-}
-
-#[cfg(not(unix))]
-fn readable_by_others(_path: &Path) -> bool {
-    false
 }
 
 /// Identity of a file version. `None` when it cannot prove that the file was
@@ -136,6 +113,9 @@ struct Expected {
     keys: Vec<Vec<String>>,
     /// `None`: nothing satisfies it.
     digest: Option<String>,
+    /// Digest of the whole file when that plan reported drift in it: no later
+    /// save goes unnoticed until a sync records the drift.
+    drifted: Option<String>,
 }
 
 impl Expected {
@@ -151,13 +131,17 @@ impl Expected {
         Some(crate::hash::sha256_hex(values.to_string().as_bytes()))
     }
 
-    fn holds(&self, path: &Path) -> bool {
+    fn holds(&self, path: &Path, drift_recorded: bool) -> bool {
         if self.stamp.is_some() && self.stamp == Stamp::read(path) {
             return true;
         }
-        self.digest.is_some()
+        let (keys, digest) = match &self.drifted {
+            Some(whole) if !drift_recorded => (&[][..], Some(whole)),
+            _ => (&self.keys[..], self.digest.as_ref()),
+        };
+        digest.is_some()
             && read_optional(path).is_ok_and(|text| {
-                Self::digest(self.format, &self.keys, text.as_deref()) == self.digest
+                Self::digest(self.format, keys, text.as_deref()).as_ref() == digest
             })
     }
 }
@@ -165,6 +149,8 @@ impl Expected {
 #[derive(Serialize, Deserialize)]
 struct Cache {
     config_dir: PathBuf,
+    /// The generation that plan compared with.
+    generation: Option<u64>,
     files: BTreeMap<PathBuf, Expected>,
 }
 
@@ -172,6 +158,7 @@ struct Cache {
 /// no record the next command computes a full plan.
 pub(super) fn remember(
     ctx: &Context,
+    generation: Option<u64>,
     entries: &BTreeMap<PathBuf, Entry>,
     agents: &BTreeMap<&'static str, Option<String>>,
     codex_hooks: bool,
@@ -201,6 +188,10 @@ pub(super) fn remember(
                     stamp: stamp.filter(|_| wanted.is_some() && digest(&entry.before) == wanted),
                     format: entry.format,
                     digest: wanted,
+                    drifted: entry
+                        .drift
+                        .then(|| Expected::digest(entry.format, &[], entry.after.as_deref()))
+                        .flatten(),
                     keys,
                 }
             }
@@ -210,6 +201,7 @@ pub(super) fn remember(
                 format: FileFormat::Text,
                 keys: Vec::new(),
                 digest: None,
+                drifted: None,
             },
         };
         files.insert(path, expected);
@@ -217,6 +209,7 @@ pub(super) fn remember(
     let path = ctx.state_dir.join(CACHE_FILE);
     let cache = Cache {
         config_dir: ctx.config_dir.clone(),
+        generation,
         files,
     };
     if serde_json::to_string(&cache)
@@ -247,28 +240,13 @@ pub(super) fn unchanged(ctx: &Context) -> bool {
         .ok()
         .and_then(|text| serde_json::from_str::<Cache>(&text).ok())
         .is_some_and(|cache| {
+            // A sync records drift in a new generation.
+            let recorded = store::numbers(&ctx.state_dir)
+                .is_ok_and(|numbers| numbers.last().copied() != cache.generation);
             cache.config_dir == ctx.config_dir
-                && cache.files.iter().all(|(path, file)| file.holds(path))
+                && cache
+                    .files
+                    .iter()
+                    .all(|(path, file)| file.holds(path, recorded))
         })
-}
-
-/// `record`'s owned keys inside what the agent's file holds now, for a rollback:
-/// everything else in the file is the agent's. `None`: restore the whole file.
-pub(super) fn restored(path: &Path, record: &Record, current: Option<&Record>) -> Option<String> {
-    if !is_agent_file(path) {
-        return None;
-    }
-    let now = read_optional(path).ok()??;
-    let gone: Vec<Vec<String>> = current
-        .map(|current| current.owned.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|key| !record.owned.contains(key))
-        .collect();
-    let now = ownership::prune(record.format, &now, &gone);
-    if keeps_owned(path, record, &now) {
-        return Some(now);
-    }
-    let then = record.load_contents().ok()?;
-    ownership::graft(record.format, &then, &now, &written_keys(&record.owned))
 }

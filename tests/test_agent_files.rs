@@ -101,6 +101,27 @@ fn uses_cache(env: &MusterEnv) -> bool {
     out["result"]["changes"] == 0 && cache_version(env) == before
 }
 
+fn latest_generation(env: &MusterEnv) -> u64 {
+    std::fs::read_dir(env.path().join(".local/state/muster/generations"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .max()
+        .unwrap()
+}
+
+/// Names of the files a command reported as changed outside Muster.
+fn drifted(out: &Value) -> Vec<String> {
+    out["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "drift")
+        .map(|d| d["path"].as_str().unwrap().rsplit('/').next().unwrap())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Atomic, like the agents.
 fn save(path: &Path, text: &str) {
     let tmp = path.with_extension("agent-tmp");
@@ -162,16 +183,34 @@ fn a_save_by_the_agents_keeps_the_converged_cache() {
     assert_eq!(plan(&env), cached);
 }
 
+/// The cache only puts a full plan off: when one runs, it reports and records
+/// the agents' saves like it would have right after them.
 #[test]
-fn a_full_sync_after_a_save_by_the_agents_records_nothing_new() {
+fn a_later_full_plan_reports_and_records_the_saves() {
     let env = settled(&["one"], "");
+    agents_save(&env, 1);
+    assert!(uses_cache(&env));
     let gens = generations(&env);
+    std::fs::remove_file(cache(&env)).unwrap();
+    assert_eq!(drifted(&plan(&env)).len(), 2);
+    let out = sync(&env);
+    assert_eq!(out["result"]["applied"], true, "{out}");
+    assert_eq!(generations(&env), gens + 1);
+    assert!(drifted(&plan(&env)).is_empty());
+}
+
+/// Until a sync records it, each new save gets a full plan, as before.
+#[test]
+fn drift_no_sync_has_recorded_is_looked_at_after_every_save() {
+    let env = settled(&["one"], "");
     agents_save(&env, 1);
     std::fs::remove_file(cache(&env)).unwrap();
-    let out = sync(&env);
-    assert_eq!(out["result"]["applied"], false, "{out}");
-    assert!(!out["diagnostics"].to_string().contains("drift"), "{out}");
-    assert_eq!(generations(&env), gens);
+    age(&env.path());
+    assert!(!drifted(&plan(&env)).is_empty());
+    let before = cache_version(&env);
+    agents_save(&env, 2);
+    assert!(!drifted(&plan(&env)).is_empty());
+    assert_ne!(cache_version(&env), before);
 }
 
 #[test]
@@ -283,45 +322,17 @@ fn codex_config_is_compared_whole_while_muster_has_hooks_to_trust() {
 }
 
 #[test]
-fn rollback_restores_musters_keys_and_never_an_old_copy_of_the_rest() {
+fn rollback_still_restores_the_exact_files_of_a_generation() {
     let env = settled(&["one"], SETTINGS);
-    let first = std::fs::read_dir(env.path().join(".local/state/muster/generations"))
-        .unwrap()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok())
-        .max()
-        .unwrap();
+    let recorded = [claude(&env), codex(&env)].map(|p| std::fs::read_to_string(p).unwrap());
+    let first = latest_generation(&env);
     agents_save(&env, 1);
-    sync(&env);
-    manifest(&env, &["one", "two"], "");
-    edit_claude(&env, |s| s["projects"] = json!({"/work": 1}));
-    sync(&env);
-    agents_save(&env, 2);
-
+    assert!(uses_cache(&env));
     env.run(&["--yes", "rollback", &first.to_string()])
         .assert()
         .success();
-    let state: Value =
-        serde_json::from_str(&std::fs::read_to_string(claude(&env)).unwrap()).unwrap();
-    assert_eq!(state["numStartups"], 2);
-    assert_eq!(state["projects"], json!({"/work": 1}));
-    assert_eq!(state["mcpServers"]["mine"]["command"], "mine");
-    assert_eq!(state["mcpServers"]["one"]["command"], "one");
-    assert!(state["mcpServers"].get("two").is_none(), "{state}");
-    let config: toml::Table = std::fs::read_to_string(codex(&env))
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(config["count"].as_integer(), Some(2));
     assert_eq!(
-        config["projects"]["/work"]["trust_level"].as_str(),
-        Some("trusted")
+        [claude(&env), codex(&env)].map(|p| std::fs::read_to_string(p).unwrap()),
+        recorded
     );
-    assert!(config["mcp_servers"].get("two").is_none(), "{config}");
-
-    // The new generation records what is on disk now.
-    manifest(&env, &["one"], SETTINGS);
-    let out = plan(&env);
-    assert_eq!(out["result"]["changes"], 0, "{out}");
-    assert!(!out["diagnostics"].to_string().contains("drift"), "{out}");
 }

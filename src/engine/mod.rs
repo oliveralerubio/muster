@@ -8,13 +8,12 @@
 //! - [`apply`]: gate new hooks/MCP servers behind approval, back up and write
 //!   the files atomically, and record a generation. Honours `--dry-run`.
 //! - [`rollback`]: restore the exact bytes of generation N (recorded as a new
-//!   generation), except for what an agent keeps in the same file.
+//!   generation).
 //!
 //! Plans hold resolved secrets in memory only; their JSON ([`Plan::to_json`])
 //! redacts every value as `<redacted:REF>` and hides removed lines of files
 //! that hold secrets.
 
-mod agent_files;
 pub(crate) mod diff;
 pub mod dotfiles;
 pub mod effective;
@@ -22,6 +21,8 @@ pub mod layer;
 pub(crate) mod ownership;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
+
+mod agent_files;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1062,14 +1063,21 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             .ai_providers
             .values()
             .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")));
+    let diag_end = ctx.diagnostics().len();
     if cfg!(feature = "native")
         && options.target == Target::Global
         && options.agent.is_none()
         && !ctx.read_only
     {
-        agent_files::remember(ctx, &entries, &agents, codex_hooks.is_some(), agent_stamps);
+        agent_files::remember(
+            ctx,
+            base.as_ref().map(|(n, _)| *n),
+            &entries,
+            &agents,
+            codex_hooks.is_some(),
+            agent_stamps,
+        );
     }
-    let diag_end = ctx.diagnostics().len();
 
     Ok(Plan {
         target: options.target.clone(),
@@ -1381,11 +1389,7 @@ fn plan_adapter(
     for (file, path, before, pruned) in files {
         let record = ours(&path);
         let created = record.map_or(before.is_none(), |r| r.created);
-        let drift = record.is_some_and(|r| {
-            before
-                .as_deref()
-                .is_none_or(|b| !r.matches_str(b) && !agent_files::keeps_owned(&path, r, b))
-        });
+        let drift = record.is_some_and(|r| before.as_deref().is_none_or(|b| !r.matches_str(b)));
         let output = rendered.files.iter().find(|r| r.file.path == file.path);
         let (after, managed) = match output {
             Some(out) => (Some(out.contents.clone()), true),
@@ -2248,10 +2252,7 @@ fn set_record(state: &mut State, key: &str, entry: &Entry) {
     match (&entry.after, entry.managed) {
         (Some(after), true) => {
             if let Some(existing) = state.files.get_mut(&path) {
-                if existing.matches_str(after)
-                    || (existing.owned == entry.owned
-                        && agent_files::keeps_owned(&entry.path, existing, after))
-                {
+                if existing.matches_str(after) {
                     existing.agent = entry.agents[0].to_string();
                     existing.target = key.to_string();
                     existing.format = entry.format;
@@ -2306,12 +2307,11 @@ pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterErro
 }
 
 /// Restore the exact managed files of generation `n`; recorded as a new
-/// generation. In a file its agent also saves (`agent_files`) only Muster's keys
-/// are restored: a generation never brings back an old copy of the rest. Files Muster created after `n` are removed; files it only
+/// generation. Files Muster created after `n` are removed; files it only
 /// adopted later are left as they are.
 pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
     recover(ctx)?;
-    let mut wanted = store::load(&ctx.state_dir, n)?;
+    let wanted = store::load(&ctx.state_dir, n)?;
     let note = "Rollback restores managed files; agent binaries are not downgraded.";
     ctx.diag(Diagnostic::new(
         Severity::Info,
@@ -2321,16 +2321,6 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
     let current = store::latest(&ctx.state_dir)?
         .map(|(_, s)| s)
         .unwrap_or_default();
-
-    for (path, record) in &mut wanted.files {
-        if let Some(text) = agent_files::restored(Path::new(path), record, current.files.get(path))
-        {
-            record.byte_len = Some(text.len());
-            record.contents = text;
-            record.sha256 = None;
-            record.snapshot_path = None;
-        }
-    }
 
     let mut actions: Vec<(PathBuf, Option<String>, Option<&Record>, Action)> = Vec::new();
     for (path, record) in &wanted.files {
