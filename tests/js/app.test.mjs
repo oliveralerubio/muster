@@ -225,6 +225,7 @@ const sandbox = {
   Node: FakeElement,
   console,
   setTimeout,
+  AbortController,
   location: { search: "?token=seed" },
   history: { replaceState() {} },
   localStorage: {
@@ -890,6 +891,45 @@ async function testCliFooterNotOverwrittenByBackgroundFetch() {
   await flush();
   assert.equal(need("cli").textContent, "muster skill list");
   setResponder();
+}
+
+async function testLeavingAViewGivesUpItsRequestsOnly() {
+  const original = sandbox.fetch;
+  const open = {};
+  let announced = [];
+  sandbox.fetch = (path, options) => {
+    const name = path.replace(/^\/api\//, "");
+    if (name === "onboarding") announced.push(options.headers["X-Muster-Load"]);
+    if (name !== "doctor" && name !== "skills/files?name=mine") return original(path, options);
+    return new Promise((resolve, reject) => {
+      open[name] = { signal: options.signal, headers: options.headers, resolve };
+      if (options.signal) options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  };
+  try {
+    setResponder((call) => ({ ok: true, diagnostics: [], result: call.path === "machines" ? { machines: [], pending: [] } : {} }));
+    await sandbox.show("machines");
+    // Asked for by a dialog, not by a view that loads: it stays.
+    const editing = vm.runInContext('api("skills/files?name=mine")', sandbox);
+    announced = [];
+    const left = sandbox.show("doctor");
+    await flush();
+    assert.equal(open.doctor.signal.aborted, false);
+    const [page, number] = open.doctor.headers["X-Muster-Load"].split("/");
+    await sandbox.show("machines");
+    await left;
+    assert.equal(open.doctor.signal.aborted, true, "the view left behind gives up its request");
+    assert.equal(vm.runInContext("reconnecting", sandbox), false, "giving up a request is not a lost connection");
+    assert.equal(view.getAttribute("aria-busy"), "false");
+    assert.deepEqual(announced, [`${page}/${number}`, `${page}/${Number(number) + 1}`], "the next load outnumbers it");
+    assert.equal(open["skills/files?name=mine"].signal, undefined);
+    assert.equal(open["skills/files?name=mine"].headers, undefined);
+    open["skills/files?name=mine"].resolve({ status: 200, json: async () => ({ ok: true, result: { files: [] } }) });
+    assert.equal((await editing).ok, true);
+  } finally {
+    sandbox.fetch = original;
+    setResponder();
+  }
 }
 
 async function testUsageShowsUnusedItemsAsText() {
@@ -1815,6 +1855,7 @@ const tests = {
   testSkillToggleControls,
   testMcpToggleShowsOnlyValidAction,
   testCliFooterNotOverwrittenByBackgroundFetch,
+  testLeavingAViewGivesUpItsRequestsOnly,
   testUsageShowsUnusedItemsAsText,
   testUsageShowsCoverageActiveAndUnusedItems,
   testUsageWithoutSessionsExplainsNoCoverage,

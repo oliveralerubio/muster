@@ -30,6 +30,7 @@ function showCli(cli) {
 // A failed view shows the problem instead of empty tables, which would
 // wrongly read as "nothing configured".
 let loadAttempt = { failure: null };
+const pageId = Math.random().toString(36).slice(2);
 
 // While the server is unreachable (restarting, laptop asleep) the panel shows
 // a "Reconnecting" banner and probes with exponential backoff; once the server
@@ -118,10 +119,17 @@ async function api(path, body, quiet) {
     ? {}
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   const attempt = loadAttempt;
+  // What a view asks for while it loads is given up when the user leaves it. The
+  // number tells the server, which cannot see that this page closed a request.
+  if (attempt.abort && body === undefined && (!quiet || path === "onboarding")) {
+    options.signal = attempt.abort.signal;
+    options.headers = { "X-Muster-Load": `${pageId}/${attempt.number}` };
+  }
   let response;
   try {
     response = await fetch("/api/" + path, options);
   } catch (err) {
+    if (options.signal && options.signal.aborted) return { ok: false, diagnostics: [] };
     attempt.failure = "Muster is not reachable. Is `muster ui` still running? (" + err.message + ")";
     startReconnect();
     return { ok: false, error: attempt.failure, diagnostics: [] };
@@ -2000,7 +2008,9 @@ async function show(name, opts) {
   const destName = destTab && destTab.textContent ? destTab.textContent.trim() : "";
   const titleEl = $("#title");
   if (destName && titleEl) titleEl.textContent = destName;
-  const attempt = loadAttempt = { failure: null };
+  if (loadAttempt.abort) loadAttempt.abort.abort();
+  const attempt = loadAttempt = { failure: null, number: token,
+    abort: typeof AbortController === "function" ? new AbortController() : null };
   const title = tabs.find((tab) => tab.dataset.view === name);
   const failed = (message) => render(title ? title.textContent.trim() : name, [],
     el("div", { class: "load-error", role: "alert" },
@@ -2026,6 +2036,8 @@ async function show(name, opts) {
   } catch (err) {
     if (token !== navToken) return;
     failed("Failed to load: " + err.message);
+  } finally {
+    attempt.abort = null;
   }
   if (token === navToken) { viewEl.setAttribute("aria-busy", "false"); actionsEl.setAttribute("aria-busy", "false"); viewEl.inert = false; actionsEl.inert = false; }
 }
