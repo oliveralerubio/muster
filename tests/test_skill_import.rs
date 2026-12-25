@@ -428,6 +428,33 @@ fn import_all_imports_every_valid_skill_and_skips_the_rest() {
     assert!(!env.config_dir().join("skills/bad").exists());
 }
 
+/// Only the names of the managed skills matter here, so a file in one of them
+/// that is not text does not stop the import.
+#[test]
+fn import_all_does_not_read_the_skills_it_already_manages() {
+    let env = MusterEnv::new();
+    seed_manifest(&env.config_dir(), &["claude"]);
+    let skill = |name: &str| format!("---\nname: {name}\ndescription: d\n---\n# {name}\n");
+    let managed = env.config_dir().join("skills/managed");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join("SKILL.md"), skill("managed")).unwrap();
+    std::fs::write(managed.join("image.bin"), b"\xff\xfe").unwrap();
+    for name in ["managed", "fresh"] {
+        let dir = user_skills_dir(&env, "claude").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), skill(name) + "mine\n").unwrap();
+    }
+    let (_, res) = env.run_json(&["--format", "json", "--yes", "skill", "import", "--all"]);
+    assert!(res.ok(), "{:?}", res.result());
+    let read = |path: &str| std::fs::read(env.config_dir().join("skills").join(path)).unwrap();
+    assert_eq!(
+        read("fresh/SKILL.md"),
+        (skill("fresh") + "mine\n").as_bytes()
+    );
+    assert_eq!(read("managed/SKILL.md"), skill("managed").as_bytes());
+    assert_eq!(read("managed/image.bin"), b"\xff\xfe");
+}
+
 #[test]
 fn unreadable_agents_skill_lock_is_a_warning_and_means_no_provenance() {
     let env = MusterEnv::new();
