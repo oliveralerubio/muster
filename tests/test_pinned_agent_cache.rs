@@ -18,29 +18,45 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use support::MusterEnv;
 
-/// An agent that logs each launch. `note` changes its bytes, not its version.
-fn agent(env: &MusterEnv, version: &str, note: &str) -> String {
+/// A native agent that logs each launch. `note` changes its bytes, not its
+/// version.
+fn agent(env: &MusterEnv, version: &str, note: &str) -> Vec<u8> {
+    let dir = env.path().join("build");
+    fs::create_dir_all(&dir).unwrap();
+    let (source, exe) = (dir.join("agent.c"), dir.join("agent"));
     let log = env.path().join("launches");
-    format!(
-        "#!/bin/sh\necho run >> '{}'\necho '{version} (agent)' # {note}\n",
-        log.display()
-    )
+    let text = format!(
+        "#include <stdio.h>\nint main(void) {{\n  FILE *log = fopen({:?}, \"a\");\n  \
+         if (log) {{ fputs(\"run\\n\", log); fclose(log); }}\n  \
+         puts(\"{version} (agent) {note}\");\n  return 0;\n}}\n",
+        log.to_str().unwrap()
+    );
+    fs::write(&source, text).unwrap();
+    // The linker driver that built this test.
+    let built = std::process::Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    fs::read(exe).unwrap()
 }
 
-fn write_exe(path: &Path, text: &str) {
+fn write_exe(path: &Path, bytes: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
+    fs::write(path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// Moves a finished file over `path`, as installers do.
-fn replace_exe(path: &Path, text: &str) {
+fn replace_exe(path: &Path, bytes: &[u8]) {
     let new = path.with_extension("new");
-    write_exe(&new, text);
+    write_exe(&new, bytes);
     fs::rename(new, path).unwrap();
 }
 
-fn pin(env: &MusterEnv, pins: &[(&str, &str, &str)]) {
+fn pin(env: &MusterEnv, pins: &[(&str, &str, &[u8])]) {
     let mut lock = String::new();
     for (id, version, text) in pins {
         let artifact = env.path().join(format!("artifacts/{id}-{version}"));
@@ -170,9 +186,9 @@ fn a_removed_executable_is_installed_again() {
 #[test]
 fn a_replaced_executable_is_noticed_even_with_the_same_size_and_time() {
     let old = Duration::from_secs(1_600_000_000);
-    let in_place: fn(&Path, &str) = |path, text| fs::write(path, text).unwrap();
+    let in_place: fn(&Path, &[u8]) = |path, text| fs::write(path, text).unwrap();
     for (how, replace) in [
-        ("renamed over", replace_exe as fn(&Path, &str)),
+        ("renamed over", replace_exe as fn(&Path, &[u8])),
         ("in place", in_place),
     ] {
         let env = setup();
@@ -212,26 +228,75 @@ fn a_newer_executable_is_reported_on_every_run() {
     }
 }
 
-/// Reports the pinned version, but it is not the pinned artifact: a wrapper or
-/// a version manager's shim, which can report another version tomorrow.
+/// The pinned version, but not the pinned artifact.
 #[test]
 fn another_file_with_the_pinned_version_is_asked_every_time() {
     let env = setup();
-    let version = env.path().join("active-version");
-    fs::write(&version, "1.0.0\n").unwrap();
-    write_exe(
-        &local(&env, "claude"),
-        &format!("#!/bin/sh\ncat '{}'\n", version.display()),
-    );
+    write_exe(&local(&env, "claude"), agent(&env, "1.0.0", "other"));
     pin(&env, &[("claude", "1.0.0", &agent(&env, "1.0.0", ""))]);
     run(&env, &["sync", "--yes"]);
     settle();
     for _ in 0..2 {
-        assert_eq!(plan(&env).installs(), 0);
+        plan(&env).assert_full(0, "other bytes");
         assert!(!cache(&env).exists());
     }
+}
+
+/// The pinned artifact itself, unchanged, can report another version when it
+/// is a script that reads it from another file.
+#[test]
+fn a_pinned_script_is_asked_every_time() {
+    let env = setup();
+    let version = env.path().join("active-version");
+    fs::write(&version, "1.0.0\n").unwrap();
+    let script = format!("#!/bin/sh\ncat '{}'\n", version.display());
+    let native = agent(&env, "1.0.0", "");
+    // Next to a native agent, which would be remembered on its own.
+    pin(
+        &env,
+        &[
+            ("claude", "1.0.0", &native),
+            ("codex", "1.0.0", script.as_bytes()),
+        ],
+    );
+    run(&env, &["sync", "--yes"]);
+    assert_eq!(fs::read(local(&env, "codex")).unwrap(), script.as_bytes());
+    settle();
+    for _ in 0..2 {
+        plan(&env).assert_full(0, "script");
+        assert!(!cache(&env).exists());
+    }
+
+    fs::write(&version, "2.0.0\n").unwrap();
+    let newer = plan(&env);
+    newer.assert_full(0, "newer");
+    assert!(newer.out["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "agent_newer_than_pin"));
     fs::write(&version, "0.9.0\n").unwrap();
-    plan(&env).assert_full(1, "the shim switched version");
+    plan(&env).assert_full(1, "older");
+}
+
+/// Native, but it runs code unpacked elsewhere.
+#[test]
+fn a_known_launcher_is_asked_every_time() {
+    for bin in ["", "bin = \"copilot\"\n"] {
+        let env = setup();
+        let id = if bin.is_empty() { "copilot" } else { "tool" };
+        pin(&env, &[(id, "1.0.0", &agent(&env, "1.0.0", ""))]);
+        let lock = env.config_dir().join("muster.lock");
+        let text = fs::read_to_string(&lock).unwrap() + bin;
+        fs::write(&lock, text).unwrap();
+        run(&env, &["sync", "--yes"]);
+        assert!(local(&env, "copilot").is_file());
+        settle();
+        for _ in 0..2 {
+            plan(&env).assert_full(0, id);
+            assert!(!cache(&env).exists());
+        }
+    }
 }
 
 #[test]

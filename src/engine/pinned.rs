@@ -5,9 +5,12 @@
 //! (Muster's bin dir, then `PATH`) and `muster.lock` are read again each time,
 //! so a removed, shadowed or relinked executable is noticed by looking for it.
 //! Only the checksum of an executable is remembered, for as long as the file at
-//! its real path keeps the same identity, size and times. The reported version
-//! alone is not enough: a wrapper or a version manager's shim can report another
-//! one tomorrow without changing.
+//! its real path keeps the same identity, size and times.
+//!
+//! The version an agent reports may come from other files, which nothing here
+//! watches: a script, a wrapper or a version manager's shim can report another
+//! one tomorrow without changing. So only a native executable that is the pinned
+//! artifact counts, and none known to run code from elsewhere (`LAUNCHERS`).
 
 use crate::context::Context;
 
@@ -28,6 +31,7 @@ pub(super) fn still_installed(ctx: &Context) -> bool {
 #[cfg(all(feature = "native", unix))]
 mod remembered {
     use std::collections::BTreeMap;
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +43,32 @@ mod remembered {
     use crate::installer;
 
     const FILE: &str = "pinned-agents.json";
+
+    /// Native executables that run code kept in other files. Copilot unpacks
+    /// itself in the user's cache folder and can run a newer copy from there.
+    const LAUNCHERS: [&str; 1] = ["copilot"];
+
+    /// Whether this system runs the file itself (ELF, or Mach-O on macOS), not
+    /// an interpreter that reads it.
+    fn is_native(path: &Path) -> Option<bool> {
+        let mut magic = [0; 4];
+        std::fs::File::open(path)
+            .ok()?
+            .read_exact(&mut magic)
+            .ok()?;
+        Some(if cfg!(target_os = "macos") {
+            // 64-bit, 32-bit and universal files.
+            [
+                [0xcf, 0xfa, 0xed, 0xfe],
+                [0xce, 0xfa, 0xed, 0xfe],
+                [0xca, 0xfe, 0xba, 0xbe],
+                [0xca, 0xfe, 0xba, 0xbf],
+            ]
+            .contains(&magic)
+        } else {
+            magic == *b"\x7fELF"
+        })
+    }
 
     #[derive(Clone, PartialEq, Serialize, Deserialize)]
     struct Stamp {
@@ -106,6 +136,22 @@ mod remembered {
         }
         let bin_dir = installer::bin_dir().ok()?;
         let platform = crate::machine::platform();
+        // All of them before any checksum: one that never counts would have the
+        // others hashed again on every run.
+        let mut installed = Vec::new();
+        for (agent, pin) in &lock.agents {
+            let artifact = pin.resolve_artifact(&platform)?;
+            let exe = installer::installed_executable(agent, pin, &bin_dir).ok()??;
+            let real = std::fs::canonicalize(exe).ok()?;
+            let stamp = Stamp::read(&real)?;
+            let launcher = [agent.as_str(), installer::default_bin(agent, pin)]
+                .iter()
+                .any(|name| LAUNCHERS.contains(name));
+            if launcher || !is_native(&real)? {
+                return Some(false);
+            }
+            installed.push((real, stamp, artifact.sha256));
+        }
         let file = ctx.state_dir.join(FILE);
         let known: Known = std::fs::read(&file)
             .ok()
@@ -114,11 +160,7 @@ mod remembered {
         let mut current = Known::new();
         let mut hashed_any = false;
         let mut pinned = true;
-        for (agent, pin) in &lock.agents {
-            let artifact = pin.resolve_artifact(&platform)?;
-            let exe = installer::installed_executable(agent, pin, &bin_dir).ok()??;
-            let real = std::fs::canonicalize(exe).ok()?;
-            let stamp = Stamp::read(&real)?;
+        for (real, stamp, sha256) in installed {
             let hashed = match known.get(&real) {
                 Some(hashed) if hashed.stamp == stamp => hashed.clone(),
                 _ if may_hash => {
@@ -127,7 +169,7 @@ mod remembered {
                 }
                 _ => return None,
             };
-            pinned &= hashed.sha256.eq_ignore_ascii_case(&artifact.sha256);
+            pinned &= hashed.sha256.eq_ignore_ascii_case(&sha256);
             current.insert(real, hashed);
         }
         if hashed_any {
