@@ -129,3 +129,57 @@ fn a_change_on_path_is_planned() {
     symlink(env!("CARGO_BIN_EXE_muster"), bin.join("muster")).unwrap();
     assert_ne!(changes(&env), 0);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_edit_while_a_plan_runs_is_planned_by_the_next_one() {
+    type Edit = fn(&MusterEnv);
+    let edits: [(&str, Edit); 5] = [
+        ("installed file", |env| {
+            let path = env.path().join(".codex/AGENTS.md");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(path, text.replace("Rule", "Mine")).unwrap();
+        }),
+        ("installed file, replaced by an older one", |env| {
+            let (path, old) = (env.path().join(".codex/AGENTS.md"), env.path().join("old"));
+            fs::write(&old, "Mine\n").unwrap();
+            let file = fs::File::options().write(true).open(&old).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            fs::rename(old, path).unwrap();
+        }),
+        ("installed file, deleted", |env| {
+            fs::remove_file(env.path().join(".codex/AGENTS.md")).unwrap();
+        }),
+        ("source", |env| {
+            fs::write(env.config_dir().join("AGENTS.md"), "Rule two\n").unwrap();
+        }),
+        ("source, deleted", |env| {
+            fs::remove_file(env.config_dir().join("AGENTS.md")).unwrap();
+        }),
+    ];
+    for command in ["plan", "status", "sync"] {
+        for (name, edit) in edits {
+            let env = fixture(MANIFEST);
+            converge(&env);
+            fs::remove_file(env.path().join(".local/state/muster/converged-cache.bin")).unwrap();
+            let marker = env.path().join("paused");
+            let mut held = env.run(&[command, "--yes"]);
+            held.env(
+                "MUSTER_TEST_SYNC_PAUSE",
+                format!("after-plan:{}", marker.display()),
+            );
+            std::thread::scope(|scope| {
+                let held = scope.spawn(move || held.output().unwrap());
+                while !marker.exists() {
+                    assert!(!held.is_finished(), "{command} never planned");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                edit(&env);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                fs::remove_file(&marker).unwrap();
+                held.join().unwrap();
+            });
+            assert_ne!(changes(&env), 0, "{command}: {name}");
+        }
+    }
+}

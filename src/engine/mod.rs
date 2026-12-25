@@ -134,6 +134,8 @@ pub struct Plan {
     cacheable_inputs: bool,
     /// Files and folders this plan read where the manifest places them.
     declared_sources: Vec<PathBuf>,
+    /// When a global plan of every agent started.
+    started: Option<stat_cache::Started>,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
     /// Diagnostic index on `ctx` when `plan()` finished.
@@ -289,6 +291,8 @@ pub fn try_converged_fast_path(
 /// diagnostics; the other adapters are still planned.
 pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let diag_start = ctx.diagnostics().len();
+    let started = (options.target == Target::Global && options.agent.is_none())
+        .then(stat_cache::Started::now);
     let manifest = Manifest::load(&ctx.config_dir)?;
     let layers = match &options.target {
         Target::Global => layer::global_layers(
@@ -1069,6 +1073,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             .values()
             .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")));
     let diag_end = ctx.diagnostics().len();
+    interrupt_sync("after-plan");
 
     Ok(Plan {
         target: options.target.clone(),
@@ -1086,6 +1091,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         codex_hooks,
         cacheable_inputs,
         declared_sources,
+        started,
         diag_start,
         diag_end,
     })
@@ -1887,7 +1893,7 @@ impl Plan {
     /// Persist a stat-cache entry when this plan represents a converged Global
     /// run with no pending changes, approvals, or failures.
     pub fn maybe_save_stat_cache(&self, ctx: &Context, json_value: &Value, include_apply: bool) {
-        let Some(generation) = self.base_generation() else {
+        let (Some(generation), Some(started)) = (self.base_generation(), &self.started) else {
             return;
         };
         if !self.cacheable_inputs
@@ -1896,6 +1902,7 @@ impl Plan {
             || !self.approvals.is_empty()
             || self.agents.values().any(Option::is_some)
             || (!include_apply && self.codex_hooks.is_some())
+            || self.entries.iter().any(|e| e.before.is_none())
         {
             return;
         }
@@ -1917,6 +1924,7 @@ impl Plan {
             &apply_diagnostics,
             &targets,
             &self.declared_sources,
+            started,
         );
     }
 
@@ -2310,6 +2318,21 @@ fn interrupt_sync(point: &str) {
         == Some(std::ffi::OsStr::new(point))
     {
         std::process::exit(86);
+    }
+    // `<point>:<file>`: create the file and wait until the test removes it.
+    #[cfg(debug_assertions)]
+    if let Some(marker) = crate::platform::env::var("MUSTER_TEST_SYNC_PAUSE")
+        .ok()
+        .as_deref()
+        .and_then(|pause| pause.strip_prefix(point)?.strip_prefix(':'))
+    {
+        let _ = crate::platform::fs::write(marker, "");
+        for _ in 0..12_000 {
+            if !crate::platform::exists(Path::new(marker)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     let _ = point;
 }

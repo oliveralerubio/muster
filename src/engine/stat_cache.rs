@@ -12,6 +12,8 @@
 //!   manifest places elsewhere, what a symlink points to, and what comes from
 //!   `PATH` (the agent executables, whose version decides the layout of their
 //!   files, and how the built-in MCP server is started).
+//! - Describes the files as the plan read them: nothing is cached when one of
+//!   them changed or went away after the plan started.
 //! - Uses a Git-style racy-clean guard: 50ms separation on nanosecond
 //!   filesystems and 1-second separation on coarse-second filesystems.
 //! - Contains zero secret values (only redacted JSON plan output, diagnostics,
@@ -39,7 +41,19 @@ pub(crate) fn try_load(_ctx: &Context, _dry_run: bool) -> Option<FastHit> {
     None
 }
 
+/// The moment a plan starts, before it reads anything.
 #[cfg(not(feature = "native"))]
+pub(crate) struct Started;
+
+#[cfg(not(feature = "native"))]
+impl Started {
+    pub(crate) fn now() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(feature = "native"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save(
     _ctx: &Context,
     _generation: u64,
@@ -48,6 +62,7 @@ pub(crate) fn save(
     _apply_diagnostics: &[Diagnostic],
     _target_paths: &[PathBuf],
     _extra_watched: &[PathBuf],
+    _started: &Started,
 ) -> Result<(), MusterError> {
     Ok(())
 }
@@ -117,6 +132,36 @@ mod native {
 
         fn is_symlink(&self) -> bool {
             self.mode & 0o170_000 == 0o120_000
+        }
+    }
+
+    /// The moment a plan starts, before it reads anything.
+    pub(crate) struct Started {
+        ms: i64,
+        environment: String,
+    }
+
+    impl Started {
+        pub(crate) fn now() -> Self {
+            Self {
+                ms: now_unix_ms(),
+                environment: environment(),
+            }
+        }
+
+        /// Current stamp of `path`, unless it changed since then. The ctime
+        /// tells: no program can set it back.
+        fn unchanged(&self, path: &Path) -> Option<FileStamp> {
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                use std::os::unix::fs::MetadataExt;
+                let coarse = if meta.ctime_nsec() == 0 { 1000 } else { 50 };
+                let ms = meta.ctime() * 1000 + meta.ctime_nsec() / 1_000_000;
+                if ms + coarse >= self.ms {
+                    return None;
+                }
+            }
+            FileStamp::read(path)
         }
     }
 
@@ -360,6 +405,7 @@ mod native {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save(
         ctx: &Context,
         generation: u64,
@@ -368,6 +414,7 @@ mod native {
         apply_diagnostics: &[Diagnostic],
         target_paths: &[PathBuf],
         extra_watched: &[PathBuf],
+        started: &Started,
     ) -> Result<(), MusterError> {
         let Some(exe) = std::env::current_exe()
             .ok()
@@ -430,7 +477,11 @@ mod native {
         paths.sort();
         paths.dedup();
 
-        let cache_written_ms = now_unix_ms();
+        // Racy files are told by when the plan started, not by when it ended.
+        let cache_written_ms = started.ms;
+        if now_unix_ms() < cache_written_ms {
+            return Ok(());
+        }
         let mut stamps: Vec<Option<FileStamp>> = vec![None; paths.len()];
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().min(6))
@@ -443,17 +494,27 @@ mod native {
                 {
                     s.spawn(move || {
                         for (p, slot) in p_chunk.iter().zip(s_chunk.iter_mut()) {
-                            *slot = FileStamp::read(p);
+                            *slot = started.unchanged(p);
                         }
                     });
                 }
             });
         } else {
             for (p, slot) in paths.iter().zip(stamps.iter_mut()) {
-                *slot = FileStamp::read(p);
+                *slot = started.unchanged(p);
             }
         }
 
+        // A plan that finds nothing to do read every installed file.
+        let targets: std::collections::HashSet<_> = target_paths.iter().collect();
+        let gone = |stamp: &Option<FileStamp>| stamp.as_ref().is_none_or(|s| !s.exists);
+        if paths
+            .iter()
+            .zip(&stamps)
+            .any(|(path, stamp)| gone(stamp) && targets.contains(path))
+        {
+            return Ok(());
+        }
         // The stamp of a symlink is its own: watch what it points to as well.
         let mut next = 0;
         while let Some(path) = paths.get(next) {
@@ -463,7 +524,7 @@ mod native {
                 };
                 let target = path.parent().unwrap_or(path).join(target);
                 if !paths.contains(&target) {
-                    stamps.push(FileStamp::read(&target));
+                    stamps.push(started.unchanged(&target).filter(|s| s.exists));
                     paths.push(target);
                 }
             }
@@ -487,7 +548,7 @@ mod native {
         put_bytes(&mut buf, cfg.as_bytes());
         put_bytes(&mut buf, home.as_bytes());
         put_bytes(&mut buf, xdg.as_bytes());
-        put_bytes(&mut buf, environment().as_bytes());
+        put_bytes(&mut buf, started.environment.as_bytes());
         put_bytes(&mut buf, &plan_bytes);
         put_bytes(&mut buf, &plan_diags_bytes);
         put_bytes(&mut buf, &apply_diags_bytes);
@@ -647,7 +708,7 @@ mod native {
 }
 
 #[cfg(feature = "native")]
-pub(crate) use native::{is_skills_clean, save, try_load};
+pub(crate) use native::{is_skills_clean, save, try_load, Started};
 
 #[cfg(not(feature = "native"))]
 pub(crate) fn is_skills_clean(_ctx: &crate::context::Context) -> bool {
