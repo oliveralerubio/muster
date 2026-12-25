@@ -1855,3 +1855,179 @@ fn signed_quorum_counts_distinct_current_admins() {
         }
     }
 }
+
+/// A machine whose signed history goes from epoch 1 to `changes` + 1, with
+/// the pin of every epoch as the machine wrote it.
+fn long_history(changes: usize) -> (MusterEnv, Vec<Vec<u8>>) {
+    let env = MusterEnv::new();
+    ok(&env, &["init", "--yes"]);
+    let pin = || std::fs::read(state_dir(&env).join("trust.json")).unwrap();
+    let mut pins = vec![pin()];
+    for i in 0..changes {
+        add_secret(&env, &format!("native://team/s{i}"), "v");
+        pins.push(pin());
+    }
+    assert_eq!(state_epoch_on_disk(&env.config_dir()), changes as u64 + 1);
+    (env, pins)
+}
+
+/// Puts a `git` first on the machine's PATH that logs its arguments and then
+/// runs `script`, where `$real` is the actual git.
+fn wrap_git(env: &MusterEnv, script: &str) {
+    let real = std::path::Path::new(&support::host_path()).join("git");
+    env.fake_exe(
+        "git",
+        &format!(
+            "echo \"$*\" >> '{}'\nreal='{}'\n{script}\nexec \"$real\" \"$@\"",
+            env.path().join("git.log").display(),
+            real.display()
+        ),
+    );
+}
+
+/// The git commands one `secret get` runs, started from `pin` (`None`: no pin).
+fn git_commands(env: &MusterEnv, pin: Option<&[u8]>) -> Vec<String> {
+    let trust = state_dir(env).join("trust.json");
+    match pin {
+        Some(pin) => std::fs::write(&trust, pin).unwrap(),
+        None => std::fs::remove_file(&trust).unwrap(),
+    }
+    let log = env.path().join("git.log");
+    std::fs::write(&log, "").unwrap();
+    ok(env, &["secret", "get", "native://team/s0"]);
+    let log = std::fs::read_to_string(&log).unwrap();
+    log.lines().map(str::to_owned).collect()
+}
+
+#[test]
+fn a_pinned_machine_starts_no_more_git_processes_for_a_longer_history() {
+    let (short, short_pins) = long_history(3);
+    let (long, long_pins) = long_history(12);
+    wrap_git(&short, "");
+    wrap_git(&long, "");
+    let behind = |pins: &[Vec<u8>], n: usize| pins[pins.len() - 1 - n].clone();
+    let expected = git_commands(&short, Some(&behind(&short_pins, 2)));
+    assert!(
+        expected.iter().any(|c| c.contains(" log ")),
+        "the history was not read: {expected:?}"
+    );
+    for (what, commands) in [
+        (
+            "2 behind",
+            git_commands(&long, Some(&behind(&long_pins, 2))),
+        ),
+        (
+            "10 behind",
+            git_commands(&long, Some(&behind(&long_pins, 10))),
+        ),
+    ] {
+        assert_eq!(commands.len(), expected.len(), "{what}: {commands:#?}");
+        // The walk ended at the same pin the machine had before.
+        let pin: Value =
+            serde_json::from_slice(&std::fs::read(state_dir(&long).join("trust.json")).unwrap())
+                .unwrap();
+        assert_eq!(pin["epoch"], 13, "{what}: {pin}");
+    }
+    // A machine with no pin reads the full history and never the quick one.
+    let quick = |commands: &[String]| commands.iter().any(|c| c.contains("cat-file --batch"));
+    assert!(quick(&expected), "{expected:#?}");
+    let first_use = git_commands(&long, None);
+    assert!(!quick(&first_use), "{first_use:#?}");
+    assert!(first_use.iter().any(|c| c.contains("log --reverse")));
+}
+
+/// Git may die while it answers the batch, cut its output short or answer
+/// nonsense: the history is then read file by file. When that fails too, the
+/// state is refused; a shorter history is never taken as the whole one.
+#[test]
+fn a_git_that_dies_while_reading_the_history_never_shortens_it() {
+    let (env, pins) = long_history(6);
+    let current = pins.last().unwrap();
+    let trust = state_dir(&env).join("trust.json");
+    let log = env.path().join("git.log");
+    let run = |then: &str, more: &str| {
+        let script = format!("if [ \"$3 $4\" = 'cat-file --batch' ]; then\n{then}\nfi{more}");
+        wrap_git(&env, &script);
+        std::fs::write(&trust, &pins[1]).unwrap();
+        std::fs::write(&log, "").unwrap();
+    };
+    // A git that reads every request before it answers is a working one.
+    run("all=$(cat); echo \"$all\" | \"$real\" \"$@\"; exit", "");
+    ok(&env, &["secret", "get", "native://team/s0"]);
+    assert_eq!(&std::fs::read(&trust).unwrap(), current);
+    assert!(!std::fs::read_to_string(&log).unwrap().contains(" show "));
+
+    for then in [
+        "exit 1",
+        "\"$real\" \"$@\"; exit 1",
+        "\"$real\" \"$@\" | head -c 1500; exit 0",
+        "\"$real\" \"$@\"; echo more; exit 0",
+        "cat > /dev/null; echo '0123 blob 5000'; echo cut; exit 0",
+        "cat > /dev/null; echo '0123 blob nonsense'; exit 0",
+        "kill -9 $$",
+    ] {
+        run(then, "");
+        ok(&env, &["secret", "get", "native://team/s0"]);
+        assert_eq!(&std::fs::read(&trust).unwrap(), current, "{then}");
+        let commands = std::fs::read_to_string(&log).unwrap();
+        assert!(commands.contains(" show "), "{then}: {commands}");
+
+        run(then, "\nif [ \"$3\" = show ]; then exit 128; fi");
+        let (code, raw) = fail(&env, &["secret", "get", "native://team/s0"]);
+        assert_eq!(code, 5, "{raw}");
+        assert!(
+            raw.to_string()
+                .contains("epoch 3 is missing from the repository history"),
+            "{then}: {raw}"
+        );
+        assert_eq!(std::fs::read(&trust).unwrap(), pins[1], "{then}");
+    }
+}
+
+/// The state of epoch 4 is damaged or altered inside git's object store: a
+/// machine that has to check it is refused, one pinned after it is not.
+#[test]
+fn a_damaged_or_altered_state_in_the_middle_of_the_history_is_refused() {
+    let (env, pins) = long_history(6);
+    let config = env.config_dir();
+    let trust = state_dir(&env).join("trust.json");
+    let (commit, text) = git(&config, &["log", "--format=%H", "--", "fleet.state.json"])
+        .lines()
+        .map(|c| {
+            let text = git(&config, &["show", &format!("{c}:fleet.state.json")]);
+            (c.to_owned(), text)
+        })
+        .find(|(_, text)| payload_epoch(text) == 4)
+        .expect("epoch 4");
+    let object = |id: &str| config.join(".git/objects").join(&id[..2]).join(&id[2..]);
+    let state = object(&git(
+        &config,
+        &["rev-parse", &format!("{commit}:fleet.state.json")],
+    ));
+    // The altered state stored as a valid object, then put in the place of
+    // the real one: git serves it without noticing.
+    let mut altered: Value = serde_json::from_str(&text).unwrap();
+    altered["payload"]["governance"] = "0".repeat(64).into();
+    let file = env.path().join("altered.json");
+    std::fs::write(&file, altered.to_string()).unwrap();
+    let id = git(&config, &["hash-object", "-w", file.to_str().unwrap()]);
+    let altered = std::fs::read(object(&id)).unwrap();
+    let whole = std::fs::read(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for bytes in [&altered[..], &whole[..whole.len() / 2], b"junk", b""] {
+        std::fs::write(&state, bytes).unwrap();
+        std::fs::write(&trust, &pins[2]).unwrap();
+        let (code, raw) = fail(&env, &["secret", "get", "native://team/s0"]);
+        assert_eq!(code, 5, "{raw}");
+        assert!(
+            raw.to_string()
+                .contains("epoch 4 is missing from the repository history"),
+            "{raw}"
+        );
+        assert_eq!(std::fs::read(&trust).unwrap(), pins[2]);
+        // Epochs 5 to 7 are intact, and only they are needed from epoch 4 on.
+        std::fs::write(&trust, &pins[3]).unwrap();
+        ok(&env, &["secret", "get", "native://team/s0"]);
+        assert_eq!(&std::fs::read(&trust).unwrap(), pins.last().unwrap());
+    }
+}

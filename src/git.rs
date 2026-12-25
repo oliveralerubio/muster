@@ -469,34 +469,99 @@ pub fn push(dir: &Path) -> Result<(), MusterError> {
     check_network(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
 }
 
-/// Whether a [`push`] right after a [`pull`] in the same run would change
-/// nothing: that fetch saw exactly this commit as the remote's copy of the
+/// What one fetch of this process saw. It comes from that fetch's own output:
+/// `FETCH_HEAD` and the refs can be rewritten by any other git meanwhile.
+pub(crate) struct Served {
+    /// [`remote_settings`] from before the fetch.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    settings: String,
+    /// `<commit> <branch>` for each branch.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    branches: Vec<String>,
+}
+
+/// `git fetch origin`. `None` when git is too old (before 2.41) to say what
+/// the remote served; it then refuses the option before connecting.
+fn fetch(dir: &Path) -> Result<Option<Served>, MusterError> {
+    #[cfg(feature = "native")]
+    {
+        let settings = remote_settings(dir)?;
+        let args = ["fetch", "--porcelain", "--verbose", REMOTE];
+        let out = run_network(dir, &args)?;
+        if out.status.code() != Some(USAGE_ERROR) {
+            let branches = served_branches(&out.stdout, &format!("refs/remotes/{REMOTE}/"));
+            succeeded(&args, out)?;
+            return Ok(Some(Served { settings, branches }));
+        }
+    }
+    check_network(dir, &["fetch", "--quiet", REMOTE])?;
+    Ok(None)
+}
+
+/// Exit code of git for an option it does not know.
+#[cfg(feature = "native")]
+const USAGE_ERROR: i32 = 129;
+
+/// The branches in the output of `git fetch --porcelain --verbose`, one
+/// `<flag> <old commit> <new commit> <local ref>` per line.
+#[cfg(feature = "native")]
+fn served_branches(porcelain: &[u8], prefix: &str) -> Vec<String> {
+    String::from_utf8_lossy(porcelain)
+        .lines()
+        // `-` was pruned and `!` refused.
+        .filter(|line| !line.starts_with(['-', '!']))
+        .filter_map(|line| {
+            let mut fields = line.get(2..)?.splitn(3, ' ').skip(1);
+            let commit = fields.next()?;
+            let branch = fields.next()?.strip_prefix(prefix)?;
+            Some(format!("{commit} {branch}"))
+        })
+        .collect()
+}
+
+/// The settings that decide what `origin` is and what a push sends there, as
+/// `<key>\n<value>` entries ending in a NUL.
+#[cfg(feature = "native")]
+fn remote_settings(dir: &Path) -> Result<String, MusterError> {
+    let keys = r"^(remote\.origin\.|url\.|push\.followtags$)";
+    let out = run(dir, &["config", "-z", "--get-regexp", keys])?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether a [`push`] after the [`pull_served`] that returned `served` would
+/// change nothing: the remote had exactly this commit as its copy of the
 /// branch, the upstream is already set, and pushes go where it fetched from.
 /// When in doubt, `false`: git then decides as always.
 #[cfg(feature = "native")]
-pub fn nothing_to_push(dir: &Path) -> bool {
-    check_nothing_to_push(dir).unwrap_or(false)
+pub(crate) fn nothing_to_push(dir: &Path, served: &Served) -> bool {
+    check_nothing_to_push(dir, served).unwrap_or(false)
 }
 
 /// The in-memory git has no connections to save.
 #[cfg(not(feature = "native"))]
-pub fn nothing_to_push(_: &Path) -> bool {
+pub(crate) fn nothing_to_push(_: &Path, _: &Served) -> bool {
     false
 }
 
 #[cfg(feature = "native")]
-fn check_nothing_to_push(dir: &Path) -> Result<bool, MusterError> {
+fn check_nothing_to_push(dir: &Path, served: &Served) -> Result<bool, MusterError> {
     let branch = current_branch(dir)?;
     let head = head_commit(dir)?;
-    // What the last fetch was served, one `<commit>\t[not-for-merge]\t<what>`
-    // per line. The tracking ref alone would hide a branch the remote lost.
-    let fetched =
-        crate::platform::fs::read_to_string(git_path(dir, "FETCH_HEAD")?).unwrap_or_default();
-    let what = format!("branch '{branch}' of ");
-    let served = fetched.lines().any(|line| {
-        let mut fields = line.splitn(3, '\t');
-        fields.next() == Some(&head) && fields.nth(1).is_some_and(|w| w.starts_with(&what))
-    });
+    let mut urls = 0;
+    let mut refspecs = Vec::new();
+    for entry in served.settings.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        match key {
+            "remote.origin.url" => urls += 1,
+            "remote.origin.fetch" => refspecs.push(value),
+            // They send a push somewhere else, or more than this branch.
+            "remote.origin.pushurl" | "remote.origin.mirror" | "push.followtags" => {
+                return Ok(false)
+            }
+            _ if key.ends_with(".pushinsteadof") => return Ok(false),
+            _ => {}
+        }
+    }
     let tracking = format!("refs/remotes/{REMOTE}/{branch}");
     let refs = run(
         dir,
@@ -512,14 +577,11 @@ fn check_nothing_to_push(dir: &Path) -> Result<bool, MusterError> {
         format!("{head} {tracking}").as_str(),
         format!("{head} ").as_str(),
     ]);
-    // Settings that send a push somewhere else, or more than this branch.
-    let elsewhere = r"^(remote\.origin\.(pushurl|mirror)|push\.followtags|url\..*\.pushinsteadof)$";
-    let settings = run(dir, &["config", "--name-only", "--get-regexp", elsewhere])?;
-    let urls = run(dir, &["config", "--get-all", "remote.origin.url"])?;
-    Ok(served
-        && published
-        && settings.status.code() == Some(1)
-        && String::from_utf8_lossy(&urls.stdout).lines().count() == 1)
+    Ok(published
+        && served.branches.contains(&format!("{head} {branch}"))
+        && urls == 1
+        && refspecs == ["+refs/heads/*:refs/remotes/origin/*"]
+        && remote_settings(dir)? == served.settings)
 }
 
 /// Whether `error` is a [`push`] git refused because the remote gained commits
@@ -535,19 +597,30 @@ pub fn push_was_behind(error: &MusterError) -> bool {
 /// an unborn repository aligns its HEAD with the remote's branch; a repository
 /// with its own history is refused by name instead of silently looking empty.
 pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
-    pull_after(None, dir)
+    pull_after(None, dir).map(|(pulled, _)| pulled)
 }
 
-/// [`pull`] that skips its fetch when [`Prefetched::found_nothing_new`].
+/// [`pull`] that skips its fetch when [`Prefetched::if_nothing_new`]. Also
+/// returns what the remote served, when git can tell.
 pub(crate) fn pull_after(
-    prefetched: Option<&Prefetched>,
+    prefetched: Option<Prefetched>,
     dir: &Path,
-) -> Result<Pulled, MusterError> {
+) -> Result<(Pulled, Option<Served>), MusterError> {
     require_remote(dir)?;
     ensure_no_pending_operation(dir)?;
-    if !prefetched.is_some_and(|p| p.found_nothing_new(dir)) {
-        check_network(dir, &["fetch", "--quiet", REMOTE])?;
-    }
+    let served = match prefetched {
+        Some(prefetched) => prefetched.if_nothing_new(dir)?,
+        None => None,
+    };
+    let served = match served {
+        Some(served) => Some(served),
+        None => fetch(dir)?,
+    };
+    integrate(dir).map(|pulled| (pulled, served))
+}
+
+/// The local half of a [`pull`]: brings the fetched branch into this one.
+fn integrate(dir: &Path) -> Result<Pulled, MusterError> {
     let branch = current_branch(dir)?;
     let upstream = format!("{REMOTE}/{branch}");
     let upstream_ref = format!("refs/remotes/{upstream}");
@@ -589,7 +662,7 @@ pub(crate) fn pull_after(
                 dir,
                 &["symbolic-ref", "HEAD", &format!("refs/heads/{aligned}")],
             )?;
-            return pull(dir);
+            return integrate(dir);
         }
         return Err(MusterError::Operational(format!(
             "the remote serves {served} but this repository is on {branch} with its own \
@@ -632,24 +705,29 @@ pub(crate) fn pull_after(
     Ok(Pulled::Updated)
 }
 
-/// What a [`prefetch`] was asked for: the settings of the remote.
+/// What a [`prefetch`] asked and what it was told.
 #[cfg(feature = "native")]
-pub(crate) struct Prefetched(String);
+pub(crate) struct Prefetched {
+    /// [`remote_settings`] from before the download.
+    settings: String,
+    /// `<commit> <branch>` for each branch the remote served, from the
+    /// output of that very download: other processes can move its refs.
+    branches: Result<Vec<String>, MusterError>,
+}
 
 /// Downloads what a [`pull`] is about to ask for, without the mutation lock.
 /// It only adds objects and moves the refs below [`INCOMING`], so no command
 /// sees a difference, and the pull still fetches for itself unless
-/// [`Prefetched::found_nothing_new`]. `None` when it could not help. An error
-/// is the remote's: the pull would meet the same one.
+/// [`Prefetched::if_nothing_new`]. `None` when it could not help.
 #[cfg(feature = "native")]
-pub(crate) fn prefetch(dir: &Path) -> Result<Option<Prefetched>, MusterError> {
-    let settings = remote_settings(dir)?;
+pub(crate) fn prefetch(dir: &Path) -> Option<Prefetched> {
+    let settings = remote_settings(dir).ok()?;
     let mut refspecs = settings
         .split('\0')
         .filter_map(|entry| entry.strip_prefix("remote.origin.fetch\n"));
     let usual = "+refs/heads/*:refs/remotes/origin/*";
     if (refspecs.next(), refspecs.next()) != (Some(usual), None) {
-        return Ok(None);
+        return None;
     }
     let refspec = format!("+refs/heads/*:{INCOMING}*");
     let args = [
@@ -659,7 +737,10 @@ pub(crate) fn prefetch(dir: &Path) -> Result<Option<Prefetched>, MusterError> {
         "-c",
         "maintenance.auto=false",
         "fetch",
-        "--quiet",
+        "--porcelain",
+        "--verbose",
+        // Another command may be fetching right now, and that file is shared.
+        "--no-write-fetch-head",
         "--no-tags",
         "--prune",
         // Empty: the remote-tracking refs stay as they are.
@@ -667,36 +748,49 @@ pub(crate) fn prefetch(dir: &Path) -> Result<Option<Prefetched>, MusterError> {
         REMOTE,
         &refspec,
     ];
-    match check_network(dir, &args) {
-        Ok(()) => Ok(Some(Prefetched(settings))),
+    let out = run_network(dir, &args).ok()?;
+    // git before 2.41 refuses `--porcelain` before connecting.
+    if out.status.code() == Some(USAGE_ERROR) {
+        return None;
+    }
+    let branches = served_branches(&out.stdout, INCOMING);
+    match succeeded(&args, out) {
         // Its own refs were in the way (a killed download still running).
-        Err(e) if e.to_string().contains(INCOMING) => Ok(None),
-        Err(e) => Err(e),
+        Err(e) if e.to_string().contains(INCOMING) => None,
+        done => Some(Prefetched {
+            settings,
+            branches: done.map(|()| branches),
+        }),
     }
 }
 
 #[cfg(feature = "native")]
 impl Prefetched {
-    /// Whether the remote served exactly what this repository already had
-    /// fetched, and still would be asked for the same: fetching again would
-    /// change nothing.
-    pub(crate) fn found_nothing_new(&self, dir: &Path) -> bool {
-        let branches = |prefix: &str| {
-            let format = "--format=%(objectname) %(refname)";
-            let out = run(dir, &["for-each-ref", format, prefix]).ok()?;
-            let text = String::from_utf8(out.stdout).ok()?;
-            let head = format!(" {prefix}HEAD");
-            out.status.success().then(|| {
-                text.lines()
-                    .filter(|line| !line.ends_with(&head))
-                    .map(|line| line.replacen(prefix, "", 1))
-                    .collect::<Vec<_>>()
-            })
-        };
-        let served = branches(INCOMING).unwrap_or_default();
-        !served.is_empty()
-            && Some(served) == branches(&format!("refs/remotes/{REMOTE}/"))
-            && remote_settings(dir).is_ok_and(|now| now == self.0)
+    /// What the remote served, if that is exactly what this repository already
+    /// had fetched and it still would be asked for the same: fetching again
+    /// would change nothing. An error of the download is only the pull's own when
+    /// the remote is still the one that caused it.
+    fn if_nothing_new(self, dir: &Path) -> Result<Option<Served>, MusterError> {
+        if !remote_settings(dir).is_ok_and(|now| now == self.settings) {
+            return Ok(None);
+        }
+        let mut served = self.branches?;
+        let prefix = format!("refs/remotes/{REMOTE}/");
+        let format = "--format=%(objectname) %(refname)";
+        let out = run(dir, &["for-each-ref", format, &prefix])?;
+        let refs = String::from_utf8_lossy(&out.stdout);
+        let mut tracked: Vec<String> = refs
+            .lines()
+            .map(|line| line.replacen(&prefix, "", 1))
+            .filter(|line| !line.ends_with(" HEAD"))
+            .collect();
+        served.sort();
+        tracked.sort();
+        let nothing_new = out.status.success() && !served.is_empty() && served == tracked;
+        Ok(nothing_new.then_some(Served {
+            settings: self.settings,
+            branches: served,
+        }))
     }
 }
 
@@ -706,17 +800,9 @@ pub(crate) enum Prefetched {}
 
 #[cfg(not(feature = "native"))]
 impl Prefetched {
-    fn found_nothing_new(&self, _: &Path) -> bool {
-        match *self {}
+    fn if_nothing_new(self, _: &Path) -> Result<Option<Served>, MusterError> {
+        match self {}
     }
-}
-
-/// The settings that decide what `origin` is, as git prints them.
-#[cfg(feature = "native")]
-fn remote_settings(dir: &Path) -> Result<String, MusterError> {
-    let keys = r"^(remote\.origin|url)\.";
-    let out = run(dir, &["config", "-z", "--get-regexp", keys])?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Transports git may use for skill sources: https, ssh and local files only.
@@ -733,16 +819,11 @@ const SOURCE_TRANSPORT: [&str; 8] = [
 
 /// Shallow copy of `url` at `git_ref` (default: the remote HEAD) in `dest`:
 /// `git clone --depth 1` the first time, then `git fetch --depth 1` and a
-/// forced checkout of `FETCH_HEAD`. Returns the checked-out commit.
+/// forced checkout of `FETCH_HEAD`. `git clone` does not accept a commit id as
+/// the ref, so that one starts from an empty repository. Returns the
+/// checked-out commit.
 pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<String, MusterError> {
-    if is_repo(dest) {
-        check(dest, &["remote", "set-url", "--", REMOTE, url])?;
-        let target = git_ref.unwrap_or("HEAD");
-        let mut args = SOURCE_TRANSPORT.to_vec();
-        args.extend(["fetch", "--quiet", "--depth", "1", "--", REMOTE, target]);
-        check_network(dest, &args)?;
-        check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
-    } else {
+    if !is_repo(dest) {
         if crate::platform::exists(&dest) {
             crate::platform::fs::remove_dir_all(dest)
                 .map_err(|e| MusterError::Operational(format!("{}: {e}", dest.display())))?;
@@ -751,14 +832,24 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
         crate::platform::fs::create_dir_all(parent)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", parent.display())))?;
         let dest_text = dest.to_string_lossy();
-        let mut args = SOURCE_TRANSPORT.to_vec();
-        args.extend(["clone", "--quiet", "--depth", "1"]);
-        if let Some(r) = git_ref {
-            args.extend(["--branch", r]);
+        if git_ref.is_none() {
+            let mut args = SOURCE_TRANSPORT.to_vec();
+            args.extend(["clone", "--quiet", "--depth", "1", "--", url, &dest_text]);
+            check_network(parent, &args)?;
+            return head_commit(dest);
         }
-        args.extend(["--", url, &dest_text]);
-        check_network(parent, &args)?;
+        // `clone --branch` takes only the short name of a branch or tag. The
+        // fetch below takes any ref, and is what every later update runs.
+        check(parent, &["init", "--quiet", "--", &dest_text])?;
     }
+    // Unlike `remote set-url`, this also works in a new repository.
+    let key = format!("remote.{REMOTE}.url");
+    check(dest, &["config", "--replace-all", "--", &key, url])?;
+    let target = git_ref.unwrap_or("HEAD");
+    let mut args = SOURCE_TRANSPORT.to_vec();
+    args.extend(["fetch", "--quiet", "--depth", "1", "--", REMOTE, target]);
+    check_network(dest, &args)?;
+    check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
     head_commit(dest)
 }
 
@@ -1291,17 +1382,22 @@ fn check(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
 /// [`check`] for a command that talks to a remote: one that goes silent fails
 /// instead of blocking this machine for good.
 fn check_network(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
+    succeeded(args, run_network(dir, args)?)
+}
+
+fn run_network(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
     #[cfg(feature = "native")]
-    let limits = silence_limits(dir);
+    let limits = silence_limits(dir, args);
     #[cfg(not(feature = "native"))]
     let limits = [];
-    succeeded(args, run_with(dir, args, &limits)?)
+    run_with(dir, args, &limits)
 }
 
 /// Plain `ssh` plus the limits the user's ssh config leaves unset (`ssh -G`
 /// reads it without connecting). They measure silence, not duration: a slow
 /// link that still answers is never cut. A jump host's own handshake counts as
-/// connecting, so it gets longer. git appends the arguments.
+/// connecting, so it gets longer. An explicit `ServerAliveInterval 0` reads
+/// like the default there and gets the limit too. git appends the arguments.
 #[cfg(feature = "native")]
 const SSH_WITH_LIMITS: &str = r#"muster_ssh() {
   set_=$(ssh -G "$@" </dev/null 2>/dev/null | tr '\n' ';')
@@ -1318,18 +1414,15 @@ const SSH_WITH_LIMITS: &str = r#"muster_ssh() {
 /// Environment that makes git give up on a remote that stays silent for about
 /// a minute. Whatever the user configured for ssh or http is left alone.
 #[cfg(feature = "native")]
-fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
-    let keys = r"^(core\.sshcommand|ssh\.variant|http\.(.*\.)?lowspeed(limit|time))$";
+fn silence_limits(dir: &Path, args: &[&str]) -> Vec<(&'static str, &'static str)> {
+    let keys = r"^(core\.sshcommand|ssh\.variant)$";
     let configured = match run(dir, &["config", "--name-only", "--get-regexp", keys]) {
         // Exit code 1: none of them is set.
-        Ok(out) if matches!(out.status.code(), Some(0 | 1)) => {
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        }
-        _ => return Vec::new(),
+        Ok(out) => out.status.code() != Some(1),
+        Err(_) => return Vec::new(),
     };
     let set = |key: &str| std::env::var_os(key).is_some();
-    let own_http = configured.lines().any(|key| key.starts_with("http."));
-    let own_ssh = configured.lines().any(|key| !key.starts_with("http."))
+    let own_ssh = configured
         || set("GIT_SSH")
         || set("GIT_SSH_VARIANT")
         // Plain `ssh` is what git runs by default.
@@ -1341,7 +1434,8 @@ fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
             ("GIT_SSH_VARIANT", "ssh"),
         ]);
     }
-    if !(own_http || set("GIT_HTTP_LOW_SPEED_LIMIT") || set("GIT_HTTP_LOW_SPEED_TIME")) {
+    let own_http = set("GIT_HTTP_LOW_SPEED_LIMIT") || set("GIT_HTTP_LOW_SPEED_TIME");
+    if !own_http && http_limits_unset(dir, args) {
         // One byte per second: a server that is still working sends keepalives.
         limits.extend([
             ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
@@ -1349,6 +1443,34 @@ fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
         ]);
     }
     limits
+}
+
+/// Whether `args` talks to http(s) servers for which the user set no limit of
+/// their own. `http.<url>.lowSpeedTime` counts only for the servers it names.
+#[cfg(feature = "native")]
+fn http_limits_unset(dir: &Path, args: &[&str]) -> bool {
+    // Both apply the user's `url.<base>.insteadOf` and connect to nobody.
+    let urls = if args.contains(&"push") {
+        run(dir, &["remote", "get-url", "--push", "--all", REMOTE])
+    } else {
+        let remote = args.iter().skip_while(|arg| **arg != "--").nth(1);
+        run(
+            dir,
+            &["ls-remote", "--get-url", "--", remote.unwrap_or(&REMOTE)],
+        )
+    };
+    let Some(urls) = urls.ok().filter(|out| out.status.success()) else {
+        return false;
+    };
+    String::from_utf8_lossy(&urls.stdout).lines().all(|url| {
+        url.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("http"))
+            && run(dir, &["config", "--get-urlmatch", "http", url]).is_ok_and(|out| {
+                matches!(out.status.code(), Some(0 | 1))
+                    && !String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|setting| setting.starts_with("http.lowspeed"))
+            })
+    })
 }
 
 fn succeeded(args: &[&str], out: Output) -> Result<(), MusterError> {
@@ -1402,6 +1524,82 @@ pub fn file_at(dir: &Path, commit: &str, path: &str) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Hands `visit` the file `path` as of each of `commits`, in order, as
+/// [`file_at`] would read it (`None`: git says it is missing), all from one
+/// `git cat-file --batch`. `None` when anything else happens, possibly after
+/// some calls to `visit`: what it was given is then incomplete.
+///
+/// Every request is written, and git's input closed, by a thread of its own:
+/// as with [`file_at`], the only wait is for git to finish its output.
+#[cfg(feature = "native")]
+pub(crate) fn each_file_at(
+    dir: &Path,
+    commits: &[&str],
+    path: &str,
+    visit: &mut dyn FnMut(Option<String>),
+) -> Option<()> {
+    use std::process::Stdio;
+    let requests: Vec<String> = commits.iter().map(|c| format!("{c}:{path}")).collect();
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+    std::thread::scope(|scope| {
+        let input = requests.join("\n") + "\n";
+        scope.spawn(move || {
+            // A git that stops reading also cuts its output short.
+            let _ = stdin.map(|mut pipe| std::io::Write::write_all(&mut pipe, input.as_bytes()));
+        });
+        let read = read_batch(&mut std::io::BufReader::new(stdout?), &requests, visit);
+        if read.is_none() {
+            let _ = child.kill();
+        }
+        let ended_well = child.wait().is_ok_and(|status| status.success());
+        read.filter(|()| ended_well)
+    })
+}
+
+/// The replies of `git cat-file --batch` to `requests`, and nothing after
+/// them: `<object> blob <size>`, the bytes and a newline, or `<request>
+/// missing`.
+#[cfg(feature = "native")]
+pub(crate) fn read_batch(
+    out: &mut dyn std::io::BufRead,
+    requests: &[String],
+    visit: &mut dyn FnMut(Option<String>),
+) -> Option<()> {
+    use std::io::Read;
+    for request in requests {
+        let mut header = Vec::new();
+        out.read_until(b'\n', &mut header).ok()?;
+        let header = std::str::from_utf8(&header).ok()?.strip_suffix('\n')?;
+        if header.strip_suffix(" missing") == Some(request.as_str()) {
+            visit(None);
+            continue;
+        }
+        let [_, "blob", size] = header.split(' ').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let size: u64 = size.parse().ok()?;
+        // Grows with what arrives: a damaged object can claim any size.
+        let mut bytes = Vec::new();
+        (&mut *out).take(size).read_to_end(&mut bytes).ok()?;
+        let mut end = [0];
+        out.read_exact(&mut end).ok()?;
+        if bytes.len() as u64 != size || end != *b"\n" {
+            return None;
+        }
+        visit(Some(String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    out.fill_buf().ok()?.is_empty().then_some(())
 }
 
 /// Every commit touching `path`, oldest first.
@@ -1655,5 +1853,102 @@ mod fast_git_tests {
 
         std::fs::write(&cfg, "[include]\n\tpath = extra.cfg\n").unwrap();
         assert_eq!(fast_has_remote_origin(dir.path()), None);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod batch_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = run(dir, args).unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn commit_all(dir: &Path) -> String {
+        git(dir, &["add", "-A"]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(dir, &[&id[..], &["commit", "-qm", "c"]].concat());
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn batch(dir: &Path, commits: &[&str], path: &str) -> Option<Vec<Option<String>>> {
+        let mut files = Vec::new();
+        each_file_at(dir, commits, path, &mut |file| files.push(file))?;
+        Some(files)
+    }
+
+    /// Every kind of path gives what `git show` gives, or no answer at all.
+    #[test]
+    fn a_batch_reads_what_git_show_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("plain"), "one\n\ntwo missing\n").unwrap();
+        std::fs::write(dir.join("empty"), "").unwrap();
+        std::fs::write(dir.join("no newline"), "x").unwrap();
+        std::fs::write(dir.join("binary"), [0, 255, 10, 13, 0]).unwrap();
+        std::fs::write(dir.join("big"), "0123456789abcde\n".repeat(200_000)).unwrap();
+        std::fs::write(dir.join("ñ blob 3"), "looks like a header").unwrap();
+        std::os::unix::fs::symlink("plain", dir.join("link")).unwrap();
+        let commit = commit_all(dir);
+        let absent = "0".repeat(40);
+        // More requests than a pipe holds, against replies that do not fit.
+        let commits = [commit.as_str(), &absent, &commit].repeat(3);
+        for path in [
+            "plain",
+            "empty",
+            "no newline",
+            "binary",
+            "big",
+            "ñ blob 3",
+            "link",
+            "gone",
+            "gone missing",
+        ] {
+            let shown: Vec<_> = commits.iter().map(|c| file_at(dir, c, path)).collect();
+            assert_eq!(batch(dir, &commits, path), Some(shown), "{path}");
+        }
+        let many = vec![commit.as_str(); 5_000];
+        assert_eq!(batch(dir, &many, "plain").unwrap().len(), many.len());
+        assert_eq!(batch(dir, &[], "plain"), None);
+
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        for name in ["folder/file", "a\nb", "cr\r"] {
+            std::fs::write(dir.join(name), "odd").unwrap();
+        }
+        let commit = commit_all(dir);
+        for path in ["folder", "a\nb", "cr\r"] {
+            let read = batch(dir, &[&commit], path);
+            assert!(!matches!(&read, Some(f) if f.iter().any(Option::is_some)));
+        }
+    }
+
+    /// Only whole files and git's own `missing` line count, and all of them.
+    #[test]
+    fn replies_cut_at_any_byte_are_refused() {
+        let requests = ["c:p".to_owned(), "d:p".to_owned()];
+        let read = |bytes: &[u8]| {
+            let mut files = Vec::new();
+            read_batch(&mut &bytes[..], &requests, &mut |file| files.push(file)).map(|()| files)
+        };
+        let whole = b"0123 blob 5\nab\ncd\nd:p missing\n";
+        assert_eq!(read(whole), Some(vec![Some("ab\ncd".into()), None]));
+        for cut in 0..whole.len() {
+            assert_eq!(read(&whole[..cut]), None, "cut at {cut}");
+        }
+        for first in [
+            "d:p missing\n",
+            "c:p ambiguous\n",
+            "0123 submodule\n",
+            "0123 tree 0\n\n",
+            "0123 blob -1\n\n",
+            "0123 blob 18446744073709551615\nab\n",
+            "0123 blob 1\nabc\n",
+            "c:p missing\nc:p missing\n",
+        ] {
+            assert_eq!(read(format!("{first}d:p missing\n").as_bytes()), None);
+        }
     }
 }

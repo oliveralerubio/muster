@@ -140,3 +140,55 @@ fn settings_that_change_where_a_push_goes_keep_the_push() {
         assert_eq!(machine.sync(&[]), "fetch", "{key} removed");
     }
 }
+
+/// Puts a `git` in front of the real one that runs `script` with `$real`.
+fn wrap_git(machine: &Machine, script: &str) {
+    let bin = machine.env.bin.display();
+    // The rest of PATH: the fake ssh stays reachable, this wrapper does not.
+    let real = format!("PATH=\"${{PATH#{bin}:}}\" git");
+    let script = script.replace("$real", &real);
+    machine
+        .env
+        .fake_exe("git", &format!("dir={bin}/..\n{script}"));
+}
+
+/// Another sync can still be downloading from the previous remote: whatever it
+/// writes into the repository after this fetch says nothing about the new one.
+#[test]
+fn a_fetch_of_another_process_does_not_count() {
+    let machine = Machine::new();
+    let new = machine.env.path().join("new.git");
+    std::fs::create_dir(&new).unwrap();
+    git(
+        &new,
+        &["init", "--quiet", "--bare", "--initial-branch=main"],
+    );
+    let config = machine.env.config_dir();
+    let head = git(&config, &["rev-parse", "HEAD"]);
+    let late = format!("{head}\t\tbranch 'main' of ssh://fakehost/fleet\n");
+    std::fs::write(machine.env.path().join("late"), late).unwrap();
+    wrap_git(
+        &machine,
+        &format!(
+            "case \" $* \" in *\" fetch \"*) $real \"$@\" || exit; cat \"$dir/late\" > '{}/.git/FETCH_HEAD'; exit ;; esac\n\
+             $real \"$@\"",
+            config.display()
+        ),
+    );
+    let url = format!("ssh://fakehost{}", new.display());
+    assert_eq!(machine.sync(&["--remote", &url]), "fetch push");
+    assert_eq!(git(&new, &["rev-parse", "refs/heads/main"]), head);
+}
+
+/// git before 2.41 cannot say what a fetch was served.
+#[test]
+fn an_older_git_pushes_as_always() {
+    let machine = Machine::new();
+    wrap_git(
+        &machine,
+        "case \" $* \" in *\" --porcelain --verbose \"*) echo \"error: unknown option\" >&2; exit 129 ;; esac\n\
+         $real \"$@\"",
+    );
+    assert_eq!(machine.sync(&[]), "fetch push");
+    machine.assert_published();
+}

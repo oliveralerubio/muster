@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+#[global_allocator]
+static ALLOCATOR: muster_alloc::Allocator = muster_alloc::ALLOCATOR;
+
 fn main() {
     // Before any thread starts: the environment is changed only here.
     muster::git::repair_empty_ssh_command();

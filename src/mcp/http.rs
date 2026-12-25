@@ -138,6 +138,8 @@ pub fn serve(globals: Globals, params: &Params) -> i32 {
         max_response_bytes: params.get_int("max-response-bytes"),
         sessions: Mutex::new(HashMap::new()),
     });
+    #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+    muster_alloc::return_freed_memory_at_once();
     let workers: Vec<_> = (0..WORKERS)
         .map(|_| {
             let server = Arc::clone(&server);

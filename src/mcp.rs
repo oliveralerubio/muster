@@ -318,6 +318,8 @@ fn type_matches(kind: ParamKind, value: &Value) -> bool {
 
 /// Serve until stdin reaches EOF (exit 0). SIGINT is handled in `main` (130).
 pub fn serve(globals: Globals, pinned: Option<String>) -> i32 {
+    #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+    muster_alloc::return_freed_memory_at_once();
     let pinned_id = if let Some(ref a) = pinned {
         match client_agent(a).or_else(|| crate::adapters::resolve_agent_id(a)) {
             Some(id) => Some(id),

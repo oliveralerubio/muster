@@ -123,8 +123,9 @@ fn the_users_own_ssh_command_runs_as_it_is() {
 }
 
 #[test]
-fn network_commands_and_only_those_get_an_http_limit() {
+fn http_servers_without_a_limit_of_their_own_get_one() {
     let machine = Machine::new();
+    let config = machine.env.config_dir();
     let log = machine.env.path().join("git.log");
     machine.env.fake_exe(
         "git",
@@ -133,42 +134,52 @@ fn network_commands_and_only_those_get_an_http_limit() {
              echo \"$kind ${{GIT_HTTP_LOW_SPEED_LIMIT-unset}} ${{GIT_HTTP_LOW_SPEED_TIME-unset}}\" >> '{}'\n\
              PATH='{}' exec git \"$@\"",
             log.display(),
-            // The fake ssh stays reachable for git.
-            machine.env.path_var().replacen(
-                machine.env.bin.to_str().unwrap(),
-                &support::host_path(),
-                1
-            )
+            support::host_path()
         ),
     );
+    // Nothing listens there, so each command fails after one attempt.
+    let url = "http://127.0.0.1:1/fleet.git";
+    git(&config, &["remote", "set-url", "origin", url]);
     let limits = |env: &[(&str, &str)]| {
         std::fs::write(&log, "").unwrap();
-        // Something to publish, so that every sync also pushes.
-        let note = machine.env.config_dir().join("note");
-        std::fs::write(note, format!("{env:?}{:?}", std::time::Instant::now())).unwrap();
-        let own = machine.env.bin.join("own-ssh");
-        let mut env = env.to_vec();
-        env.push(("GIT_SSH_COMMAND", own.to_str().unwrap()));
-        machine.sync(UNSET, &env);
+        for flag in ["--pull", "--push"] {
+            let mut cmd = machine.env.run(&["--yes", "sync", flag]);
+            for key in ["GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME"] {
+                cmd.env_remove(key);
+            }
+            cmd.envs(env.iter().copied()).assert().failure();
+        }
         let text = std::fs::read_to_string(&log).unwrap();
-        let (network, local): (Vec<&str>, Vec<&str>) =
-            text.lines().partition(|l| !l.starts_with("local "));
-        assert!(!local.is_empty() && !network.is_empty(), "{text}");
-        if env.len() == 1 {
+        let (local, mut network): (Vec<&str>, Vec<&str>) =
+            text.lines().partition(|l| l.starts_with("local "));
+        if env.is_empty() {
             assert!(local.iter().all(|l| l.ends_with(" unset unset")), "{text}");
         }
-        let mut network: Vec<String> = network.into_iter().map(str::to_owned).collect();
-        // How often a sync fetches or pushes is not what this is about.
         network.dedup();
-        network
+        network.join(", ")
     };
-    assert_eq!(limits(&[]), ["fetch 1 60", "push 1 60"]);
+    let (limited, untouched) = (
+        "fetch 1 60, push 1 60",
+        "fetch unset unset, push unset unset",
+    );
+    assert_eq!(limits(&[]), limited);
     let own = [("GIT_HTTP_LOW_SPEED_TIME", "900")];
-    assert_eq!(limits(&own), ["fetch unset 900", "push unset 900"]);
-    let config = machine.env.config_dir();
-    let key = "http.https://example.com/.lowSpeedLimit";
-    git(&config, &["config", key, "10"]);
-    assert_eq!(limits(&[]), ["fetch unset unset", "push unset unset"]);
+    assert_eq!(limits(&own), "fetch unset 900, push unset 900");
+    // A setting counts for the servers it names and for no other.
+    for (key, expected) in [
+        ("http.https://example.com/.lowSpeedTime", limited),
+        ("http.http://127.0.0.1:1/.lowSpeedTime", untouched),
+        ("http.lowSpeedLimit", untouched),
+    ] {
+        git(&config, &["config", key, "90"]);
+        assert_eq!(limits(&[]), expected, "{key}");
+        git(&config, &["config", "--unset", key]);
+    }
+    // The server is the one git really connects to.
+    git(&config, &["remote", "set-url", "origin", "gh:fleet.git"]);
+    let base = "url.http://127.0.0.1:1/.insteadOf";
+    git(&config, &["config", base, "gh:"]);
+    assert_eq!(limits(&[]), limited);
 }
 
 #[test]

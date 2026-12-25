@@ -645,6 +645,13 @@ fn parse_stat_cache(raw: &[u8]) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
     for _ in 0..8 {
         take_bytes(&mut pos);
     }
+    // Digests of recent files: path, SHA-256.
+    let count = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+    pos += 4;
+    for _ in 0..count {
+        take_bytes(&mut pos);
+        pos += 32;
+    }
     let header = raw[..pos].to_vec();
     let count = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
     pos += 4;
@@ -669,7 +676,7 @@ fn stat_cache_from_an_older_muster_does_not_hide_new_render_output() {
     env.run(&["plan"]).assert().success();
     let cache = env.path().join(".local/state/muster/converged-cache.bin");
     let raw = std::fs::read(&cache).expect("a converged plan writes the stat cache");
-    assert_eq!(&raw[..8], b"MSTRSC03");
+    assert_eq!(&raw[..8], b"MSTRSC04");
     let (header, entries) = parse_stat_cache(&raw);
     let exe = env!("CARGO_BIN_EXE_muster");
     assert!(

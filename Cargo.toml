@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/muster-wasm"]
+members = ["crates/muster-alloc", "crates/muster-wasm"]
 exclude = ["fuzz"]
 resolver = "2"
 
@@ -50,6 +50,10 @@ qrcode = { version = "0.14", optional = true, default-features = false, features
 # Blocking HTTPS client for `muster cloud` (rustls, no OpenSSL).
 ureq = { version = "3.5", optional = true, default-features = false, features = ["rustls", "json"] }
 snow = { version = "0.9", optional = true }
+
+# The static Linux binary only: jemalloc instead of musl's slow allocator.
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+muster-alloc = { path = "crates/muster-alloc" }
 
 [features]
 default = ["native"]
