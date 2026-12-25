@@ -911,6 +911,7 @@ Changes state: no.
 |---|---|---|---|
 | `--project` | `string` | no | Apply the project layer in DIR/.muster/muster.toml to DIR's project files |
 | `--explain` | `bool` | no | Also report the layer precedence and the layers that apply |
+| `--unchanged` | `int` | no | List at most this many unchanged files per agent, and add `unchanged` with how many there are (default: list them all). Changed and drifted files are always listed |
 
 ## `profile`
 

@@ -430,6 +430,71 @@ async function testProfileSaveIsGatedOnPreview() {
   setResponder();
 }
 
+async function testPlanPreviewDrawsChangesAndCountsTheRest() {
+  const file = (n) => ({ path: `/home/.claude/skills/s/${n}.md`, action: "unchanged", changed: false, drift: false, private: false, diff: "" });
+  const changed = { path: "/home/.claude/CLAUDE.md", action: "modify", changed: true, drift: false, private: false, diff: "+new line" };
+  const drifted = { ...file(0), path: "/home/.claude/drifted.md", drift: true };
+  const total = { claude: 8423, codex: 1, pi: 0 };
+  // Like the server: changed and drifted files, and the first unchanged ones.
+  const plan = (keep) => ({
+    target: "global", changes: 1,
+    agents: Object.entries(total).map(([id, unchanged]) => ({
+      id, status: id === "claude" ? "planned" : "unchanged", unchanged,
+      files: [...(id === "claude" ? [changed, drifted] : []), ...Array.from({ length: Math.min(keep, unchanged) }, (_, i) => file(i + 1))],
+    })),
+  });
+  const answer = (call) => {
+    const keep = call.path.match(/^plan\?unchanged=(\d+)$/);
+    return { ok: true, diagnostics: [], result: keep ? plan(Number(keep[1])) : {} };
+  };
+  setResponder(answer);
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const rows = () => {
+    const all = [];
+    const walk = (node) => {
+      if (!(node instanceof FakeElement)) return;
+      if (node.tagName === "TBODY") all.push(node.children.length);
+      else node.children.forEach(walk);
+    };
+    walk(view);
+    return all;
+  };
+  const created = allElements.length;
+  await sandbox.show("profiles");
+  await flush();
+  assert.deepEqual(rows(), [2], "only the change and the drifted file are drawn");
+  assert.ok(allElements.length - created < 200, `${allElements.length - created} elements created`);
+  assert.match(text(view), /\+new line/);
+  assert.match(text(view), /drifted\.md/, "a drifted file is never folded away");
+  assert.match(text(view), /8,423 unchanged files/);
+  assert.match(text(view), /codex \(unchanged\) No changes\. .*1 unchanged file /);
+  assert.match(text(view), /pi \(unchanged\) No files in this plan\./);
+
+  const showFor = (agent) => allElements.filter((node) => node.attributes["aria-label"] === `Show unchanged files for ${agent}`).at(-1);
+  const more = showFor("claude");
+  for (const shown of [100, 200, 400, 800, 1300]) {
+    more.fire("click");
+    await flush();
+    assert.deepEqual(rows(), [2, shown], "the unchanged files stay reachable, a page at a time");
+  }
+  assert.match(text(view), /Showing the first 1,300 of 8,423 unchanged files\./);
+
+  // A failed request keeps the rows, so the click can be repeated.
+  setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "locked" }] }));
+  more.fire("click");
+  await flush();
+  assert.deepEqual(rows(), [2, 1300]);
+  assert.equal(more.hidden, false);
+
+  setResponder(answer);
+  showFor("codex").fire("click");
+  await flush();
+  assert.deepEqual(rows(), [2, 1300, 1]);
+  assert.equal(showFor("codex").hidden, true, "nothing is left to ask for");
+  assert.match(text(view), /Showing all 1 unchanged file\./);
+  setResponder();
+}
+
 async function testMcpFormUsesJsonArrayValues() {
   // Render the profiles view so the MCP form exists.
   tabs.find((t) => t.dataset.view === "profiles").fire("click");
@@ -514,7 +579,7 @@ async function testMcpEditClearsPreviewAndGuardsSave() {
   setResponder((call) => {
     if (call.path === "mcp-servers") return { ok: true, result: { servers }, diagnostics: [] };
     if (call.path === "profiles") return { ok: true, result: { profiles: [] }, diagnostics: [] };
-    if (call.path === "plan") return { ok: true, result: { agents: [] }, diagnostics: [] };
+    if (call.path === "plan?unchanged=0") return { ok: true, result: { agents: [] }, diagnostics: [] };
     return { ok: true, result: {}, diagnostics: [], cli: "muster" };
   });
   tabs.find((t) => t.dataset.view === "profiles").fire("click");
@@ -1756,7 +1821,7 @@ async function testTeamSoloModeCalloutAndActionableEmptyStates() {
     }
     if (call.path === "profiles") return { ok: true, diagnostics: [], result: { profiles: [] } };
     if (call.path === "mcp-servers") return { ok: true, diagnostics: [], result: { servers: [] } };
-    if (call.path === "plan") return { ok: true, diagnostics: [], result: { agents: [] } };
+    if (call.path === "plan?unchanged=0") return { ok: true, diagnostics: [], result: { agents: [] } };
     if (call.path === "effective") return { ok: true, diagnostics: [], result: { layers: [], totals: {}, extra_on_disk: {} } };
     if (call.path === "providers") return { ok: true, diagnostics: [], result: { providers: [], subscriptions: [] } };
     return { ok: true, diagnostics: [], result: {} };
@@ -1991,6 +2056,7 @@ const tests = {
   testHistoryShowsEventActor,
   testHistoryDrawsOnePageAndShowsOlderOnRequest,
   testProfileSaveIsGatedOnPreview,
+  testPlanPreviewDrawsChangesAndCountsTheRest,
   testMcpFormUsesJsonArrayValues,
   testMcpPreviewIgnoresStaleResponse,
   testMcpEditClearsPreviewAndGuardsSave,
