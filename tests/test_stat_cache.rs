@@ -113,6 +113,131 @@ fn an_edit_behind_a_symlink_is_planned() {
     assert_ne!(changes(&env), 0, "installed file");
 }
 
+/// Neither the link nor the folder it points to changes with such an edit.
+#[test]
+fn an_edit_in_a_symlinked_folder_of_a_source_is_planned() {
+    let skill = "---\nname: solo\ndescription: Solo\n---\nBody\n";
+    for depth in ["", "references"] {
+        let env = fixture(&(MANIFEST.to_owned() + "[agents.skills]\nsource = \"skills\"\n"));
+        let dir = env.config_dir();
+        fs::create_dir_all(dir.join("skills/solo")).unwrap();
+        fs::write(dir.join("skills/solo/SKILL.md"), skill).unwrap();
+        env.run(&["skill", "pin", "solo", "--yes"])
+            .assert()
+            .success();
+        let shared = env.path().join("shared");
+        fs::create_dir_all(shared.join(depth)).unwrap();
+        let append = shared.join("SKILL.append.md");
+        fs::write(&append, "First\n").unwrap();
+        fs::write(shared.join(depth).join("more.md"), "First\n").unwrap();
+        fs::create_dir_all(dir.join("skill-overlays")).unwrap();
+        symlink(&shared, dir.join("skill-overlays/solo")).unwrap();
+        for file in [append, shared.join(depth).join("more.md")] {
+            run(&env, &["sync", "--yes", "--format", "json"]);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(changes(&env), 0);
+            fs::write(&file, "Other\n").unwrap();
+            assert_ne!(changes(&env), 0, "{}", file.display());
+        }
+    }
+}
+
+/// Every file in there is older than the plan: only the link is new.
+#[cfg(debug_assertions)]
+#[test]
+fn a_folder_switched_while_a_plan_runs_is_planned_by_the_next_one() {
+    fn versions(at: &Path, file: &str, texts: [&str; 2]) {
+        for (version, text) in ["v1", "v2"].into_iter().zip(texts) {
+            fs::create_dir_all(at.join(version)).unwrap();
+            fs::write(at.join(version).join(file), text).unwrap();
+        }
+        symlink("v1", at.join("current")).unwrap();
+    }
+    fn switch(at: &Path) {
+        symlink("v2", at.join("new")).unwrap();
+        fs::rename(at.join("new"), at.join("current")).unwrap();
+    }
+    type Step = fn(&MusterEnv);
+    let cases: [(&str, Step, Step); 5] = [
+        (
+            "declared source",
+            |env| versions(&env.config_dir().join("own"), "tool", ["one\n", "two\n"]),
+            |env| switch(&env.config_dir().join("own")),
+        ),
+        (
+            "declared source, folders renamed",
+            |env| versions(&env.config_dir().join("own"), "tool", ["one\n", "two\n"]),
+            |env| {
+                let own = env.config_dir().join("own");
+                fs::rename(own.join("v1"), own.join("old")).unwrap();
+                fs::rename(own.join("v2"), own.join("v1")).unwrap();
+            },
+        ),
+        (
+            "link to another link",
+            |env| {
+                let own = env.config_dir().join("own");
+                versions(&own, "tool", ["one\n", "two\n"]);
+                let far = env.path().join("far");
+                fs::create_dir(&far).unwrap();
+                fs::rename(own.join("current"), far.join("current")).unwrap();
+                for version in ["v1", "v2"] {
+                    fs::rename(own.join(version), far.join(version)).unwrap();
+                }
+                symlink(far.join("current"), own.join("current")).unwrap();
+            },
+            |env| switch(&env.path().join("far")),
+        ),
+        (
+            "source that is a link through the folder",
+            |env| {
+                versions(&env.config_dir().join("own"), "tool", ["one\n", "one\n"]);
+                let far = env.path().join("far");
+                versions(&far, "rules.md", ["Rule one\n", "Rule two\n"]);
+                fs::remove_file(env.config_dir().join("AGENTS.md")).unwrap();
+                symlink(
+                    far.join("current/rules.md"),
+                    env.config_dir().join("AGENTS.md"),
+                )
+                .unwrap();
+            },
+            |env| switch(&env.path().join("far")),
+        ),
+        (
+            "installed files",
+            |env| {
+                versions(&env.config_dir().join("own"), "tool", ["one\n", "one\n"]);
+                run(env, &["sync", "--yes", "--format", "json"]);
+                let (codex, far) = (env.path().join(".codex"), env.path().join("far"));
+                fs::create_dir(&far).unwrap();
+                fs::rename(&codex, far.join("v1")).unwrap();
+                fs::create_dir(far.join("v2")).unwrap();
+                for entry in fs::read_dir(far.join("v1")).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.path().is_file() {
+                        fs::copy(entry.path(), far.join("v2").join(entry.file_name())).unwrap();
+                    }
+                }
+                let rules = far.join("v2/AGENTS.md");
+                let text = fs::read_to_string(&rules).unwrap();
+                fs::write(rules, text.replace("Rule", "Mine")).unwrap();
+                symlink("v1", far.join("current")).unwrap();
+                symlink(far.join("current"), codex).unwrap();
+            },
+            |env| switch(&env.path().join("far")),
+        ),
+    ];
+    let manifest = MANIFEST.to_owned() + "[files.\"sample/tool\"]\nsource = \"own/current/tool\"\n";
+    for (name, prepare, switch) in cases {
+        let env = fixture(&manifest);
+        prepare(&env);
+        converge(&env);
+        fs::remove_file(env.path().join(".local/state/muster/converged-cache.bin")).unwrap();
+        edit_while_planning(&env, "plan", || switch(&env));
+        assert_ne!(changes(&env), 0, "{name}");
+    }
+}
+
 #[test]
 fn a_change_on_path_is_planned() {
     let env = fixture(MANIFEST);
@@ -130,6 +255,28 @@ fn a_change_on_path_is_planned() {
     converge(&env);
     symlink(env!("CARGO_BIN_EXE_muster"), bin.join("muster")).unwrap();
     assert_ne!(changes(&env), 0);
+}
+
+/// Runs `edit` after `command` planned and before it saves the cache.
+#[cfg(debug_assertions)]
+fn edit_while_planning(env: &MusterEnv, command: &str, edit: impl FnOnce()) {
+    let marker = env.path().join("paused");
+    let mut held = env.run(&[command, "--yes"]);
+    held.env(
+        "MUSTER_TEST_SYNC_PAUSE",
+        format!("after-plan:{}", marker.display()),
+    );
+    std::thread::scope(|scope| {
+        let held = scope.spawn(move || held.output().unwrap());
+        while !marker.exists() {
+            assert!(!held.is_finished(), "{command} never planned");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        edit();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        fs::remove_file(&marker).unwrap();
+        held.join().unwrap();
+    });
 }
 
 #[cfg(debug_assertions)]
@@ -164,23 +311,7 @@ fn an_edit_while_a_plan_runs_is_planned_by_the_next_one() {
             let env = fixture(MANIFEST);
             converge(&env);
             fs::remove_file(env.path().join(".local/state/muster/converged-cache.bin")).unwrap();
-            let marker = env.path().join("paused");
-            let mut held = env.run(&[command, "--yes"]);
-            held.env(
-                "MUSTER_TEST_SYNC_PAUSE",
-                format!("after-plan:{}", marker.display()),
-            );
-            std::thread::scope(|scope| {
-                let held = scope.spawn(move || held.output().unwrap());
-                while !marker.exists() {
-                    assert!(!held.is_finished(), "{command} never planned");
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                edit(&env);
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                fs::remove_file(&marker).unwrap();
-                held.join().unwrap();
-            });
+            edit_while_planning(&env, command, || edit(&env));
             assert_ne!(changes(&env), 0, "{command}: {name}");
         }
     }
@@ -581,7 +712,7 @@ fn disturb(env: &MusterEnv, rng: &mut Rng, step: usize) -> String {
     let text = fs::read_to_string(&path).unwrap_or_default();
     let word = ["alpha", "beta\n\ngamma", "Body"][rng.below(3)];
     // Text edits come up most: they are what a sync keeps the answer for.
-    let kind = rng.below(34);
+    let kind = rng.below(36);
     match kind {
         0..=7 => {
             let _ = fs::write(dir.join("AGENTS.md"), format!("Rule {step} {word}\n"));
@@ -691,6 +822,27 @@ fn disturb(env: &MusterEnv, rng: &mut Rng, step: usize) -> String {
         }
         32 => {
             let _ = env.run(&["rollback", "1", "--yes"]).output();
+        }
+        33 => {
+            // An overlay kept in a folder elsewhere.
+            let (link, shared) = (dir.join("skill-overlays/solo"), home.join("shared"));
+            if !link.is_symlink() || rng.below(2) == 0 {
+                fs::create_dir_all(&shared).unwrap();
+                let _ = fs::create_dir(dir.join("skill-overlays"));
+                let _ = symlink(&shared, &link);
+                fs::write(shared.join("SKILL.append.md"), format!("{step}\n")).unwrap();
+            } else {
+                fs::remove_file(&link).unwrap();
+            }
+        }
+        34 => {
+            // Codex's folder kept elsewhere, and moved again.
+            let (codex, kept) = (home.join(".codex"), home.join(format!("codex-{step}")));
+            let now = fs::read_link(&codex).unwrap_or_else(|_| codex.clone());
+            if fs::rename(now, &kept).is_ok() {
+                let _ = fs::remove_file(&codex);
+                symlink(&kept, &codex).unwrap();
+            }
         }
         _ => {
             let _ = env.run(&["status"]).output();

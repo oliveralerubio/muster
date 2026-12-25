@@ -163,7 +163,7 @@ mod native {
                 names: digest(&ctx.config_dir),
             };
             // A pull right before this plan leaves sources this recent.
-            for path in source_paths(ctx) {
+            for path in source_paths(ctx).unwrap_or_default() {
                 if started.unchanged(&path).is_none() {
                     if let Some(stamp) = FileStamp::read(&path) {
                         let sha256 = digest(&path);
@@ -339,10 +339,13 @@ mod native {
         }
     }
 
-    fn collect_tree_paths(dir: &Path, out: &mut Vec<PathBuf>) {
+    /// `dir` and everything below it. False when an entry is a symlink to
+    /// another folder: Muster may read what is in there (an overlay, say), and
+    /// neither the link nor that folder changes with an edit to a file in it.
+    fn collect_tree_paths(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
         out.push(dir.to_path_buf());
         let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+            return true;
         };
         let mut children: Vec<(PathBuf, bool)> = Vec::new();
         for entry in entries.flatten() {
@@ -353,11 +356,42 @@ mod native {
         children.sort_by(|a, b| a.0.cmp(&b.0));
         for (path, is_dir) in children {
             if is_dir {
-                collect_tree_paths(&path, out);
+                if !collect_tree_paths(&path, out) {
+                    return false;
+                }
+            } else if path.is_dir() {
+                return false;
             } else {
                 out.push(path);
             }
         }
+        true
+    }
+
+    /// The symlinks among the folders that `paths` go through, however many
+    /// lead to one another, and the folders inside `config_dir`. Switching one
+    /// of them puts another file, maybe an old one, at the same path.
+    fn folders_on_the_way(paths: &[PathBuf], config_dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut passed = std::collections::HashSet::new();
+        let mut todo: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .collect();
+        todo.dedup();
+        while let Some(folder) = todo.pop() {
+            for dir in folder.ancestors() {
+                if !passed.insert(dir.to_path_buf()) {
+                    break;
+                }
+                let link = std::fs::read_link(dir).ok();
+                if link.is_some() || (dir != config_dir && dir.starts_with(config_dir)) {
+                    found.push(dir.to_path_buf());
+                }
+                todo.extend(link.map(|to| dir.parent().unwrap_or(dir).join(to)));
+            }
+        }
+        found
     }
 
     pub(crate) fn try_load(ctx: &Context, dry_run: bool) -> Option<FastHit> {
@@ -507,8 +541,9 @@ mod native {
         })
     }
 
-    /// What a global plan reads at fixed places.
-    fn source_paths(ctx: &Context) -> Vec<PathBuf> {
+    /// What a global plan reads at fixed places; `None` when that cannot be
+    /// told (see [`collect_tree_paths`]).
+    fn source_paths(ctx: &Context) -> Option<Vec<PathBuf>> {
         let mut paths: Vec<PathBuf> = Vec::with_capacity(256);
         paths.push(ctx.config_dir.clone());
         paths.push(ctx.config_dir.join(crate::manifest::FILE_NAME));
@@ -533,11 +568,13 @@ mod native {
             "vault",
             "layers",
         ] {
-            collect_tree_paths(&ctx.config_dir.join(sub), &mut paths);
+            if !collect_tree_paths(&ctx.config_dir.join(sub), &mut paths) {
+                return None;
+            }
         }
         // A new Muster binary may render the same inputs differently.
         paths.extend(std::env::current_exe());
-        paths
+        Some(paths)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -567,13 +604,15 @@ mod native {
             return Ok(());
         };
 
-        let mut paths = source_paths(ctx);
+        let Some(mut paths) = source_paths(ctx) else {
+            return Ok(());
+        };
         paths.push(store::metadata_path(&ctx.state_dir, generation));
         for path in extra_watched {
             if ctx.config_dir.starts_with(path) {
                 paths.push(path.clone());
-            } else {
-                collect_tree_paths(path, &mut paths);
+            } else if !collect_tree_paths(path, &mut paths) {
+                return Ok(());
             }
         }
         paths.extend(target_paths.iter().cloned());
@@ -632,6 +671,12 @@ mod native {
                 }
             }
             next += 1;
+        }
+        for folder in folders_on_the_way(&paths, &ctx.config_dir) {
+            if !paths.contains(&folder) {
+                stamps.push(started.unchanged(&folder).filter(|s| s.exists));
+                paths.push(folder);
+            }
         }
 
         let plan_bytes = serde_json::to_vec(plan_json)
