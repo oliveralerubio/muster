@@ -630,7 +630,7 @@ pub(crate) fn transport(
     } else {
         Vec::new()
     };
-    if do_push {
+    if do_push && !(do_pull && git::nothing_to_push(&ctx.config_dir)) {
         ctx.progress("Pushing config repo…");
         if do_pull {
             push_after_pull(ctx)?;
