@@ -3,6 +3,9 @@
 //! file's metadata `(dev, ino, mtime, size, mode)` is unchanged.
 //!
 //! Safety invariants:
+//! - Agents pinned in `muster.lock` are the one exception to the list below: the
+//!   cache is written and used while each is installed as the pinned artifact,
+//!   which every run checks (`engine::pinned`).
 //! - Never bypasses `trust::guard` (Ed25519 signature, governance digest, and
 //!   vault hashes still run in full before this cache is consulted).
 //! - Only written for Global target runs that converged with 0 changes, 0

@@ -100,6 +100,8 @@ mod test_onboarding_join;
 mod test_optional_secret_providers;
 #[path = "../test_pi_adapter.rs"]
 mod test_pi_adapter;
+#[path = "../test_pinned_agent_cache.rs"]
+mod test_pinned_agent_cache;
 #[path = "../test_providers.rs"]
 mod test_providers;
 #[path = "../test_remote_mcp.rs"]

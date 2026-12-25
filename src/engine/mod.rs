@@ -19,6 +19,7 @@ pub mod dotfiles;
 pub mod effective;
 pub mod layer;
 pub(crate) mod ownership;
+mod pinned;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
 
@@ -129,8 +130,8 @@ pub struct Plan {
     layers: Vec<layer::Layer>,
     /// Codex hooks to mark trusted once applied.
     codex_hooks: Option<adapters::codex_trust::HookTrust>,
-    /// Whether this plan only uses local/vault inputs (no dynamic `env://`,
-    /// external CLI providers, or `muster.lock` agent binary pins).
+    /// Whether this plan only uses local/vault inputs (no dynamic `env://` or
+    /// external CLI providers) and every pinned agent is the pinned artifact.
     cacheable_inputs: bool,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
@@ -259,6 +260,9 @@ pub fn try_converged_fast_path(
         return None;
     }
     let hit = stat_cache::try_load(ctx, dry_run)?;
+    if !pinned::still_installed(ctx) {
+        return None;
+    }
     if !dry_run
         && hit
             .apply_diagnostics
@@ -1040,12 +1044,9 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
     }
 
-    let has_agent_pins = installer::Lock::load_or_default(&ctx.config_dir)
-        .map(|l| !l.agents.is_empty())
-        .unwrap_or(true);
     let cacheable_inputs = options.target == Target::Global
         && options.agent.is_none()
-        && !has_agent_pins
+        && installs.is_empty()
         && secrets
             .keys()
             .all(|k| k.starts_with("native://") || k.starts_with("existing:"))
@@ -1059,7 +1060,9 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         && merged
             .ai_providers
             .values()
-            .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")));
+            .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")))
+        // Last: it may read whole executables.
+        && pinned::verify(ctx);
     let diag_end = ctx.diagnostics().len();
 
     Ok(Plan {
