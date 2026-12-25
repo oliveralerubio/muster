@@ -602,10 +602,9 @@ mod tests {
             text.contains("# mine\n[ mcp . a ]\nx = 1 # note\n"),
             "{text}"
         );
-        assert!(
-            text.contains("[mcp.b]\nx = 2\n") && text.contains("y = 1"),
-            "{text}"
-        );
+        let table = parse(FileFormat::Toml, &text).unwrap();
+        assert_eq!(table["mcp"]["b"]["x"], 2, "{text}");
+        assert_eq!(table["projects"]["p"]["y"], 1, "{text}");
     }
 
     /// `tui = {}` and `tui = { theme = "dark" }` are replaced whole by a plan.
