@@ -1463,6 +1463,47 @@ fn a_late_fetch_of_one_ref_leaves_the_files_of_another_alone() {
     }
 }
 
+/// `git fetch` would read `+main` as "force `main`"; a clone does not.
+#[test]
+fn a_branch_name_that_looks_like_a_refspec_gets_its_own_files() {
+    let up = two_versions_upstream();
+    git(up.path(), &["branch", "+v2", "v1"]);
+    let cache = tempfile::TempDir::new().unwrap();
+    let dest = cache.path().join("checkout");
+    let got = muster::git::shallow_fetch(&up.url(), Some("+v2"), &dest).unwrap();
+    assert_eq!(got, git(up.path(), &["rev-parse", "v1"]));
+    assert_eq!(read(&dest.join("skills/pdf/SKILL.md")), PDF_V1);
+}
+
+/// A new checkout takes the object format of the source, not this machine's.
+#[test]
+fn a_new_checkout_ignores_the_default_object_format() {
+    let up = two_versions_upstream();
+    for git_ref in ["v1", "refs/heads/v1"] {
+        let env = initialized();
+        let out = env
+            .run(&[
+                "skill",
+                "add",
+                "--url",
+                &up.url(),
+                "--ref",
+                git_ref,
+                "--path",
+                "skills",
+                "--include",
+                "pdf",
+                "--source-name",
+                "old",
+            ])
+            .env("GIT_DEFAULT_HASH", "sha256")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{git_ref}: {out:?}");
+        assert_eq!(read(&skills_dir(&env).join("pdf/SKILL.md")), PDF_V1);
+    }
+}
+
 #[test]
 fn any_kind_of_ref_works_for_a_new_checkout_and_for_an_update() {
     let up = two_versions_upstream();

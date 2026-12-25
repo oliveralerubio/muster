@@ -819,9 +819,7 @@ const SOURCE_TRANSPORT: [&str; 8] = [
 
 /// Shallow copy of `url` at `git_ref` (default: the remote HEAD) in `dest`:
 /// `git clone --depth 1` the first time, then `git fetch --depth 1` and a
-/// forced checkout of `FETCH_HEAD`. `git clone` does not accept a commit id as
-/// the ref, so that one starts from an empty repository. Returns the
-/// checked-out commit.
+/// forced checkout of `FETCH_HEAD`. Returns the checked-out commit.
 pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<String, MusterError> {
     if !is_repo(dest) {
         if crate::platform::exists(&dest) {
@@ -832,25 +830,37 @@ pub fn shallow_fetch(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<St
         crate::platform::fs::create_dir_all(parent)
             .map_err(|e| MusterError::Operational(format!("{}: {e}", parent.display())))?;
         let dest_text = dest.to_string_lossy();
-        if git_ref.is_none() {
-            let mut args = SOURCE_TRANSPORT.to_vec();
-            args.extend(["clone", "--quiet", "--depth", "1", "--", url, &dest_text]);
-            check_network(parent, &args)?;
+        let short_name = git_ref.filter(|r| !is_full_ref(r));
+        let mut args = SOURCE_TRANSPORT.to_vec();
+        args.extend(["clone", "--quiet", "--depth", "1"]);
+        if let Some(r) = short_name {
+            args.extend(["--branch", r]);
+        }
+        args.extend(["--", url, &dest_text]);
+        check_network(parent, &args)?;
+        if git_ref.is_none() || short_name.is_some() {
             return head_commit(dest);
         }
-        // `clone --branch` takes only the short name of a branch or tag. The
-        // fetch below takes any ref, and is what every later update runs.
-        check(parent, &["init", "--quiet", "--", &dest_text])?;
+        // Any other ref is fetched below, as every later update does.
     }
-    // Unlike `remote set-url`, this also works in a new repository.
-    let key = format!("remote.{REMOTE}.url");
-    check(dest, &["config", "--replace-all", "--", &key, url])?;
+    check(dest, &["remote", "set-url", "--", REMOTE, url])?;
     let target = git_ref.unwrap_or("HEAD");
     let mut args = SOURCE_TRANSPORT.to_vec();
     args.extend(["fetch", "--quiet", "--depth", "1", "--", REMOTE, target]);
     check_network(dest, &args)?;
     check(dest, &["checkout", "--quiet", "--force", "FETCH_HEAD"])?;
     head_commit(dest)
+}
+
+/// Whether `git clone --branch`, which takes only the short name of a branch or
+/// tag, cannot find `git_ref`: a commit id, `HEAD` or a name with its folder.
+fn is_full_ref(git_ref: &str) -> bool {
+    let commit = matches!(git_ref.len(), 40 | 64) && git_ref.bytes().all(|b| b.is_ascii_hexdigit());
+    commit
+        || git_ref == "HEAD"
+        || ["refs/", "heads/", "tags/"]
+            .iter()
+            .any(|folder| git_ref.starts_with(folder))
 }
 
 /// The commit `HEAD` points at.
