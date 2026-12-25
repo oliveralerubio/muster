@@ -2403,6 +2403,15 @@ pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterErro
     store::summaries(state_dir)
 }
 
+/// The newest `limit` generations numbered below `before`; see [`store::page`].
+pub(crate) fn generation_page(
+    state_dir: &std::path::Path,
+    limit: usize,
+    before: Option<u64>,
+) -> Result<(Vec<Value>, usize, Option<u64>), MusterError> {
+    store::page(state_dir, limit, before)
+}
+
 /// Restore the exact managed files of generation `n`; recorded as a new
 /// generation. Files Muster created after `n` are removed; files it only
 /// adopted later are left as they are.
