@@ -1,0 +1,131 @@
+//! The converged stat cache (`converged-cache.bin`) must notice every input a
+//! plan reads.
+#![cfg(unix)]
+
+use crate::support::MusterEnv;
+
+use std::fs;
+use std::os::unix::fs::symlink;
+
+use serde_json::Value;
+
+const MANIFEST: &str = "version = 1\n[agents]\nenabled = [\"claude\", \"codex\"]\n\
+    [mcp_server]\nregister = true\n";
+
+fn fixture(manifest: &str) -> MusterEnv {
+    let env = MusterEnv::new();
+    fs::create_dir_all(env.config_dir()).unwrap();
+    fs::write(env.config_dir().join("AGENTS.md"), "Rule one\n").unwrap();
+    fs::write(env.config_dir().join("muster.toml"), manifest).unwrap();
+    env
+}
+
+fn run(env: &MusterEnv, args: &[&str]) -> Value {
+    let (out, envelope) = env.run_json(args);
+    assert!(out.status.success(), "{args:?}: {}", envelope.raw);
+    envelope.result().clone()
+}
+
+fn changes(env: &MusterEnv) -> Value {
+    run(env, &["plan", "--format", "json"])["changes"].clone()
+}
+
+/// Applies the configuration and has a later plan save the cache.
+fn converge(env: &MusterEnv) {
+    run(env, &["sync", "--yes", "--format", "json"]);
+    // Files touched within 50 ms of the plan are never trusted.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let cache = env.path().join(".local/state/muster/converged-cache.bin");
+    let _ = fs::remove_file(&cache);
+    assert_eq!(changes(env), 0);
+    assert!(cache.exists(), "a converged plan saves the cache");
+}
+
+#[test]
+fn an_edit_to_a_source_declared_elsewhere_is_planned() {
+    let env = fixture(
+        &(MANIFEST.to_owned()
+            + "[agents.instructions]\nsource = \"own/rules.md\"\n\
+               [agents.skills]\nsource = \"own/skills\"\n\
+               [agents.subagents]\nsource = \"own/agents\"\n\
+               [files.\"sample/tool\"]\nsource = \"own/tool\"\n"),
+    );
+    let own = env.config_dir().join("own");
+    fs::create_dir_all(own.join("skills/solo")).unwrap();
+    fs::create_dir_all(own.join("agents")).unwrap();
+    let skill = "---\nname: solo\ndescription: Solo\n---\nBody\n";
+    let agent = "---\nname: helper\ndescription: Helps\n---\nBody\n";
+    fs::write(own.join("rules.md"), "Rule one\n").unwrap();
+    fs::write(own.join("skills/solo/SKILL.md"), skill).unwrap();
+    fs::write(own.join("agents/helper.md"), agent).unwrap();
+    fs::write(own.join("tool"), "one\n").unwrap();
+    env.run(&["skill", "pin", "solo", "--yes"])
+        .assert()
+        .success();
+    for (source, text) in [
+        ("rules.md", "Rule two\n".to_owned()),
+        ("AGENTS.claude.md", "Only Claude\n".to_owned()),
+        ("tool", "two\n".to_owned()),
+        ("agents/helper.md", agent.replace("Body", "Other")),
+        ("agents/second.md", agent.replace("helper", "second")),
+    ] {
+        converge(&env);
+        fs::write(own.join(source), text).unwrap();
+        assert_ne!(changes(&env), 0, "{source}");
+    }
+    converge(&env);
+    fs::write(
+        own.join("skills/solo/SKILL.md"),
+        skill.replace("Body", "New"),
+    )
+    .unwrap();
+    let plan = run(&env, &["plan", "--format", "json"]);
+    assert_eq!(
+        plan["skipped_skills"][0], "solo",
+        "its pin no longer matches"
+    );
+}
+
+#[test]
+fn an_edit_behind_a_symlink_is_planned() {
+    // Both a source and an installed file kept in a dotfiles repo.
+    let env = fixture(MANIFEST);
+    let source = env.path().join("dotfiles-rules.md");
+    let relay = env.path().join("relay.md");
+    fs::write(&source, "Rule one\n").unwrap();
+    symlink("dotfiles-rules.md", &relay).unwrap();
+    fs::remove_file(env.config_dir().join("AGENTS.md")).unwrap();
+    symlink(&relay, env.config_dir().join("AGENTS.md")).unwrap();
+    converge(&env);
+    fs::write(&source, "Rule two\n").unwrap();
+    assert_ne!(changes(&env), 0, "source");
+
+    converge(&env);
+    let installed = env.path().join(".codex/AGENTS.md");
+    let kept = env.path().join("dotfiles-codex.md");
+    fs::rename(&installed, &kept).unwrap();
+    symlink(&kept, &installed).unwrap();
+    converge(&env);
+    let text = fs::read_to_string(&kept).unwrap();
+    fs::write(&kept, text.replace("Rule two", "Mine")).unwrap();
+    assert_ne!(changes(&env), 0, "installed file");
+}
+
+#[test]
+fn a_change_on_path_is_planned() {
+    let env = fixture(MANIFEST);
+    let bin = std::env::split_paths(&env.path_var()).next().unwrap();
+    env.fake_exe("claude", "echo '2.1.0 (Claude Code)'");
+    converge(&env);
+    // Its version decides which layout Claude Code reads: plan again.
+    let cache = env.path().join(".local/state/muster/converged-cache.bin");
+    let saved = fs::metadata(&cache).unwrap().modified().unwrap();
+    env.fake_exe("claude", "echo '3.0.0 (Claude Code)'");
+    assert_eq!(changes(&env), 0);
+    assert_ne!(fs::metadata(&cache).unwrap().modified().unwrap(), saved);
+
+    // On `PATH`, the built-in MCP server is started by name.
+    converge(&env);
+    symlink(env!("CARGO_BIN_EXE_muster"), bin.join("muster")).unwrap();
+    assert_ne!(changes(&env), 0);
+}

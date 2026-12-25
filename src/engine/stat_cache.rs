@@ -8,6 +8,10 @@
 //! - Only written for Global target runs that converged with 0 changes, 0
 //!   approvals, 0 installs, no pinned agent binaries in `muster.lock`, and no
 //!   dynamic external secret providers (`env://`, `op://`, `bws://`, etc.).
+//! - Everything a plan reads is part of the key: the files below, sources the
+//!   manifest places elsewhere, what a symlink points to, and what comes from
+//!   `PATH` (the agent executables, whose version decides the layout of their
+//!   files, and how the built-in MCP server is started).
 //! - Uses a Git-style racy-clean guard: 50ms separation on nanosecond
 //!   filesystems and 1-second separation on coarse-second filesystems.
 //! - Contains zero secret values (only redacted JSON plan output, diagnostics,
@@ -63,9 +67,9 @@ mod native {
     use super::FastHit;
     use crate::engine::{store, Roots};
 
-    /// Format version. `02` added the Muster binary to the watched paths, so
-    /// caches written before then are dropped once.
-    const MAGIC: &[u8; 8] = b"MSTRSC02";
+    /// Format version. `02` added the Muster binary to the watched paths and
+    /// `03` the inputs from `PATH`, so older caches are dropped once.
+    const MAGIC: &[u8; 8] = b"MSTRSC03";
     const CACHE_FILE: &str = "converged-cache.bin";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +114,10 @@ mod native {
         fn read(_path: &Path) -> Option<Self> {
             None
         }
+
+        fn is_symlink(&self) -> bool {
+            self.mode & 0o170_000 == 0o120_000
+        }
     }
 
     struct WatchedEntry {
@@ -126,6 +134,20 @@ mod native {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
+    }
+
+    /// Plan inputs that come from `PATH` instead of from watched files.
+    fn environment() -> String {
+        use crate::adapters::definitions::{binary_name, executable};
+        let mut text = crate::engine::builtin_mcp_command().unwrap_or_default();
+        for adapter in crate::adapters::ADAPTERS {
+            let exe = executable(&binary_name(adapter));
+            let stamp = exe
+                .as_deref()
+                .and_then(|exe| FileStamp::read(&std::fs::canonicalize(exe).ok()?));
+            text.push_str(&format!("\n{exe:?} {stamp:?}"));
+        }
+        text
     }
 
     fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -226,6 +248,7 @@ mod native {
         let cfg_str = r.str()?;
         let home_str = r.str()?;
         let xdg_str = r.str()?;
+        let environment_str = r.str()?;
 
         let latest_gen = store::numbers(&ctx.state_dir).ok()?.last().copied()?;
         if latest_gen != generation {
@@ -239,6 +262,7 @@ mod native {
         if ctx.config_dir.to_str()? != cfg_str
             || roots.home.to_str()? != home_str
             || roots.xdg_config.to_str()? != xdg_str
+            || environment() != environment_str
         {
             return None;
         }
@@ -395,7 +419,13 @@ mod native {
         }
         // A new Muster binary may render the same inputs differently.
         paths.push(PathBuf::from(&exe));
-        paths.extend(extra_watched.iter().cloned());
+        for path in extra_watched {
+            if ctx.config_dir.starts_with(path) {
+                paths.push(path.clone());
+            } else {
+                collect_tree_paths(path, &mut paths);
+            }
+        }
         paths.extend(target_paths.iter().cloned());
         paths.sort();
         paths.dedup();
@@ -424,6 +454,22 @@ mod native {
             }
         }
 
+        // The stamp of a symlink is its own: watch what it points to as well.
+        let mut next = 0;
+        while let Some(path) = paths.get(next) {
+            if stamps[next].as_ref().is_some_and(FileStamp::is_symlink) {
+                let Ok(target) = std::fs::read_link(path) else {
+                    return Ok(());
+                };
+                let target = path.parent().unwrap_or(path).join(target);
+                if !paths.contains(&target) {
+                    stamps.push(FileStamp::read(&target));
+                    paths.push(target);
+                }
+            }
+            next += 1;
+        }
+
         let plan_bytes = serde_json::to_vec(plan_json)
             .map_err(|e| MusterError::Operational(format!("serialize stat cache plan: {e}")))?;
         let plan_diags_bytes = serde_json::to_vec(plan_diagnostics)
@@ -441,6 +487,7 @@ mod native {
         put_bytes(&mut buf, cfg.as_bytes());
         put_bytes(&mut buf, home.as_bytes());
         put_bytes(&mut buf, xdg.as_bytes());
+        put_bytes(&mut buf, environment().as_bytes());
         put_bytes(&mut buf, &plan_bytes);
         put_bytes(&mut buf, &plan_diags_bytes);
         put_bytes(&mut buf, &apply_diags_bytes);
@@ -499,7 +546,7 @@ mod native {
         else {
             return false;
         };
-        if r.str().is_none() || r.str().is_none() {
+        if r.str().is_none() || r.str().is_none() || r.str().is_none() {
             return false;
         }
         let Some(latest_gen) = store::numbers(&ctx.state_dir)

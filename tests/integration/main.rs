@@ -124,6 +124,8 @@ mod test_skill_shorthand_discovery;
 mod test_skills;
 #[path = "../test_skills_lifecycle.rs"]
 mod test_skills_lifecycle;
+#[path = "../test_stat_cache.rs"]
+mod test_stat_cache;
 #[path = "../test_subagents.rs"]
 mod test_subagents;
 #[path = "../test_support_host_path.rs"]

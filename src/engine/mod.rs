@@ -132,6 +132,8 @@ pub struct Plan {
     /// Whether this plan only uses local/vault inputs (no dynamic `env://`,
     /// external CLI providers, or `muster.lock` agent binary pins).
     cacheable_inputs: bool,
+    /// Files and folders this plan read where the manifest places them.
+    declared_sources: Vec<PathBuf>,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
     /// Diagnostic index on `ctx` when `plan()` finished.
@@ -1011,6 +1013,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     if let Some(declared) = declared_dotfiles {
         dotfiles::approvals(&entries, &declared, &ours, &mut approved, &mut approvals);
     }
+    let declared_sources = declared_sources(&ctx.config_dir, &manifest, &merged)?;
     let bin_dir = installer::bin_dir()?;
     let installs = agent_installs(ctx, options.agent, &bin_dir)?;
     for (agent, pin) in &installs {
@@ -1046,6 +1049,11 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let cacheable_inputs = options.target == Target::Global
         && options.agent.is_none()
         && !has_agent_pins
+        // A skills folder that is the whole repo would include its `.git`.
+        && [merged.skills_path()?, merged.subagents_path()?]
+            .iter()
+            .flatten()
+            .all(|dir| *dir != ctx.config_dir)
         && secrets
             .keys()
             .all(|k| k.starts_with("native://") || k.starts_with("existing:"))
@@ -1077,9 +1085,31 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         layers,
         codex_hooks,
         cacheable_inputs,
+        declared_sources,
         diag_start,
         diag_end,
     })
+}
+
+/// What a global plan reads at the paths the manifest declares, which may be
+/// outside the folders the stat cache always watches.
+fn declared_sources(
+    config_dir: &Path,
+    manifest: &Manifest,
+    merged: &layer::Merged,
+) -> Result<Vec<PathBuf>, MusterError> {
+    let instructions = merged.instructions_path()?.0;
+    let mut sources: Vec<PathBuf> = adapters::ADAPTERS
+        .iter()
+        .map(|adapter| instructions.with_file_name(format!("AGENTS.{}.md", adapter.id)))
+        .collect();
+    // Listed to warn about overlays of unknown agents.
+    sources.extend(instructions.parent().map(Path::to_path_buf));
+    sources.push(instructions);
+    sources.extend(merged.skills_path()?);
+    sources.extend(merged.subagents_path()?);
+    sources.extend(manifest.files.values().map(|f| config_dir.join(&f.source)));
+    Ok(sources)
 }
 
 /// The hooks the Codex adapter writes for `target`, if any.
@@ -1886,7 +1916,7 @@ impl Plan {
             &plan_diagnostics,
             &apply_diagnostics,
             &targets,
-            &[],
+            &self.declared_sources,
         );
     }
 
