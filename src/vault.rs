@@ -8,7 +8,7 @@
 
 use crate::platform::fs;
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use secrecy::zeroize::{Zeroize, Zeroizing};
@@ -60,6 +60,21 @@ impl Drop for SecretEntry {
     }
 }
 
+/// A group decrypted once, for a caller that needs several of its secrets.
+/// The values are zeroized when it is dropped.
+pub(crate) struct DecryptedGroup(GroupData);
+
+impl DecryptedGroup {
+    pub(crate) fn get(&self, name: &str) -> Result<SecretValue, MusterError> {
+        let entry = self
+            .0
+            .secrets
+            .get(name)
+            .ok_or_else(|| not_found(&self.0.group, name))?;
+        Ok(SecretValue::new(entry.ciphertext_or_value.clone()))
+    }
+}
+
 /// Plaintext sidecar: same shape as [`GroupData`] minus the values.
 #[derive(Serialize, Deserialize)]
 struct GroupMeta {
@@ -101,6 +116,13 @@ pub struct GroupView {
     pub readers: Vec<String>,
     /// Secret names held in the group.
     pub secrets: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread decrypted a group file, for tests that check
+    /// that a group is not decrypted again for each of its secrets.
+    pub(crate) static DECRYPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 const NOT_A_RECIPIENT: &str = "this machine is not a recipient of the secret group";
@@ -202,12 +224,16 @@ impl Vault {
     }
 
     pub fn get(&self, group: &str, name: &str, id: &Identity) -> Result<SecretValue, MusterError> {
-        let data = self.read(group, id)?;
-        let entry = data
-            .secrets
-            .get(name)
-            .ok_or_else(|| not_found(group, name))?;
-        Ok(SecretValue::new(entry.ciphertext_or_value.clone()))
+        self.decrypt_group(group, id)?.get(name)
+    }
+
+    /// Every value of `group`, for [`DecryptedGroup::get`].
+    pub(crate) fn decrypt_group(
+        &self,
+        group: &str,
+        id: &Identity,
+    ) -> Result<DecryptedGroup, MusterError> {
+        self.read(group, id).map(DecryptedGroup)
     }
 
     pub fn rotate(
@@ -507,7 +533,7 @@ impl Vault {
                     continue;
                 }
             };
-            if let Err(e) = age::Decryptor::new(age::armor::ArmoredReader::new(&armored[..])) {
+            if let Err(e) = open_age(age::armor::ArmoredReader::new(&armored[..])) {
                 problem(&age_path, format!("not a valid age file: {e}"));
                 continue;
             }
@@ -550,6 +576,8 @@ impl Vault {
             )));
         }
         let armored = fs::read(&path).map_err(|e| io_err(&path, e))?;
+        #[cfg(test)]
+        DECRYPTIONS.set(DECRYPTIONS.get() + 1);
         let plaintext = decrypt(&armored, id)?;
         let data: GroupData =
             serde_json::from_slice(&plaintext).map_err(|e| MusterError::InvalidConfig {
@@ -684,9 +712,21 @@ pub(crate) fn encrypt(plaintext: &[u8], recipients: &[String]) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// Opens an age file, reading its header line by line. `age::Decryptor::new`
+/// asks for a few bytes at a time and parses the header again from its start
+/// each time, which is slow for a group with many recipients.
+fn open_age<R: BufRead>(input: R) -> Result<age::Decryptor<R>, age::DecryptError> {
+    age::Decryptor::new_buffered(input).map_err(|e| match e {
+        // A file cut short reads the same wherever the cut is, header included.
+        age::DecryptError::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            age::DecryptError::Io(std::io::Error::new(e.kind(), "failed to fill whole buffer"))
+        }
+        other => other,
+    })
+}
+
 pub(crate) fn decrypt(armored: &[u8], id: &Identity) -> Result<Zeroizing<Vec<u8>>, MusterError> {
-    let decryptor =
-        age::Decryptor::new(age::armor::ArmoredReader::new(armored)).map_err(crypto_err)?;
+    let decryptor = open_age(age::armor::ArmoredReader::new(armored)).map_err(crypto_err)?;
     let mut reader = decryptor
         .decrypt(std::iter::once(id.as_age() as &dyn age::Identity))
         .map_err(|e| match e {
@@ -720,7 +760,7 @@ pub fn group_files_valid(group: &str, age: &[u8], meta: &[u8], id: Option<&Ident
     let Ok(meta) = serde_json::from_slice::<GroupMeta>(meta) else {
         return false;
     };
-    if age::Decryptor::new(age::armor::ArmoredReader::new(age)).is_err() {
+    if open_age(age::armor::ArmoredReader::new(age)).is_err() {
         return false;
     }
     match id.filter(|id| meta.recipients.contains(&id.recipient())) {
@@ -776,4 +816,218 @@ fn crypto_err(e: impl std::fmt::Display) -> MusterError {
 
 fn io_err(path: &Path, e: std::io::Error) -> MusterError {
     MusterError::Operational(format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use age::armor::ArmoredReader;
+    use age::x25519;
+    use proptest::prelude::*;
+
+    struct Sample {
+        reader: x25519::Identity,
+        outsider: x25519::Identity,
+        armored: Vec<u8>,
+        binary: Vec<u8>,
+    }
+
+    fn sample(recipients: usize) -> Sample {
+        let ids: Vec<_> = (0..=recipients)
+            .map(|_| x25519::Identity::generate())
+            .collect();
+        let readers: Vec<_> = ids[1..]
+            .iter()
+            .map(|id| id.to_public().to_string())
+            .collect();
+        let armored = encrypt(b"the values of one group", &readers).unwrap();
+        let mut binary = Vec::new();
+        ArmoredReader::new(&armored[..])
+            .read_to_end(&mut binary)
+            .unwrap();
+        Sample {
+            reader: ids[recipients].clone(),
+            outsider: ids[0].clone(),
+            armored,
+            binary,
+        }
+    }
+
+    /// The plaintext, or the step that failed with its error kind and message.
+    fn outcome<R: Read>(
+        opened: Result<age::Decryptor<R>, age::DecryptError>,
+        id: &x25519::Identity,
+    ) -> Result<Vec<u8>, String> {
+        let text = |step: &str, e: age::DecryptError| match &e {
+            age::DecryptError::Io(io) => format!("{step}: {:?}: {e}", io.kind()),
+            _ => format!("{step}: {e}"),
+        };
+        let mut body = opened
+            .map_err(|e| text("open", e))?
+            .decrypt(std::iter::once(id as &dyn age::Identity))
+            .map_err(|e| text("decrypt", e))?;
+        let mut plaintext = Vec::new();
+        body.read_to_end(&mut plaintext)
+            .map_err(|e| format!("body: {:?}: {e}", e.kind()))?;
+        Ok(plaintext)
+    }
+
+    fn unbuffered(file: &[u8], id: &x25519::Identity) -> Result<Vec<u8>, String> {
+        outcome(age::Decryptor::new(ArmoredReader::new(file)), id)
+    }
+
+    fn buffered(file: &[u8], id: &x25519::Identity) -> Result<Vec<u8>, String> {
+        outcome(open_age(ArmoredReader::new(file)), id)
+    }
+
+    /// One damage at a time, at every byte: the plaintext or the error must be
+    /// what age's unbuffered parser gives. Returns every error seen.
+    fn assert_same_outcomes(s: &Sample, file: &[u8]) -> BTreeSet<String> {
+        let mut errors = BTreeSet::new();
+        let mut check = |what: &str, at: usize, file: &[u8]| {
+            for id in [&s.reader, &s.outsider] {
+                let expected = unbuffered(file, id);
+                assert_eq!(buffered(file, id), expected, "{what} at byte {at}");
+                errors.extend(expected.err());
+            }
+        };
+        for at in 0..=file.len() {
+            check("cut", at, &file[..at]);
+        }
+        for at in 0..file.len() {
+            for byte in [file[at] ^ 1, file[at] ^ 0x80, b'\n', b'A'] {
+                let mut damaged = file.to_vec();
+                damaged[at] = byte;
+                check("changed", at, &damaged);
+            }
+            let mut damaged = file.to_vec();
+            damaged.remove(at);
+            check("removed", at, &damaged);
+        }
+        for tail in [&b"x"[..], b"\n", b" \r\n\n", b"garbage\n", file] {
+            check("trailing", file.len(), &[file, tail].concat());
+        }
+        errors
+    }
+
+    fn assert_seen(errors: &BTreeSet<String>, expected: &[&str]) {
+        for e in expected {
+            assert!(
+                errors.iter().any(|seen| seen.contains(e)),
+                "no sample gave `{e}`: {errors:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_intact_file_opens_for_its_readers_only() {
+        let s = sample(3);
+        for file in [&s.armored, &s.binary] {
+            assert_eq!(
+                buffered(file, &s.reader).unwrap(),
+                b"the values of one group"
+            );
+            assert_eq!(buffered(file, &s.outsider), unbuffered(file, &s.outsider));
+            assert!(buffered(file, &s.outsider).is_err());
+        }
+    }
+
+    #[test]
+    fn a_damaged_armored_file_fails_as_with_the_unbuffered_parser() {
+        let s = sample(2);
+        let errors = assert_same_outcomes(&s, &s.armored);
+        assert_seen(
+            &errors,
+            &[
+                "open: UnexpectedEof: failed to fill whole buffer",
+                "open: InvalidData: ",
+                "open: Header is invalid",
+                "decrypt: Header MAC is invalid",
+                "decrypt: No matching keys found",
+                "body: InvalidData: ",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_damaged_binary_file_fails_as_with_the_unbuffered_parser() {
+        let s = sample(2);
+        let errors = assert_same_outcomes(&s, &s.binary);
+        assert_seen(
+            &errors,
+            &[
+                "open: UnexpectedEof: failed to fill whole buffer",
+                "open: Header is invalid",
+                "Have you tried upgrading to the latest version?",
+                "decrypt: Header MAC is invalid",
+                "decrypt: No matching keys found",
+                "body: ",
+            ],
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        // With several damages at once the two parsers may name a different
+        // one; what must never differ is whether the file opens, and to what.
+        #[test]
+        fn several_damages_never_open_a_file_the_unbuffered_parser_rejects(
+            armored in any::<bool>(),
+            edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4),
+        ) {
+            let s = sample(2);
+            let mut file = if armored { s.armored.clone() } else { s.binary.clone() };
+            for (at, byte) in edits {
+                let at = at.index(file.len());
+                file[at] = byte;
+            }
+            for id in [&s.reader, &s.outsider] {
+                prop_assert_eq!(buffered(&file, id).ok(), unbuffered(&file, id).ok());
+            }
+        }
+    }
+
+    struct CountingReader<'a, R> {
+        inner: R,
+        requests: &'a std::cell::Cell<usize>,
+    }
+
+    impl<R: Read> Read for CountingReader<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.requests.set(self.requests.get() + 1);
+            self.inner.read(buf)
+        }
+    }
+
+    impl<R: BufRead> BufRead for CountingReader<'_, R> {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.requests.set(self.requests.get() + 1);
+            self.inner.fill_buf()
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.inner.consume(amt);
+        }
+    }
+
+    /// age parses the header from its start after every request it makes, so
+    /// the requests per recipient must stay at a few per line.
+    #[test]
+    fn a_header_is_requested_by_lines_not_by_bytes() {
+        const RECIPIENTS: usize = 100;
+        let s = sample(RECIPIENTS);
+        let requests = std::cell::Cell::new(0);
+        open_age(CountingReader {
+            inner: ArmoredReader::new(&s.armored[..]),
+            requests: &requests,
+        })
+        .map(|_| ())
+        .unwrap();
+        assert!(
+            requests.get() < 8 * RECIPIENTS,
+            "{} requests for {RECIPIENTS} recipients",
+            requests.get()
+        );
+    }
 }

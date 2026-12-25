@@ -681,3 +681,139 @@ fn a_failed_remote_update_is_a_warning_and_the_sync_still_runs() {
     assert!(raw.contains("no network"), "{raw}");
     assert!(bobs_calls(&fleet).contains("sync --yes"));
 }
+
+// ---------------------------------------------------------------------------
+// a machine that does not answer
+// ---------------------------------------------------------------------------
+
+/// Answers `ssh -G` with `$SSH_SETTINGS` and fails every connection the way
+/// ssh does for a powered-off host. Each call is one line of the log.
+const DEAD_SSH: &str = r#"#!/bin/sh
+echo "ssh $*" >> "$FAKE_LOG"
+case "$*" in "-G "*) printf "$SSH_SETTINGS"; exit "${SSH_G_EXIT:-0}" ;; esac
+echo "ssh: connect to host fakehost port 22: Connection timed out" >&2
+exit 255
+"#;
+
+const NOTHING_SET: &str = r"serveralivecountmax 3\nserveraliveinterval 0\nconnecttimeout none\n";
+
+/// Runs `args` on alice while bob is powered off. Returns the output and the
+/// ssh calls that open a connection.
+fn with_bob_off(
+    fleet: &Fleet,
+    args: &[&str],
+    settings: &str,
+    g_exit: &str,
+) -> (std::process::Output, support::Envelope, Vec<String>) {
+    let dead = script(fleet._tools.path(), "dead_ssh", DEAD_SSH);
+    std::fs::write(&fleet.log, "").unwrap();
+    let mut full = vec!["--format", "json", "--yes"];
+    full.extend_from_slice(args);
+    let mut cmd = fleet.alice.run(&full);
+    cmd.env("MUSTER_SSH", dead)
+        .env("FAKE_LOG", &fleet.log)
+        .env("SSH_SETTINGS", settings)
+        .env("SSH_G_EXIT", g_exit);
+    let (out, envelope) = support::json(cmd);
+    let connections = fleet
+        .calls()
+        .lines()
+        .filter(|line| !line.starts_with("ssh -G "))
+        .map(str::to_string)
+        .collect();
+    (out, envelope, connections)
+}
+
+#[test]
+fn a_powered_off_machine_costs_one_bounded_connection_and_a_warning() {
+    let fleet = enrolled_fleet();
+    let (out, envelope, connections) = with_bob_off(&fleet, &["sync"], NOTHING_SET, "0");
+    assert!(out.status.success(), "{}", envelope.raw);
+    let [connection] = connections.as_slice() else {
+        panic!("expected one connection: {connections:?}");
+    };
+    assert!(
+        connection.starts_with(
+            "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -- fakehost "
+        ),
+        "{connection}"
+    );
+    let warning = envelope
+        .diagnostics()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "remote_sync_failed")
+        .unwrap_or_else(|| panic!("{}", envelope.raw));
+    assert_eq!(warning["severity"], "warning");
+    let message = warning["message"].as_str().unwrap();
+    assert!(
+        message.contains("could not sync 'bob'") && message.contains("Connection timed out"),
+        "{message}"
+    );
+    assert_eq!(envelope.result()["fleet"][0]["machine"], "bob");
+    assert_eq!(envelope.result()["fleet"][0]["ok"], false);
+
+    // Naming the machine makes the same failure an error.
+    let (out, envelope, connections) =
+        with_bob_off(&fleet, &["machine", "sync", "bob"], NOTHING_SET, "0");
+    assert_eq!(out.status.code(), Some(1), "{}", envelope.raw);
+    assert!(envelope.raw.to_string().contains("syncing 'bob' failed"));
+    assert_eq!(connections.len(), 1, "{connections:?}");
+}
+
+#[test]
+fn limits_from_the_users_ssh_config_are_kept() {
+    let fleet = enrolled_fleet();
+    for (settings, g_exit, expected) in [
+        (
+            r"serveraliveinterval 0\nconnecttimeout 90\n",
+            "0",
+            "ssh -o BatchMode=yes -o ServerAliveInterval=15 -- ",
+        ),
+        (
+            r"serveraliveinterval 5\nconnecttimeout 90\n",
+            "0",
+            "ssh -o BatchMode=yes -- ",
+        ),
+        // `ssh -G` failed: nothing is known, so nothing is overridden.
+        (NOTHING_SET, "255", "ssh -o BatchMode=yes -- "),
+    ] {
+        let (_, envelope, connections) = with_bob_off(&fleet, &["sync"], settings, g_exit);
+        assert_eq!(connections.len(), 1, "{}", envelope.raw);
+        assert!(connections[0].starts_with(expected), "{connections:?}");
+    }
+}
+
+#[test]
+fn copying_the_binary_has_the_same_limits() {
+    let fleet = Fleet::new(true);
+    let answering = script(
+        fleet._tools.path(),
+        "answering_ssh",
+        &format!(
+            r#"#!/bin/sh
+case "$1" in -G) printf "{NOTHING_SET}"; exit 0 ;; esac
+while [ "$1" != -- ]; do shift; done
+exec "{}" -o BatchMode=yes "$@"
+"#,
+            fleet.ssh.display()
+        ),
+    );
+    let scp = script(
+        fleet._tools.path(),
+        "failing_scp",
+        "#!/bin/sh\necho \"scp $*\" >> \"$FAKE_LOG\"\nexit 255\n",
+    );
+    let mut cmd = fleet.add_cmd(&["fakehost", "--name", "bob", "--yes"]);
+    cmd.env("MUSTER_SSH", answering).env("MUSTER_SCP", scp);
+    let (out, envelope) = support::json(cmd);
+    assert_eq!(out.status.code(), Some(1), "{}", envelope.raw);
+    assert!(
+        fleet
+            .calls()
+            .contains("scp -q -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -- "),
+        "{}",
+        fleet.calls()
+    );
+}

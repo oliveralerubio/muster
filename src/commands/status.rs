@@ -42,6 +42,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     )?;
 
     let local_sync = machine::local_last_sync(&ctx.state_dir);
+    let groups = layer::GroupProfiles::new(&manifest);
     let mut machines = Vec::new();
     for (name, m) in &manifest.machines {
         let is_current = match (&local_name, &local_recipient) {
@@ -56,7 +57,7 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         } else if m.applied_profile.is_none() {
             "enrolled"
         } else {
-            let target_digest = layer::digest(&ctx.config_dir, &manifest, name);
+            let target_digest = layer::digest_in(&ctx.config_dir, &manifest, &groups, name);
             if m.applied_profile.as_deref() == Some(target_digest.as_str()) {
                 "active"
             } else {
@@ -97,18 +98,18 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     };
     // Local, per-use approval requests an agent created on this machine: the
     // human approving them is here, so status is where they surface.
-    let pending_secret_approvals: Vec<Value> =
-        crate::secret_leases::Store::requests(&ctx.state_dir)?
-            .iter()
-            .map(|r| {
-                json!({
-                    "id": r.id,
-                    "reference": r.reference,
-                    "agent": r.agent,
-                    "requested_at": r.requested_at,
-                })
+    let pending_secret_approvals: Vec<Value> = crate::secret_leases::list(&ctx.state_dir)?
+        .requests
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "reference": r.reference,
+                "agent": r.agent,
+                "requested_at": r.requested_at,
             })
-            .collect();
+        })
+        .collect();
     let mut result = json!({
         "sync": sync,
         "self_update": crate::commands::self_update::last(&ctx.state_dir),

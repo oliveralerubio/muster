@@ -317,6 +317,31 @@ pub fn guard(ctx: &mut Context, command: &str, mutating: bool) -> Result<(), Mus
     Ok(())
 }
 
+/// Whether [`guard`] would let `sync` through as things are, with nothing to
+/// recover, pin, migrate or ask first. Changes and reports nothing, so it can
+/// run without the mutation lock; the guard itself still decides under it.
+#[cfg(feature = "native")]
+pub(crate) fn would_pass(ctx: &Context) -> bool {
+    let waiting = crate::revocation_tx::pending(&ctx.state_dir)
+        || crate::platform::exists(&journal_file(&ctx.state_dir, &ctx.config_dir))
+        || crate::sync_transport::pull_interrupted(&ctx.state_dir);
+    if waiting || !has_pin(&ctx.state_dir) || Manifest::load(&ctx.config_dir).is_err() {
+        return false;
+    }
+    let globals = crate::context::Globals {
+        config: Some(ctx.config_dir.clone()),
+        dry_run: true,
+        quiet: true,
+        ..Default::default()
+    };
+    Context::new(globals).is_ok_and(|mut trial| {
+        trial.is_tty = false;
+        trial.expect_signer = ctx.expect_signer.clone();
+        trial.expect_state = ctx.expect_state.clone();
+        guard(&mut trial, "sync", true).is_ok()
+    })
+}
+
 /// Asks the user on a terminal to type `expected` back. Never satisfied by
 /// `--yes`; without a terminal the `refusal` is returned as a Security error.
 fn confirm_typed(

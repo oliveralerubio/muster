@@ -18,7 +18,7 @@ with stable Rust, Java 11+, GNU coreutils and curl, run the fast check on every 
 formal/check
 ```
 
-This verifies the TLC 1.8.0 jar digest, checks the model, then runs the signed ballot
+This verifies the TLC 1.7.4 jar digest, checks the model, then runs the signed ballot
 test with Cargo.lock. For Rust validator, quorum or demo changes, install the extra
 tools once and run the full check. Use a writable scratch directory on disk.
 

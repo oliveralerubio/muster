@@ -233,6 +233,7 @@ const sandbox = {
   Node: FakeElement,
   console,
   setTimeout,
+  AbortController,
   location: { search: "?token=seed" },
   history: { replaceState() {} },
   localStorage: {
@@ -824,7 +825,7 @@ async function testDashboardIsDrawnBeforeTheFullStatus() {
 
 async function testHistoryShowsEventActor() {
   setResponder((call) => {
-    if (call.path === "history") {
+    if (call.path === "history?limit=50") {
       return {
         ok: true, diagnostics: [],
         result: {
@@ -847,6 +848,69 @@ async function testHistoryShowsEventActor() {
   assert.match(rendered, /unknown/, "events without an actor show unknown");
   assert.match(rendered, /box/, "recorded actor is displayed");
   assert.match(rendered, /not a cryptographically verified identity/, "attribution is not claimed as verification");
+  setResponder();
+}
+
+async function testHistoryDrawsOnePageAndShowsOlderOnRequest() {
+  const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+  const event = (n) => ({ at: "2026-11-01T00:00:00Z", action: "secret.get", subject: `app/${n}`, actor: "box" });
+  const generation = (n) => ({ number: n, created_at: "2026-11-01T00:00:00Z", kind: "apply", rollback_of: null, file_count: 3 });
+  const pages = {
+    "history?limit=50": {
+      total: { generations: 51, events: 39000 },
+      older: { generations: "generations:2", events: "events:900" },
+      generations: range(2, 51).map(generation), events: range(38951, 39000).map(event), commits: [],
+    },
+    "history?limit=50&before=events%3A900": { older: { events: "events:800" }, events: range(38901, 38950).map(event) },
+    "history?limit=100&before=events%3A800": { older: { events: "events:600" }, events: range(38801, 38900).map(event) },
+    "history?limit=50&before=generations%3A2": { older: { generations: null }, generations: [generation(1)] },
+  };
+  setResponder((call) => ({ ok: true, diagnostics: [], result: pages[call.path] || {} }));
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const rows = () => {
+    const bodies = [];
+    const walk = (node) => {
+      if (!(node instanceof FakeElement)) return;
+      if (node.tagName === "TBODY") bodies.push(node.children);
+      else node.children.forEach(walk);
+    };
+    walk(view);
+    return { generations: bodies[0], events: bodies[1] };
+  };
+  await sandbox.show("history");
+  await flush();
+  assert.equal(rows().events.length, 50, "only one page of events is drawn");
+  assert.equal(rows().generations.length, 50, "only one page of generations is drawn");
+  assert.match(text(view), /Showing the newest 50 of 39,000 events\./, "the view says the list is partial");
+  assert.match(text(view), /Showing the newest 50 of 51 generations\./);
+
+  const olderEvents = liveButton("Show older events");
+  olderEvents.fire("click");
+  await flush();
+  assert.equal(rows().events.length, 100);
+  olderEvents.fire("click");
+  await flush();
+  assert.equal(rows().events.length, 200, "each click doubles what is shown");
+  assert.match(text(rows().events[199]), /app\/38801/, "older rows follow the newer ones");
+  assert.match(text(view), /Showing the newest 200 of 39,000 events\./);
+
+  // A failed page keeps the rows and the cursor, so the click can be repeated.
+  setResponder(() => ({ ok: false, diagnostics: [{ severity: "error", message: "corrupt generation" }] }));
+  const olderGenerations = liveButton("Show older generations");
+  olderGenerations.fire("click");
+  await flush();
+  assert.equal(rows().generations.length, 50);
+  assert.equal(olderGenerations.hidden, false);
+
+  setResponder((call) => ({ ok: true, diagnostics: [], result: pages[call.path] || {} }));
+  olderGenerations.fire("click");
+  await flush();
+  assert.equal(olderGenerations.hidden, true, "nothing older is left to ask for");
+  assert.match(text(view), /Showing all 51 generations\./);
+  const mark = baseline();
+  rows().generations[50].querySelector("button").fire("click");
+  await flush();
+  assert.deepEqual(callSince(mark, "rollback").body, { generation: 1, confirm: true }, "the oldest generation can be restored");
   setResponder();
 }
 
@@ -951,6 +1015,45 @@ async function testCliFooterNotOverwrittenByBackgroundFetch() {
   await flush();
   assert.equal(need("cli").textContent, "muster skill list");
   setResponder();
+}
+
+async function testLeavingAViewGivesUpItsRequestsOnly() {
+  const original = sandbox.fetch;
+  const open = {};
+  let announced = [];
+  sandbox.fetch = (path, options) => {
+    const name = path.replace(/^\/api\//, "");
+    if (name === "onboarding") announced.push(options.headers["X-Muster-Load"]);
+    if (name !== "doctor" && name !== "skills/files?name=mine") return original(path, options);
+    return new Promise((resolve, reject) => {
+      open[name] = { signal: options.signal, headers: options.headers, resolve };
+      if (options.signal) options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  };
+  try {
+    setResponder((call) => ({ ok: true, diagnostics: [], result: call.path === "machines" ? { machines: [], pending: [] } : {} }));
+    await sandbox.show("machines");
+    // Asked for by a dialog, not by a view that loads: it stays.
+    const editing = vm.runInContext('api("skills/files?name=mine")', sandbox);
+    announced = [];
+    const left = sandbox.show("doctor");
+    await flush();
+    assert.equal(open.doctor.signal.aborted, false);
+    const [page, number] = open.doctor.headers["X-Muster-Load"].split("/");
+    await sandbox.show("machines");
+    await left;
+    assert.equal(open.doctor.signal.aborted, true, "the view left behind gives up its request");
+    assert.equal(vm.runInContext("reconnecting", sandbox), false, "giving up a request is not a lost connection");
+    assert.equal(view.getAttribute("aria-busy"), "false");
+    assert.deepEqual(announced, [`${page}/${number}`, `${page}/${Number(number) + 1}`], "the next load outnumbers it");
+    assert.equal(open["skills/files?name=mine"].signal, undefined);
+    assert.equal(open["skills/files?name=mine"].headers, undefined);
+    open["skills/files?name=mine"].resolve({ status: 200, json: async () => ({ ok: true, result: { files: [] } }) });
+    assert.equal((await editing).ok, true);
+  } finally {
+    sandbox.fetch = original;
+    setResponder();
+  }
 }
 
 async function testUsageShowsUnusedItemsAsText() {
@@ -1246,7 +1349,7 @@ async function testModifiedSkillShowsResolutionAndHistoryLabelsUnverifiedGitComm
   assert.ok(liveButton("Keep as own"), "Modified skill provides Keep as own button");
 
   setResponder((call) => {
-    if (call.path === "history") {
+    if (call.path === "history?limit=50") {
       return {
         ok: true,
         diagnostics: [],
@@ -1876,6 +1979,7 @@ const tests = {
   testSkillToggleControls,
   testMcpToggleShowsOnlyValidAction,
   testCliFooterNotOverwrittenByBackgroundFetch,
+  testLeavingAViewGivesUpItsRequestsOnly,
   testUsageShowsUnusedItemsAsText,
   testUsageShowsCoverageActiveAndUnusedItems,
   testUsageWithoutSessionsExplainsNoCoverage,
@@ -1885,6 +1989,7 @@ const tests = {
   testDashboardAgentsSummaryIsHonest,
   testDashboardIsDrawnBeforeTheFullStatus,
   testHistoryShowsEventActor,
+  testHistoryDrawsOnePageAndShowsOlderOnRequest,
   testProfileSaveIsGatedOnPreview,
   testMcpFormUsesJsonArrayValues,
   testMcpPreviewIgnoresStaleResponse,

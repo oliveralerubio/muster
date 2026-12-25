@@ -305,6 +305,23 @@ pub fn bin_dir() -> Result<PathBuf, MusterError> {
         .ok_or_else(|| MusterError::Operational("HOME is not set".into()))
 }
 
+/// The installed executable of a pinned agent: the one in `bin_dir`, else the
+/// first on `PATH`.
+pub(crate) fn installed_executable(
+    agent: &str,
+    pin: &Pin,
+    bin_dir: &Path,
+) -> Result<Option<PathBuf>, MusterError> {
+    let binary = default_bin(agent, pin);
+    crate::machine::validate_name(binary)?;
+    let local = bin_dir.join(binary);
+    Ok(if crate::platform::is_file(&local) {
+        Some(local)
+    } else {
+        crate::machine::find_executable(binary)
+    })
+}
+
 /// Prefer the installed executable's reported version, using its hash only
 /// when no semver-like token can be determined. Never fetches an artifact.
 pub fn installed_version(
@@ -312,15 +329,7 @@ pub fn installed_version(
     pin: &Pin,
     bin_dir: &Path,
 ) -> Result<Option<String>, MusterError> {
-    let binary = default_bin(agent, pin);
-    crate::machine::validate_name(binary)?;
-    let local = bin_dir.join(binary);
-    let executable = if crate::platform::is_file(&local) {
-        Some(local)
-    } else {
-        crate::machine::find_executable(binary)
-    };
-    let Some(path) = executable else {
+    let Some(path) = installed_executable(agent, pin, bin_dir)? else {
         return Ok(None);
     };
     let version = crate::machine::version_output(&path).ok().and_then(|text| {
