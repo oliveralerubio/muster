@@ -1,6 +1,8 @@
 //! Files Muster shares with an agent (`~/.claude.json`, Codex's `config.toml`):
 //! Muster owns a few keys, and the agent saves the file whenever it likes.
 
+#![cfg(unix)]
+
 use crate::support;
 
 use std::path::{Path, PathBuf};
@@ -21,11 +23,17 @@ fn sync(env: &MusterEnv) {
     env.run_isolated(&["--yes", "sync"]).assert().success();
 }
 
-/// Atomic, like the agents: a new file renamed over the old one.
+/// Atomic, like the agents: a new private file renamed over the old one.
 fn save(path: &Path, text: &str) {
+    save_with_mode(path, text, 0o600);
+}
+
+fn save_with_mode(path: &Path, text: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = path.with_extension("agent-tmp");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&tmp, text).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).unwrap();
     std::fs::rename(&tmp, path).unwrap();
 }
 
@@ -45,12 +53,10 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or_else(|_| json!({}))
 }
 
-#[cfg(unix)]
 fn inode(path: &Path) -> u64 {
     std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap())
 }
 
-#[cfg(unix)]
 #[test]
 fn a_sync_with_nothing_to_change_never_rewrites_an_agents_file() {
     let env = MusterEnv::new();
@@ -103,27 +109,46 @@ fn a_sync_with_nothing_to_change_never_rewrites_an_agents_file() {
     }
 }
 
-/// These files can hold credentials: adopting one closes it to other users,
-/// even when its contents are already right.
-#[cfg(unix)]
+/// These files can hold credentials. A save that opens one to other users is
+/// undone every time, also when it brings back the very same text.
 #[test]
-fn an_adopted_file_becomes_private_without_being_rewritten() {
+fn a_file_saved_readable_by_others_is_closed_by_every_sync() {
     use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let env = MusterEnv::new();
+    manifest(&env, r#""claude", "codex""#, &["one"]);
+    sync(&env);
+    let claude = env.path().join(".claude.json");
+    let codex = env.path().join(".codex/config.toml");
+    let compact = read_json(&claude).to_string();
+    let commented = format!("# mine\r\n{}", std::fs::read_to_string(&codex).unwrap());
+    for round in 0..3 {
+        save_with_mode(&claude, &compact, 0o644);
+        save_with_mode(&codex, &commented, 0o640);
+        // A plan in between must not vouch for the open file.
+        env.run_isolated(&["plan"]).assert().success();
+        sync(&env);
+        assert_eq!(mode(&claude), 0o600, "round {round}");
+        assert_eq!(mode(&codex), 0o600, "round {round}");
+        assert_eq!(read_json(&claude)["mcpServers"]["one"]["command"], "one");
+    }
+}
+
+/// A symlink is replaced by a file of its own, as it always was.
+#[test]
+fn a_symlinked_file_is_not_left_in_place() {
     let env = MusterEnv::new();
     manifest(&env, r#""claude""#, &["one"]);
-    let settings = env.path().join(".claude/settings.json");
-    save(&settings, r#"{"theme":"dark"}"#);
-    let open = std::fs::Permissions::from_mode(0o644);
-    std::fs::set_permissions(&settings, open).unwrap();
-    let before = inode(&settings);
     sync(&env);
-    let mode = std::fs::metadata(&settings).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
-    assert_eq!(inode(&settings), before);
-    assert_eq!(
-        std::fs::read_to_string(&settings).unwrap(),
-        r#"{"theme":"dark"}"#
-    );
+    let path = env.path().join(".claude.json");
+    let dotfile = env.path().join("dotfile.json");
+    let compact = read_json(&path).to_string();
+    save(&dotfile, &compact);
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&dotfile, &path).unwrap();
+    sync(&env);
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&dotfile).unwrap(), compact);
 }
 
 /// The cache of converged runs distrusts files changed just now.
