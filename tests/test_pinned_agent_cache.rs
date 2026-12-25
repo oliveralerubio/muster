@@ -340,7 +340,7 @@ fn a_link_switched_to_another_release_is_noticed() {
     pin(&env, &[("claude", "1.0.0", &pinned)]);
     let releases = env.path().join("releases");
     write_exe(&releases.join("1.0.0"), &pinned);
-    write_exe(&releases.join("0.9.0"), &agent(&env, "0.9.0", ""));
+    write_exe(&releases.join("0.9.0"), agent(&env, "0.9.0", ""));
     let link = local(&env, "claude");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     symlink(releases.join("1.0.0"), &link).unwrap();
