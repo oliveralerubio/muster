@@ -546,3 +546,124 @@ fn secret_run_fetches_together_audits_in_order_and_stops_at_the_first_failure() 
     assert_eq!(overlaps(&env), [1]);
     assert!(audited_runs(&env).is_empty());
 }
+
+/// Ten references with their policies signed. `last` is what the policy of
+/// `item-09` holds; the others allow `claude`.
+fn machine_with_policies(last: &str) -> (MusterEnv, Vec<String>) {
+    let env = machine();
+    let references: Vec<_> = (0..10)
+        .map(|i| format!("op://vault/item-{i:02}/field"))
+        .collect();
+    let manifest = env.config_dir().join("muster.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    for (i, reference) in references.iter().enumerate() {
+        let policy = if i == 9 { last } else { "allow = [\"claude\"]" };
+        text.push_str(&format!("\n[secrets.\"{reference}\"]\n{policy}\n"));
+    }
+    std::fs::write(manifest, text).unwrap();
+    env.run_isolated(&["trust", "resign", "--yes"])
+        .assert()
+        .success();
+    env.link_system_exe("sh");
+    (env, references)
+}
+
+/// `secret run` or `secret exec` by `claude` with every reference.
+fn use_as_claude(env: &MusterEnv, command: &str, references: &[String]) -> Output {
+    let bindings: Vec<_> = references
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("KEY_{i:02}={r}"))
+        .collect();
+    let mut args = vec!["--yes", "secret", command, "--agent", "claude"];
+    for binding in &bindings {
+        args.extend(["--env", binding.as_str()]);
+    }
+    args.extend(["--", "sh", "-c", "echo ran"]);
+    let mut cmd = env.run_isolated(&args);
+    cmd.env("TEST_PROVIDER_VALUE", VALUE);
+    cmd.output().unwrap()
+}
+
+#[test]
+fn each_read_is_on_record_before_a_later_one_is_waited_for() {
+    for command in ["run", "exec"] {
+        let (env, references) = machine_with_policies("allow = [\"claude\"]");
+        servers_with_recorded_cli(&env, "op", 0, |_| String::new(), "");
+        let history = env.path().join(".local/state/muster/history.jsonl");
+        // The second call starts after the first read is recorded. The tenth
+        // waits for the second read, which was made beside seven others.
+        env.fake_exe(
+            "op",
+            &format!(
+                r#"case "$3" in */item-01/*) want=item-00 ;; */item-09/*) want=item-01 ;; *) want= ;; esac
+tries=0
+recorded() {{ while read -r line; do case "$line" in *secret.{command}*$want*) return 0 ;; esac; done < '{}'; return 1; }}
+while [ -n "$want" ] && ! recorded; do
+  tries=$((tries+1)); [ $tries -lt 200 ] || {{ echo 'never recorded' >&2; exit 1; }}
+  sleep 0.05
+done
+printf '%s' "$TEST_PROVIDER_VALUE""#,
+                history.display()
+            ),
+        );
+        let out = use_as_claude(&env, command, &references);
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let action = format!("secret.{command}");
+        let recorded: Vec<_> = muster::audit::events(&env.path().join(".local/state/muster"))
+            .unwrap()
+            .into_iter()
+            .filter(|event| event["action"] == action.as_str())
+            .map(|event| event["subject"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(recorded, references, "{command}");
+    }
+}
+
+#[test]
+fn no_vendor_is_called_when_a_later_reference_is_refused() {
+    for (policy, code) in [
+        ("allow = [\"codex\"]", "secret_not_allowed_for_agent"),
+        (
+            "allow = [\"claude\"]\napproval = \"each\"",
+            "secret_approval_required",
+        ),
+    ] {
+        for command in ["run", "exec"] {
+            let (env, references) = machine_with_policies(policy);
+            servers_with_recorded_cli(&env, "op", 0, |_| String::new(), "printf value");
+            let out = use_as_claude(&env, command, &references);
+            assert!(!out.status.success(), "{command} {policy}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(code), "{command} {policy}: {stderr}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
+            assert_eq!(overlaps(&env), Vec::<usize>::new(), "{command} {policy}");
+        }
+    }
+}
+
+#[test]
+fn the_first_reference_of_the_manifest_is_asked_first() {
+    let env = machine();
+    let names = ["zulu", "alpha", "mike", "bravo"];
+    let reference = |i: usize| format!("op://vault/{}/field", names[i]);
+    servers_with_recorded_cli(&env, "op", 4, reference, "");
+    let log = env.path().join("asked");
+    env.fake_exe(
+        "op",
+        &format!(
+            "[ \"$1\" = --version ] || echo \"$3\" >> '{}'\nprintf value",
+            log.display()
+        ),
+    );
+    for command in ["plan", "doctor"] {
+        run(&env, &["--format", "json", command]);
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(asked.lines().next(), Some("op://vault/zulu/field"));
+        std::fs::remove_file(&log).unwrap();
+    }
+}

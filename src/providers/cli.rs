@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 
 use secrecy::zeroize::Zeroize;
 
-use super::{Description, Provider, ProviderError, ProviderErrorKind};
+use super::{Description, Each, Provider, ProviderError, ProviderErrorKind};
 use crate::errors::MusterError;
 use crate::secrets::{Scheme, SecretRef, SecretValue};
 
@@ -271,38 +271,45 @@ impl Cli {
         Ok(SecretValue::new((self.spec.extract)(reference, stdout)?))
     }
 
-    /// Fetch `references` in order with up to [`MAX_PARALLEL`] CLIs running.
-    /// After any failure other than a missing secret (session expired,
-    /// throttled, no more processes) nothing new starts. `None`, or a result
-    /// that is not there, marks a reference to ask again alone. With
-    /// `stop_at_error` a missing secret stops the rest too.
-    fn fetch_together(
-        &self,
-        references: &[SecretRef],
-        stop_at_error: bool,
-    ) -> Vec<Option<SecretResult>> {
-        let mut results = Vec::with_capacity(references.len());
+    /// Fetch `references` with up to [`MAX_PARALLEL`] CLIs running and deliver
+    /// them in order. Ends early after a failure other than a missing secret
+    /// (session expired, throttled, no more processes). Returns how many were
+    /// delivered, or `None` when `each` asked to stop.
+    fn fetch_together(&self, references: &[SecretRef], each: &mut Each) -> Option<usize> {
         let mut waiting = references.iter();
         let mut running = VecDeque::new();
-        let mut stop = false;
-        loop {
-            while !stop && running.len() < MAX_PARALLEL {
+        let mut start_more = true;
+        let mut delivered = 0;
+        let go_on = loop {
+            while start_more && running.len() < MAX_PARALLEL {
                 let Some(reference) = waiting.next() else {
                     break;
                 };
                 match self.start(&(self.spec.args)(reference)) {
                     Ok(child) => running.push_back((reference, child)),
-                    Err(_) => stop = true,
+                    Err(_) => start_more = false,
                 }
             }
             let Some((reference, child)) = running.pop_front() else {
-                return results;
+                break true;
             };
             let result = self.read(reference, child);
-            let missing = matches!(&result, Err(e) if e.kind == ProviderErrorKind::NotFound);
-            stop |= result.is_err() && (stop_at_error || !missing);
-            results.push((result.is_ok() || missing).then_some(result));
+            if matches!(&result, Err(e) if e.kind != ProviderErrorKind::NotFound) {
+                break true;
+            }
+            delivered += 1;
+            if !each(reference, result.map_err(MusterError::from)) {
+                break false;
+            }
+        };
+        // Nobody will use the others: close their output unread.
+        for (_, child) in &mut running {
+            drop((child.stdout.take(), child.stderr.take()));
         }
+        for (_, mut child) in running {
+            let _ = child.wait();
+        }
+        go_on.then_some(delivered)
     }
 
     fn run(&self, args: &[String]) -> Result<String, ProviderError> {
@@ -446,32 +453,25 @@ impl Provider for Cli {
     /// session instead of each opening a prompt of its own. The rest then run
     /// together. An access or availability error is reported only from a call
     /// that ran alone, never from one that had others running beside it.
-    fn resolve_many(
-        &mut self,
-        references: &[SecretRef],
-        stop_at_error: bool,
-    ) -> Vec<Result<SecretValue, MusterError>> {
-        let mut results = Vec::with_capacity(references.len());
-        let mut tried_together = false;
-        let mut together = Vec::new().into_iter();
-        for (i, reference) in references.iter().enumerate() {
-            let result = match together.next().flatten() {
-                Some(result) => result,
-                None => self.fetch(reference),
-            };
+    fn resolve_each(&mut self, references: &[SecretRef], each: &mut Each) -> bool {
+        let mut tried_together = !self.spec.parallel;
+        let mut next = 0;
+        while let Some(reference) = references.get(next) {
+            let result = self.fetch(reference);
             let ok = result.is_ok();
-            results.push(result.map_err(MusterError::from));
-            if stop_at_error && !ok {
-                break;
+            next += 1;
+            if !each(reference, result.map_err(MusterError::from)) {
+                return false;
             }
-            if ok && self.spec.parallel && !tried_together {
+            if ok && !tried_together {
                 tried_together = true;
-                together = self
-                    .fetch_together(&references[i + 1..], stop_at_error)
-                    .into_iter();
+                match self.fetch_together(&references[next..], each) {
+                    Some(delivered) => next += delivered,
+                    None => return false,
+                }
             }
         }
-        results
+        true
     }
 }
 

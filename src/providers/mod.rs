@@ -81,6 +81,9 @@ pub struct Description {
     pub binary: Option<&'static str>,
 }
 
+/// Receives a reference and its result; returns whether to go on.
+pub type Each<'a> = dyn FnMut(&SecretRef, Result<SecretValue, MusterError>) -> bool + 'a;
+
 /// The common provider interface.
 pub trait Provider {
     fn describe(&self) -> Description;
@@ -95,21 +98,11 @@ pub trait Provider {
     }
     /// The plaintext for `reference`; its scheme always matches this provider.
     fn resolve(&mut self, reference: &SecretRef) -> Result<SecretValue, MusterError>;
-    /// [`Provider::resolve`] for each reference, results in the same order.
-    /// With `stop_at_error` they end with the first failure.
-    fn resolve_many(
-        &mut self,
-        references: &[SecretRef],
-        stop_at_error: bool,
-    ) -> Vec<Result<SecretValue, MusterError>> {
-        let mut results = Vec::with_capacity(references.len());
-        for reference in references {
-            results.push(self.resolve(reference));
-            if stop_at_error && results.last().is_some_and(Result::is_err) {
-                break;
-            }
-        }
-        results
+    /// [`Provider::resolve`] for each reference, in order. `each` gets a result
+    /// as soon as it is read and before a later one is; `false` ends the work.
+    /// Returns whether all of them were delivered.
+    fn resolve_each(&mut self, references: &[SecretRef], each: &mut Each) -> bool {
+        references.iter().all(|r| each(r, self.resolve(r)))
     }
     /// Drop cached keys or sessions. Called once, when [`Providers`] is dropped.
     fn close(&mut self) {}
@@ -152,44 +145,55 @@ impl Providers {
         self.provider(reference.scheme()).resolve(reference)
     }
 
-    /// See [`Provider::resolve_many`]. Neighbours with the same scheme go to
+    /// See [`Provider::resolve_each`]. Neighbours with the same scheme go to
     /// their provider together; vendor CLIs may answer several at once.
-    pub fn resolve_many(
+    fn resolve_each(&mut self, references: &[SecretRef], each: &mut Each) -> bool {
+        references
+            .chunk_by(|a, b| a.scheme() == b.scheme())
+            .all(|group| self.provider(group[0].scheme()).resolve_each(group, each))
+    }
+
+    /// Hand each value to `found` as soon as it is read, in order. The first
+    /// error, from a provider or from `found`, ends the work.
+    pub fn resolve_in_order(
         &mut self,
         references: &[SecretRef],
-        stop_at_error: bool,
-    ) -> Vec<Result<SecretValue, MusterError>> {
-        let mut results = Vec::with_capacity(references.len());
-        for group in references.chunk_by(|a, b| a.scheme() == b.scheme()) {
-            let provider = self.provider(group[0].scheme());
-            results.extend(provider.resolve_many(group, stop_at_error));
-            if stop_at_error && results.last().is_some_and(Result::is_err) {
-                break;
-            }
-        }
-        results
+        mut found: impl FnMut(&SecretRef, SecretValue) -> Result<(), MusterError>,
+    ) -> Result<(), MusterError> {
+        let mut outcome = Ok(());
+        self.resolve_each(references, &mut |reference, result| {
+            outcome = result.and_then(|value| found(reference, value));
+            outcome.is_ok()
+        });
+        outcome
     }
 
     /// [`Providers::resolve`] for each distinct reference, keyed by its text.
+    /// They are asked in the order given, one scheme after the other.
     pub fn resolve_all<'a>(
         &mut self,
         references: impl IntoIterator<Item = &'a str>,
     ) -> BTreeMap<String, Result<SecretValue, MusterError>> {
         let mut results = BTreeMap::new();
-        let mut parsed = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut parsed: Vec<SecretRef> = Vec::new();
         for raw in references {
+            if !seen.insert(raw) {
+                continue;
+            }
             match SecretRef::parse(raw) {
-                Ok(reference) => {
-                    parsed.insert(reference);
-                }
+                Ok(reference) => parsed.push(reference),
                 Err(e) => {
                     results.insert(raw.to_owned(), Err(e.into()));
                 }
             }
         }
-        let parsed: Vec<_> = parsed.into_iter().collect();
-        let values = self.resolve_many(&parsed, false);
-        results.extend(parsed.iter().map(|r| r.as_str().to_owned()).zip(values));
+        let schemes: Vec<_> = parsed.iter().map(SecretRef::scheme).collect();
+        parsed.sort_by_key(|r| schemes.iter().position(|s| *s == r.scheme()));
+        self.resolve_each(&parsed, &mut |reference, result| {
+            results.insert(reference.as_str().to_owned(), result);
+            true
+        });
         results
     }
 
