@@ -69,7 +69,7 @@ pub(crate) fn execute_with(
     handler: impl FnOnce(&mut Context) -> Result<Value, MusterError>,
 ) -> (Envelope, i32) {
     let mutating = spec.mutating && !read_only_override;
-    let (result, mut diagnostics, failed) = match Context::new(globals) {
+    let (result, diagnostics, failed) = match Context::new(globals) {
         Ok(mut ctx) => {
             ctx.is_tty &= interactive;
             ctx.expect_signer = expect_signer;
@@ -161,6 +161,40 @@ pub(crate) fn execute_with(
         }
         Err(err) => (Err(err), Vec::new(), false),
     };
+    finish(spec, result, diagnostics, failed)
+}
+
+/// Run a read while another command of this process is running: the result of
+/// [`execute`] without the guard's crash recovery. A journal found now can be
+/// the live one of that command (a plain `doctor` writes one without the
+/// mutation lock), never debris to undo. Only for commands the guard does not
+/// verify (absent from `trust::SECURITY_CONSUMING`): recovery is then all it
+/// does. Not even the migration of a legacy repo is left out, since only a
+/// command that changes something runs it.
+#[cfg(feature = "native")]
+pub(crate) fn execute_beside(
+    spec: &'static CommandSpec,
+    globals: Globals,
+    params: &Params,
+) -> (Envelope, i32) {
+    let (result, diagnostics, failed) = match Context::new(globals) {
+        Ok(mut ctx) => {
+            ctx.is_tty = false;
+            let result = (spec.handler)(&mut ctx, params);
+            (result, ctx.take_diagnostics(), ctx.failed())
+        }
+        Err(err) => (Err(err), Vec::new(), false),
+    };
+    finish(spec, result, diagnostics, failed)
+}
+
+/// The envelope and exit code of a command that ended.
+fn finish(
+    spec: &CommandSpec,
+    result: Result<Value, MusterError>,
+    mut diagnostics: Vec<crate::output::Diagnostic>,
+    failed: bool,
+) -> (Envelope, i32) {
     let (ok, result, code) = match result {
         Ok(value) if failed => (false, value, 1),
         Ok(value) => (true, value, 0),
