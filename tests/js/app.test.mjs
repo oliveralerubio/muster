@@ -609,6 +609,32 @@ async function testPlanPreviewShowsAndAppliesOnePlan() {
   await flush();
   assert.equal(await applying, undefined);
   assert.match(text(view), /\+edit of B/, "a late reply does not replace a newer plan");
+
+  // The check of the plan confirmed arrives after another plan was drawn: it
+  // still matches what was confirmed, but no longer what would be applied.
+  changed = "A";
+  setResponder(answer);
+  await open();
+  const late = [];
+  setResponder((call) => {
+    const reply = answer(call);
+    return new Promise((resolve) => late.push(() => resolve(reply)));
+  });
+  const mark = baseline();
+  findButton(actions, "Apply (sync)").fire("click");
+  await flush();
+  await flush();
+  changed = "B";
+  findButton(view, "Show unchanged files for claude").fire("click");
+  await flush();
+  late[1]();
+  await flush();
+  assert.match(text(view), /\+edit of B/);
+  late[0]();
+  await flush();
+  await flush();
+  assert.equal(callSince(mark, "sync"), undefined, "an outdated check never lets a newer plan through");
+  assert.match(text(view), /\+edit of B/);
   setResponder();
 }
 

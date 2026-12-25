@@ -405,11 +405,15 @@ function planPreview(first) {
       const request = requests += 1;
       const data = await ask();
       const same = Boolean(data.result) && planEffect(data.result) === seen;
-      if (same && token === navToken) return true;
-      if (token === navToken && request === requests && data.result) draw(data);
+      const here = token === navToken;
+      // A request made since then may have drawn another plan, or be about to.
+      const newest = request === requests;
+      if (same && here && newest) return true;
+      if (here && newest && data.result) draw(data);
       toast(!data.result ? failMessage(data)
-        : same ? "Nothing was applied, because you left the plan before it was checked."
-          : "The plan changed after it was shown, so nothing was applied. Review the new plan and apply it again.", "error", true);
+        : !here ? "Nothing was applied, because you left the plan before it was checked."
+          : !newest ? "Nothing was applied, because the plan was loaded again meanwhile. Review it and apply it again."
+            : "The plan changed after it was shown, so nothing was applied. Review the new plan and apply it again.", "error", true);
       return false;
     });
   };
