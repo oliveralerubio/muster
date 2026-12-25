@@ -14,6 +14,7 @@
 //! redacts every value as `<redacted:REF>` and hides removed lines of files
 //! that hold secrets.
 
+mod batch;
 pub(crate) mod diff;
 pub mod dotfiles;
 pub mod effective;
@@ -100,6 +101,14 @@ impl Entry {
             }
             _ => Action::Unchanged,
         }
+    }
+
+    /// Permissions to force when only the mode of a managed dotfile changed.
+    fn forced_permissions(&self) -> Option<crate::platform::fs::Permissions> {
+        self.dotfile_mode
+            .as_ref()
+            .filter(|mode| mode.changed && self.before == self.after)
+            .map(|mode| mode.permissions.clone())
     }
 }
 
@@ -2089,19 +2098,43 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     };
     let mut pending = Applying::begin(&ctx.state_dir, &key, &plan.approved)?;
     let mut failed: BTreeSet<&'static str> = BTreeSet::new();
-    for (index, entry) in plan.entries.iter().enumerate() {
+    let mut batch = batch::Batch::new(&plan.entries, confine);
+    let mut index = 0;
+    loop {
+        let Some(entry) = plan.entries.get(index) else {
+            if batch.is_empty() {
+                break;
+            }
+            index = batch.publish(ctx, &mut pending, index)?;
+            continue;
+        };
         let path = entry.path.to_string_lossy();
         let record = next.files.get(path.as_ref());
-        if entry.action() == Action::Unchanged {
-            if record != base_state.files.get(path.as_ref()) {
-                let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
-                change.ready()?;
-                change.complete()?;
-            }
+        let unchanged = entry.action() == Action::Unchanged;
+        if unchanged && record == base_state.files.get(path.as_ref()) {
+            index += 1;
             continue;
         }
-        if entry.agents.iter().any(|a| failed.contains(a)) {
+        if !unchanged && entry.agents.iter().any(|a| failed.contains(a)) {
             restore_record(&mut next, &base_state, entry);
+            index += 1;
+            continue;
+        }
+        if !unchanged && batch.add(&mut pending, index, record)? {
+            index += 1;
+            continue;
+        }
+        // This entry goes alone, after everything before it is in place.
+        if !batch.is_empty() {
+            index = batch.publish(ctx, &mut pending, index)?;
+            continue;
+        }
+        let slot = index;
+        index += 1;
+        if unchanged {
+            let change = pending.stage(slot, &entry.path, Effect::RecordOnly, record, None, 0)?;
+            change.ready()?;
+            change.complete()?;
             continue;
         }
         let mut staged = None;
@@ -2113,11 +2146,12 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                 Effect::remove(&entry.path)?
             };
             let change = staged.insert(pending.stage(
-                index,
+                slot,
                 &entry.path,
                 effect,
                 record,
                 entry.before.as_deref(),
+                0,
             )?);
             match &entry.after {
                 Some(after) => write_file_with_permissions(
@@ -2126,11 +2160,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                     entry.private,
                     entry.executable,
                     confine,
-                    entry
-                        .dotfile_mode
-                        .as_ref()
-                        .filter(|mode| mode.changed && entry.before == entry.after)
-                        .map(|mode| mode.permissions.clone()),
+                    entry.forced_permissions(),
                     Some(change),
                 ),
                 None => {
@@ -2154,18 +2184,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
         match result {
             Ok(Written::ReplacedSymlink { target }) => {
-                ctx.diag(
-                    Diagnostic::new(
-                        Severity::Warning,
-                        "symlink_replaced",
-                        format!(
-                            "{} was a symlink to {}; Muster replaced it with a regular file it manages (the target was not modified). If a dotfiles manager (chezmoi, stow, yadm) owns this path, stop managing it there.",
-                            entry.path.display(),
-                            target.display(),
-                        ),
-                    )
-                    .with_path(entry.path.display().to_string()),
-                );
+                warn_symlink_replaced(ctx, &entry.path, &target);
             }
             Ok(Written::File) => {}
             Err(err) => {
@@ -2195,6 +2214,21 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     }
     ctx.progress(&format!("Applied generation {generation}"));
     Ok(plan.to_json(false, true, Some(generation)))
+}
+
+fn warn_symlink_replaced(ctx: &mut Context, path: &Path, target: &Path) {
+    ctx.diag(
+        Diagnostic::new(
+            Severity::Warning,
+            "symlink_replaced",
+            format!(
+                "{} was a symlink to {}; Muster replaced it with a regular file it manages (the target was not modified). If a dotfiles manager (chezmoi, stow, yadm) owns this path, stop managing it there.",
+                path.display(),
+                target.display(),
+            ),
+        )
+        .with_path(path.display().to_string()),
+    );
 }
 
 /// Record `path`'s current contents when Muster manages it.
@@ -2276,10 +2310,14 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
 
 fn interrupt_sync(point: &str) {
     #[cfg(debug_assertions)]
-    if crate::platform::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref()
-        == Some(std::ffi::OsStr::new(point))
-    {
-        std::process::exit(86);
+    if let Ok(wanted) = crate::platform::env::var("MUSTER_TEST_SYNC_CRASH") {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        // `point#3` stops at the third time the point is reached.
+        let (name, nth) = wanted.split_once('#').unwrap_or((&wanted, "1"));
+        if name == point && HITS.fetch_add(1, Ordering::Relaxed) + 1 == nth.parse().unwrap_or(1) {
+            std::process::exit(86);
+        }
     }
     let _ = point;
 }
@@ -3495,12 +3533,31 @@ fn write_file_with_permissions(
     permissions: Option<crate::platform::fs::Permissions>,
     staged: Option<&Staged>,
 ) -> Result<Written, MusterError> {
+    let (tmp, file) = write_temporary(
+        path,
+        contents,
+        private,
+        executable,
+        confine,
+        permissions.as_ref(),
+        staged,
+    )?;
+    batch::flush(path, &file).map_err(|e| io_error(&tmp, e))?;
+    drop(file);
+    publish_temporary(path, &tmp, private, executable, permissions, staged)
+}
+
+/// First half of a write: the contents in a sibling temporary, not flushed.
+fn write_temporary(
+    path: &Path,
+    contents: &str,
+    private: bool,
+    executable: bool,
+    confine: Option<&Path>,
+    permissions: Option<&crate::platform::fs::Permissions>,
+    staged: Option<&Staged>,
+) -> Result<(PathBuf, crate::platform::fs::File), MusterError> {
     check_symlinks(path, confine)?;
-    let symlink_target = crate::platform::fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.file_type().is_symlink())
-        .map(|_| crate::platform::fs::read_link(path).map_err(|e| io_error(path, e)))
-        .transpose()?;
     if let Some(parent) = path.parent() {
         crate::platform::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
@@ -3518,7 +3575,7 @@ fn write_file_with_permissions(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if let Some(permissions) = &permissions {
+        if let Some(permissions) = permissions {
             options.mode(permissions.mode() & if private { 0o700 } else { 0o666 });
         } else if private {
             // The plaintext never exists with looser permissions, even briefly.
@@ -3527,12 +3584,28 @@ fn write_file_with_permissions(
     }
     let mut file = options.open(&tmp).map_err(|e| io_error(&tmp, e))?;
     std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|e| io_error(&tmp, e))?;
-    if let Some(permissions) = permissions.as_ref().filter(|_| private) {
+    if let Some(permissions) = permissions.filter(|_| private) {
         file.set_permissions(permissions.clone())
             .map_err(|e| io_error(&tmp, e))?;
     }
-    file.sync_all().map_err(|e| io_error(&tmp, e))?;
-    drop(file);
+    Ok((tmp, file))
+}
+
+/// Second half of a write: `tmp`, already flushed, gets its final mode and
+/// replaces `path`.
+fn publish_temporary(
+    path: &Path,
+    tmp: &Path,
+    private: bool,
+    executable: bool,
+    permissions: Option<crate::platform::fs::Permissions>,
+    staged: Option<&Staged>,
+) -> Result<Written, MusterError> {
+    let symlink_target = crate::platform::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_symlink())
+        .map(|_| crate::platform::fs::read_link(path).map_err(|e| io_error(path, e)))
+        .transpose()?;
     if !private {
         let permissions = permissions.or_else(|| {
             if symlink_target.is_none() {
@@ -3552,29 +3625,29 @@ fn write_file_with_permissions(
             } else {
                 permissions
             };
-            crate::platform::fs::set_permissions(&tmp, permissions)
-                .map_err(|e| io_error(&tmp, e))?;
+            crate::platform::fs::set_permissions(tmp, permissions).map_err(|e| io_error(tmp, e))?;
         }
     }
     #[cfg(unix)]
     if executable {
         use std::os::unix::fs::PermissionsExt;
-        let meta = crate::platform::fs::metadata(&tmp).map_err(|e| io_error(&tmp, e))?;
+        let meta = crate::platform::fs::metadata(tmp).map_err(|e| io_error(tmp, e))?;
         let mode = meta.permissions().mode();
         let exec = if private { 0o100 } else { 0o111 };
         crate::platform::fs::set_permissions(
-            &tmp,
+            tmp,
             crate::platform::fs::Permissions::from_mode(mode | exec),
         )
-        .map_err(|e| io_error(&tmp, e))?;
+        .map_err(|e| io_error(tmp, e))?;
     }
     if let Some(change) = staged {
         change.ready()?;
         interrupt_sync("before-file-rename");
     }
-    crate::platform::fs::rename(&tmp, path).map_err(|e| {
+    batch::trace("rename", path);
+    crate::platform::fs::rename(tmp, path).map_err(|e| {
         if staged.is_none() {
-            let _ = crate::platform::fs::remove_file(&tmp);
+            let _ = crate::platform::fs::remove_file(tmp);
         }
         io_error(path, e)
     })?;
