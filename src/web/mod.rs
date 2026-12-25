@@ -818,8 +818,10 @@ fn view_load(request: &Request) -> Option<(&str, u64)> {
     let mut headers = request.headers().iter();
     let header = headers.find(|h| h.field.equiv(LOAD_HEADER))?;
     let (page, number) = header.value.as_str().split_once('/')?;
-    let named = *request.method() == Method::Get && page.len() <= MAX_PAGE_NAME;
-    Some((page, number.parse().ok()?)).filter(|_| named)
+    if *request.method() != Method::Get || page.len() > MAX_PAGE_NAME {
+        return None;
+    }
+    Some((page, number.parse().ok()?))
 }
 
 /// The reply to a read that its page no longer waits for.
