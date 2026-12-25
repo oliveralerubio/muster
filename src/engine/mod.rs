@@ -103,45 +103,6 @@ impl Entry {
     }
 }
 
-/// What a file holds now and what to write instead (`None`: remove it).
-type Change = (String, Option<String>);
-
-impl Entry {
-    /// Whether an agent may save this file while Muster runs, and Muster can
-    /// merge its change into the new version.
-    fn is_shared(&self) -> bool {
-        matches!(self.format, FileFormat::Json | FileFormat::Toml)
-    }
-
-    /// The planned change, moved onto what the agent saved since the plan read
-    /// the file. `None`: nothing was saved, apply it as planned.
-    fn rebased(&self) -> Result<Option<Change>, MusterError> {
-        if !self.is_shared() {
-            return Ok(None);
-        }
-        let now = match read_optional(&self.path)? {
-            Some(now) if self.before.as_ref() != Some(&now) => now,
-            _ => return Ok(None),
-        };
-        let merged = ownership::reapply(
-            self.format,
-            self.before.as_deref().unwrap_or_default(),
-            self.after.as_deref().unwrap_or_default(),
-            &now,
-            &self.owned,
-        )
-        .ok_or_else(|| MusterError::InvalidConfig {
-            message: format!(
-                "{} changed during the sync and cannot be merged; file left untouched",
-                self.path.display()
-            ),
-            path: Some(self.path.display().to_string()),
-        })?;
-        let gone = self.after.is_none() && ownership::is_empty(self.format, &merged);
-        Ok(Some((now, (!gone).then_some(merged))))
-    }
-}
-
 /// Executable code that is new (or changed) since the last approval.
 struct Approval {
     kind: &'static str,
@@ -1085,11 +1046,6 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let cacheable_inputs = options.target == Target::Global
         && options.agent.is_none()
         && !has_agent_pins
-        // Drift with nothing to write stays until a sync records it: until then
-        // every run must report it, and none after that.
-        && !entries
-            .values()
-            .any(|entry| entry.drift && entry.action() == Action::Unchanged)
         && secrets
             .keys()
             .all(|k| k.starts_with("native://") || k.starts_with("existing:"))
@@ -1907,6 +1863,8 @@ impl Plan {
         if !self.cacheable_inputs
             || self.target != Target::Global
             || self.has_changes()
+            // Reported until a sync records it, and never after that.
+            || self.entries.iter().any(|e| e.drift)
             || !self.approvals.is_empty()
             || self.agents.values().any(Option::is_some)
             || (!include_apply && self.codex_hooks.is_some())
@@ -2133,7 +2091,6 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     };
     let mut pending = Applying::begin(&ctx.state_dir, &key, &plan.approved)?;
     let mut failed: BTreeSet<&'static str> = BTreeSet::new();
-    interrupt_sync("before-files");
     for (index, entry) in plan.entries.iter().enumerate() {
         let path = entry.path.to_string_lossy();
         let record = next.files.get(path.as_ref());
@@ -2141,11 +2098,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             if record != base_state.files.get(path.as_ref()) {
                 if entry.private {
                     if let Err(err) = make_private(&entry.path, confine) {
-                        for agent in &entry.agents {
-                            failed.insert(agent);
-                            ctx.diag(adapter_failure(agent, agent, &err.to_string()));
-                            plan.agents.insert(agent, Some(err.to_string()));
-                        }
+                        fail(ctx, &mut plan.agents, &mut failed, entry, &err);
                         restore_record(&mut next, &base_state, entry);
                         continue;
                     }
@@ -2160,84 +2113,54 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
             restore_record(&mut next, &base_state, entry);
             continue;
         }
-        let mut attempts = 0;
-        let result = loop {
-            attempts += 1;
-            let mut staged = None;
-            let result = (|| {
-                check_symlinks(&entry.path, confine)?;
-                let rebased = entry.rebased()?;
-                let (before, after) = match &rebased {
-                    Some((now, after)) => (Some(now.as_str()), after.as_deref()),
-                    None => (entry.before.as_deref(), entry.after.as_deref()),
-                };
-                if entry.is_shared() {
-                    if let (Some(record), Some(after)) = (next.files.get_mut(path.as_ref()), after)
-                    {
-                        if !record.matches_str(after) {
-                            record.set_contents(after.to_string());
-                        }
-                    }
-                }
-                // An agent that never stops saving cannot hold the sync for ever.
-                let outdated = || {
-                    entry.is_shared()
-                        && attempts < WRITE_ATTEMPTS
-                        && read_optional(&entry.path).map_or(true, |now| now.as_deref() != before)
-                };
-                let effect = if after.is_some() {
-                    Effect::replace(&entry.path)?
-                } else {
-                    Effect::remove(&entry.path)?
-                };
-                let staged = staged.insert(pending.stage(
-                    index,
+        let mut staged = None;
+        let result = (|| {
+            check_symlinks(&entry.path, confine)?;
+            let effect = if entry.after.is_some() {
+                Effect::replace(&entry.path)?
+            } else {
+                Effect::remove(&entry.path)?
+            };
+            let change = staged.insert(pending.stage(
+                index,
+                &entry.path,
+                effect,
+                record,
+                entry.before.as_deref(),
+            )?);
+            match &entry.after {
+                Some(after) => write_file_with_permissions(
                     &entry.path,
-                    effect,
-                    next.files.get(path.as_ref()),
-                    before,
-                )?);
-                match after {
-                    Some(after) => write_file_with_permissions(
-                        &entry.path,
-                        after,
-                        entry.private,
-                        entry.executable,
-                        confine,
-                        entry
-                            .dotfile_mode
-                            .as_ref()
-                            .filter(|mode| mode.changed && entry.before == entry.after)
-                            .map(|mode| mode.permissions.clone()),
-                        Some((staged, &outdated)),
-                    ),
-                    None => {
-                        staged.ready()?;
-                        if outdated() {
-                            return Ok(Written::Outdated);
-                        }
-                        crate::platform::fs::remove_file(&entry.path)
-                            .map_err(|e| io_error(&entry.path, e))?;
-                        // Whole files (skills) leave no empty skill directories.
-                        if entry.format == FileFormat::Text {
-                            remove_empty_parents(&entry.path, &keep);
-                        }
-                        Ok(Written::File)
+                    after,
+                    entry.private,
+                    entry.executable,
+                    confine,
+                    entry
+                        .dotfile_mode
+                        .as_ref()
+                        .filter(|mode| mode.changed && entry.before == entry.after)
+                        .map(|mode| mode.permissions.clone()),
+                    Some(change),
+                ),
+                None => {
+                    change.ready()?;
+                    crate::platform::fs::remove_file(&entry.path)
+                        .map_err(|e| io_error(&entry.path, e))?;
+                    // Whole files (skills) leave no empty skill directories.
+                    if entry.format == FileFormat::Text {
+                        remove_empty_parents(&entry.path, &keep);
                     }
-                }
-            })();
-            let outdated = matches!(result, Ok(Written::Outdated));
-            if let Some(staged) = staged {
-                if result.is_ok() && !outdated {
-                    staged.complete()?;
-                } else {
-                    staged.cancel(confine)?;
+                    Ok(Written::File)
                 }
             }
-            if !outdated {
-                break result;
+        })();
+        if let Some(change) = staged {
+            if result.is_ok() {
+                change.complete()?;
+            } else {
+                change.cancel(confine)?;
             }
-        };
+        }
         match result {
             Ok(Written::ReplacedSymlink { target }) => {
                 ctx.diag(
@@ -2253,13 +2176,9 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                     .with_path(entry.path.display().to_string()),
                 );
             }
-            Ok(Written::File | Written::Outdated) => {}
+            Ok(Written::File) => {}
             Err(err) => {
-                for agent in &entry.agents {
-                    failed.insert(agent);
-                    ctx.diag(adapter_failure(agent, agent, &err.to_string()));
-                    plan.agents.insert(agent, Some(err.to_string()));
-                }
+                fail(ctx, &mut plan.agents, &mut failed, entry, &err);
                 restore_record(&mut next, &base_state, entry);
             }
         }
@@ -2283,11 +2202,29 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     Ok(plan.to_json(false, true, Some(generation)))
 }
 
+/// Report that `entry` could not be written, for each of its agents.
+fn fail(
+    ctx: &mut Context,
+    agents: &mut BTreeMap<&'static str, Option<String>>,
+    failed: &mut BTreeSet<&'static str>,
+    entry: &Entry,
+    err: &MusterError,
+) {
+    for agent in &entry.agents {
+        failed.insert(agent);
+        ctx.diag(adapter_failure(agent, agent, &err.to_string()));
+        agents.insert(agent, Some(err.to_string()));
+    }
+}
+
 /// Record `path`'s current contents when Muster manages it.
 fn refresh_record(next: &mut State, path: &Path) {
     if let Some(record) = next.files.get_mut(&path.display().to_string()) {
         if let Ok(text) = crate::platform::fs::read_to_string(path) {
-            record.set_contents(text);
+            record.byte_len = Some(text.len());
+            record.contents = text;
+            record.sha256 = None;
+            record.snapshot_path = None;
         }
     }
 }
@@ -2358,15 +2295,6 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
 }
 
 fn interrupt_sync(point: &str) {
-    // `<point>:<from>:<to>`: an agent saves its own file at this moment.
-    #[cfg(debug_assertions)]
-    if let Some((from, to)) = crate::platform::env::var("MUSTER_TEST_SYNC_SAVE")
-        .ok()
-        .as_deref()
-        .and_then(|save| save.strip_prefix(point)?.strip_prefix(':')?.split_once(':'))
-    {
-        let _ = crate::platform::fs::rename(from, to);
-    }
     #[cfg(debug_assertions)]
     if crate::platform::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref()
         == Some(std::ffi::OsStr::new(point))
@@ -3572,9 +3500,6 @@ fn make_private(path: &Path, confine: Option<&Path>) -> Result<(), MusterError> 
     Ok(())
 }
 
-/// Tries at a file its agent keeps saving; the last one writes regardless.
-const WRITE_ATTEMPTS: u32 = 5;
-
 /// How [`write_file`] put the contents in place.
 #[derive(Debug, PartialEq, Eq)]
 enum Written {
@@ -3583,8 +3508,6 @@ enum Written {
     /// `path` was a symlink; it is now a regular file and the link's old
     /// `target` was left untouched.
     ReplacedSymlink { target: PathBuf },
-    /// The file was saved again before it could be replaced; it was left alone.
-    Outdated,
 }
 
 /// Write via a sibling temp file + rename, keeping the existing file mode, or
@@ -3607,7 +3530,7 @@ fn write_file_with_permissions(
     executable: bool,
     confine: Option<&Path>,
     permissions: Option<crate::platform::fs::Permissions>,
-    staged: Option<(&Staged, &dyn Fn() -> bool)>,
+    staged: Option<&Staged>,
 ) -> Result<Written, MusterError> {
     check_symlinks(path, confine)?;
     let symlink_target = crate::platform::fs::symlink_metadata(path)
@@ -3618,7 +3541,7 @@ fn write_file_with_permissions(
     if let Some(parent) = path.parent() {
         crate::platform::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
     }
-    let tmp = if let Some(temporary) = staged.and_then(|(change, _)| change.temporary()) {
+    let tmp = if let Some(temporary) = staged.and_then(Staged::temporary) {
         temporary.to_path_buf()
     } else {
         let mut tmp = path.as_os_str().to_owned();
@@ -3682,12 +3605,9 @@ fn write_file_with_permissions(
         )
         .map_err(|e| io_error(&tmp, e))?;
     }
-    if let Some((change, outdated)) = staged {
+    if let Some(change) = staged {
         change.ready()?;
         interrupt_sync("before-file-rename");
-        if outdated() {
-            return Ok(Written::Outdated);
-        }
     }
     crate::platform::fs::rename(&tmp, path).map_err(|e| {
         if staged.is_none() {
