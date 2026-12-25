@@ -447,6 +447,7 @@ impl Adapter {
         overlay: Option<&str>,
     ) -> Result<RenderPlan, MusterError> {
         let layout = definitions::layout(self);
+        let native = current;
         let logical;
         let current = match &layout {
             Some(layout) => {
@@ -485,6 +486,15 @@ impl Adapter {
                 if let Some(path) = file.project.as_deref().and_then(|p| layout.tree_path(p)) {
                     file.project = Some(path);
                 }
+            }
+        }
+        // The agent saves these files too: with nothing to change, keep its
+        // bytes instead of writing back a copy that may already be out of date.
+        for file in &mut plan.files {
+            if let Some(text) = native.get(file.file.path).filter(|text| {
+                crate::engine::ownership::same_config(file.file.format, text, &file.contents)
+            }) {
+                file.contents.clone_from(text);
             }
         }
         Ok(plan)
