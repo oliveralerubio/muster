@@ -70,6 +70,14 @@ class FakeElement {
     if (kid instanceof FakeElement) kid.parentNode = null;
     return kid;
   }
+  insertBefore(kid, next) {
+    this.append(kid);
+    if (next) {
+      this.children.pop();
+      this.children.splice(this.children.indexOf(next), 0, kid);
+    }
+    return kid;
+  }
   remove() {
     if (this.parentNode) this.parentNode.removeChild(this);
   }
@@ -287,7 +295,7 @@ async function testDashboardSyncOperationsRedesign() {
     if (call.path === "schedule") {
       return { ok: true, diagnostics: [], result: { enabled: false, backend: "systemd", files: [], pull: true, interval_minutes: null } };
     }
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return { ok: true, diagnostics: [], result: { machines: [], sync: null } };
     }
     return { ok: true, diagnostics: [], result: {} };
@@ -310,7 +318,7 @@ async function testDashboardSyncOperationsRedesign() {
     if (call.path === "schedule") {
       return { ok: true, diagnostics: [], result: { enabled: true, backend: "systemd", files: [], pull: false, interval_minutes: 30 } };
     }
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -724,7 +732,7 @@ async function testSecretPolicyDialogThreeStatesAndExactChange() {
 
 async function testDashboardAgentsSummaryIsHonest() {
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true, diagnostics: [],
         result: {
@@ -758,6 +766,59 @@ async function testDashboardAgentsSummaryIsHonest() {
   assert.match(rendered, /Pending approvals \(1\)/, "pending secret approvals count towards attention");
   assert.match(rendered, /native:\/\/app\/api\s+for claude/, "the pending approval names reference and agent");
   assert.ok(liveButton("Review secret approvals"), "attention links to the Secrets view");
+  setResponder();
+}
+
+async function testDashboardIsDrawnBeforeTheFullStatus() {
+  const machines = [{ name: "box", platform: "linux-x86_64", version: "0.1.0", status: "current", is_current: true, last_sync: null }];
+  const text = (node) => (typeof node === "string" ? node : (node.children || []).map(text).join(" "));
+  const load = async () => {
+    let finish;
+    const full = new Promise((resolve) => { finish = resolve; });
+    setResponder((call) => (call.path === "status" ? full
+      : { ok: true, diagnostics: [], result: call.path === "status?quick=true" ? { machines, sync: null } : {} }));
+    // Not awaited: the page must be drawn while the full status is running.
+    sandbox.show("dashboard");
+    await flush();
+    return async (answer) => { finish(answer); await flush(); };
+  };
+  const checkingSaysSo = () => {
+    assert.match(text(view), /box/, "the machines are drawn without the full status");
+    assert.match(text(view), /Needs attention Checking Comparing this machine with the shared setup/);
+    assert.match(text(view), /Still checking whether this machine matches/);
+    assert.doesNotMatch(text(view), /Nothing needs attention|converged/i, "an unfinished check never says all is well");
+  };
+
+  let finish = await load();
+  checkingSaysSo();
+  const typed = allElements.filter((node) => node.attributes["aria-label"] === "Minutes between syncs").at(-1);
+  typed.value = "15";
+  await finish({ ok: true, diagnostics: [{ severity: "warning", code: "skill_drift", message: "A skill changed" }], result: { machines, sync: null } });
+  assert.match(text(view), /Needs attention 1 1 diagnostic/);
+  assert.match(text(view), /A skill changed.*Fleet/, "the diagnostics go above the fleet");
+  assert.doesNotMatch(text(view), /checking/i);
+  assert.equal(allElements.filter((node) => node.attributes["aria-label"] === "Minutes between syncs").at(-1), typed, "the form is not drawn again");
+  assert.equal(typed.value, "15");
+
+  finish = await load();
+  checkingSaysSo();
+  await finish({ ok: true, diagnostics: [], result: { machines, sync: null } });
+  assert.match(text(view), /Needs attention 0 Fleet converged/);
+  assert.match(text(view), /Nothing needs attention/);
+
+  // A check that fails is a problem to show, not a clean result.
+  finish = await load();
+  await finish({ ok: false, diagnostics: [{ severity: "error", code: "io", message: "unreadable file" }], result: null });
+  assert.match(text(view), /box/);
+  assert.match(text(view), /unreadable file/);
+  assert.doesNotMatch(text(view), /Nothing needs attention|converged/i);
+
+  // An answer that arrives after the user left changes nothing.
+  finish = await load();
+  await sandbox.show("history");
+  const history = text(view);
+  await finish({ ok: true, diagnostics: [{ severity: "error", code: "late", message: "late" }], result: { machines, sync: null } });
+  assert.equal(text(view), history);
   setResponder();
 }
 
@@ -1005,7 +1066,7 @@ async function testSkillsViewRendersUnmanagedSectionAndEscapesNames() {
 
 async function testApiDistinguishes401From403AndPreservesSession() {
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         __status: 403,
         ok: false,
@@ -1032,7 +1093,7 @@ async function testApiDistinguishes401From403AndPreservesSession() {
   assert.match(rendered403, /muster trust resign/, "403 must include suggestion");
 
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return { __status: 401, ok: false, error: "unauthorized" };
     }
     return { ok: true, diagnostics: [], result: {} };
@@ -1046,7 +1107,7 @@ async function testApiDistinguishes401From403AndPreservesSession() {
 
 async function testDashboardShowsOnboardingAndPendingMachines() {
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return { ok: true, diagnostics: [], result: { machines: [], sync: null } };
     }
     return { ok: true, diagnostics: [], result: {} };
@@ -1060,7 +1121,7 @@ async function testDashboardShowsOnboardingAndPendingMachines() {
   assert.doesNotMatch(emptyDash, /muster enroll/, "Empty dashboard does not split joining into a second command");
 
   setResponder((call) => {
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -1363,7 +1424,7 @@ async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
             },
       };
     }
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -1387,7 +1448,7 @@ async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
   await flush();
 
   // Must not hit fleet endpoints that return HTTP 500 when uninitialized.
-  assert.equal(callSince(mark, "status"), undefined, "uninitialized dashboard must not call /api/status");
+  assert.equal(callSince(mark, "status?quick=true"), undefined, "uninitialized dashboard must not call /api/status");
   assert.equal(callSince(mark, "machines"), undefined, "uninitialized dashboard must not call /api/machines");
   assert.equal(callSince(mark, "skills"), undefined, "uninitialized dashboard must not call /api/skills");
   assert.equal(callSince(mark, "effective"), undefined, "uninitialized dashboard must not call /api/effective");
@@ -1419,7 +1480,7 @@ async function testUninitializedDashboardShowsWelcomeAndCheckAgain() {
   const retryMark = baseline();
   liveButton("Check again").fire("click");
   await flush();
-  assert.ok(callSince(retryMark, "status"), "Check again reloads live status after init");
+  assert.ok(callSince(retryMark, "status?quick=true"), "Check again reloads live status after init");
   assert.match(renderText(view), /laptop/, "transitions to live Dashboard with enrolled machine");
   assert.match(renderText(view), /Get started/, "shows setup checklist right after init");
   setResponder();
@@ -1442,7 +1503,7 @@ async function testSoloDashboardChecklistUpdatesDismissesAndHidesWhenComplete() 
   };
   setResponder((call) => {
     if (call.path === "onboarding") return { ok: true, diagnostics: [], result: obState };
-    if (call.path === "status") {
+    if (call.path.startsWith("status")) {
       return {
         ok: true,
         diagnostics: [],
@@ -1822,6 +1883,7 @@ const tests = {
   testProvidersViewListsReferencesAndAddsAndRemoves,
   testSecretPolicyDialogThreeStatesAndExactChange,
   testDashboardAgentsSummaryIsHonest,
+  testDashboardIsDrawnBeforeTheFullStatus,
   testHistoryShowsEventActor,
   testProfileSaveIsGatedOnPreview,
   testMcpFormUsesJsonArrayValues,

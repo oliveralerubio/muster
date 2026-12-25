@@ -9,17 +9,24 @@ use crate::fleet::EnrollmentRequest;
 use crate::identity::Identity;
 use crate::machine;
 use crate::manifest::Manifest;
-use crate::registry::{CommandSpec, Params};
+use crate::registry::{CommandSpec, ParamKind, ParamSpec, Params};
 
 pub const SPEC: CommandSpec = CommandSpec {
     name: "status",
     about: "Show fleet status and this machine's membership",
-    params: &[],
+    params: &[ParamSpec {
+        name: "quick",
+        about: "Do not check whether this machine matches the shared setup: leaves out \
+                `convergence` and the diagnostics of that check",
+        kind: ParamKind::Bool,
+        required: false,
+        positional: false,
+    }],
     mutating: false,
     handler: run,
 };
 
-fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
+fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
 
     let local_identity = Identity::load(&ctx.state_dir).ok();
@@ -83,7 +90,11 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
             )))
         }
     };
-    let convergence = convergence(ctx)?;
+    let convergence = if params.get_bool("quick") {
+        None
+    } else {
+        Some(convergence(ctx)?)
+    };
     // Local, per-use approval requests an agent created on this machine: the
     // human approving them is here, so status is where they surface.
     let pending_secret_approvals: Vec<Value> = crate::secret_leases::Store::open(&ctx.state_dir)?
@@ -99,8 +110,7 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
             })
         })
         .collect();
-    let result = json!({
-        "convergence": convergence,
+    let mut result = json!({
         "sync": sync,
         "self_update": crate::commands::self_update::last(&ctx.state_dir),
         "config_path": ctx.config_dir,
@@ -110,6 +120,9 @@ fn run(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         "drift": team["drift"],
         "pending_secret_approvals": pending_secret_approvals,
     });
+    if let Some(convergence) = convergence {
+        result["convergence"] = convergence;
+    }
     if ctx.format == crate::output::Format::Text {
         return Ok(Value::String(format_text(&result)));
     }
