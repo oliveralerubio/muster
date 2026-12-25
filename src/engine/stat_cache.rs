@@ -84,6 +84,16 @@ mod native {
         fn read(path: &Path) -> Option<Self> {
             use std::os::unix::fs::MetadataExt;
             match std::fs::symlink_metadata(path) {
+                // Its agent saves it all the time: `agent_files` checks the rest.
+                Ok(m) if crate::engine::agent_files::is_agent_file(path) => Some(Self {
+                    exists: true,
+                    dev: 0,
+                    ino: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    size: 0,
+                    mode: m.mode(),
+                }),
                 Ok(m) => Some(Self {
                     exists: true,
                     dev: m.dev(),

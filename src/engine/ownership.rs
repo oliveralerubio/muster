@@ -212,6 +212,80 @@ fn remove_json(map: &mut serde_json::Map<String, Value>, key: &[String]) -> bool
     removed
 }
 
+/// The values at `keys`, in order (`[]` where there is none). `None` for text
+/// that cannot be parsed and for other formats.
+pub fn values(format: FileFormat, text: &str, keys: &[Vec<String>]) -> Option<Value> {
+    let root = match format {
+        FileFormat::Json => serde_json::from_str::<Value>(text).ok()?,
+        FileFormat::Toml => serde_json::to_value(text.parse::<toml::Table>().ok()?).ok()?,
+        FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => return None,
+    };
+    let at = |key: &Vec<String>| key.iter().try_fold(&root, |value, name| value.get(name));
+    let found = |key| Value::Array(at(key).cloned().into_iter().collect());
+    Some(Value::Array(keys.iter().map(found).collect()))
+}
+
+/// `to` with the entries at `keys` exactly as `from` has them. `None` when a
+/// text cannot be parsed or an entry has no place in `to`.
+pub fn graft(format: FileFormat, from: &str, to: &str, keys: &[Vec<String>]) -> Option<String> {
+    match format {
+        FileFormat::Json => {
+            let from: Value = serde_json::from_str(from).ok()?;
+            let mut to: Value = serde_json::from_str(to).ok()?;
+            for key in keys {
+                let (name, parents) = key.split_last()?;
+                let value = key.iter().try_fold(&from, |value, name| value.get(name));
+                let mut table = to.as_object_mut()?;
+                for parent in parents {
+                    table = table
+                        .entry(parent.clone())
+                        .or_insert_with(|| Value::Object(Default::default()))
+                        .as_object_mut()?;
+                }
+                match value {
+                    Some(value) => table.insert(name.clone(), value.clone()),
+                    None => table.shift_remove(name),
+                };
+            }
+            let mut out = serde_json::to_string_pretty(&to).expect("JSON");
+            out.push('\n');
+            Some(out)
+        }
+        FileFormat::Toml => {
+            let from: toml_edit::DocumentMut = from.parse().ok()?;
+            let mut to: toml_edit::DocumentMut = to.parse().ok()?;
+            for key in keys {
+                let (name, parents) = key.split_last()?;
+                let mut value = from.get(&key[0]);
+                for part in &key[1..] {
+                    value = value.and_then(|v| v.as_table_like()?.get(part));
+                }
+                let mut table: &mut dyn toml_edit::TableLike = to.as_table_mut();
+                for parent in parents {
+                    if !table.contains_key(parent) {
+                        let mut new = toml_edit::Table::new();
+                        new.set_implicit(true);
+                        table.insert(parent, toml_edit::Item::Table(new));
+                    }
+                    table = table.get_mut(parent)?.as_table_like_mut()?;
+                }
+                match (value, table.get_mut(name)) {
+                    // In place: inserting would drop the comments above the key.
+                    (Some(value), Some(place)) => *place = value.clone(),
+                    (Some(value), None) => {
+                        table.insert(name, value.clone());
+                    }
+                    (None, _) => {
+                        table.remove(name);
+                    }
+                }
+            }
+            Some(to.to_string()).filter(|text| parses(format, text))
+        }
+        FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => None,
+    }
+}
+
 /// True when nothing but empty structure is left (a file Muster created and
 /// no longer manages can then be deleted).
 pub fn is_empty(format: FileFormat, text: &str) -> bool {

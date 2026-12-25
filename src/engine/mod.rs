@@ -8,12 +8,13 @@
 //! - [`apply`]: gate new hooks/MCP servers behind approval, back up and write
 //!   the files atomically, and record a generation. Honours `--dry-run`.
 //! - [`rollback`]: restore the exact bytes of generation N (recorded as a new
-//!   generation).
+//!   generation), except for what an agent keeps in the same file.
 //!
 //! Plans hold resolved secrets in memory only; their JSON ([`Plan::to_json`])
 //! redacts every value as `<redacted:REF>` and hides removed lines of files
 //! that hold secrets.
 
+mod agent_files;
 pub(crate) mod diff;
 pub mod dotfiles;
 pub mod effective;
@@ -258,7 +259,7 @@ pub fn try_converged_fast_path(
     if options.target != Target::Global || options.agent.is_some() {
         return None;
     }
-    let hit = stat_cache::try_load(ctx, dry_run)?;
+    let hit = stat_cache::try_load(ctx, dry_run).filter(|_| agent_files::unchanged(ctx))?;
     if !dry_run
         && hit
             .apply_diagnostics
@@ -682,6 +683,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
         protected.extend(frozen.iter().cloned());
     }
+    let agent_stamps = agent_files::Stamps::take(&roots);
     let preserve = |path: &Path| protected.iter().any(|dir| path.starts_with(dir));
     let shared_mcp_access = (shared_readers.len() > 1).then(|| {
         access
@@ -1060,6 +1062,13 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             .ai_providers
             .values()
             .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")));
+    if cfg!(feature = "native")
+        && options.target == Target::Global
+        && options.agent.is_none()
+        && !ctx.read_only
+    {
+        agent_files::remember(ctx, &entries, &agents, codex_hooks.is_some(), agent_stamps);
+    }
     let diag_end = ctx.diagnostics().len();
 
     Ok(Plan {
@@ -1372,7 +1381,11 @@ fn plan_adapter(
     for (file, path, before, pruned) in files {
         let record = ours(&path);
         let created = record.map_or(before.is_none(), |r| r.created);
-        let drift = record.is_some_and(|r| before.as_deref().is_none_or(|b| !r.matches_str(b)));
+        let drift = record.is_some_and(|r| {
+            before
+                .as_deref()
+                .is_none_or(|b| !r.matches_str(b) && !agent_files::keeps_owned(&path, r, b))
+        });
         let output = rendered.files.iter().find(|r| r.file.path == file.path);
         let (after, managed) = match output {
             Some(out) => (Some(out.contents.clone()), true),
@@ -2235,7 +2248,10 @@ fn set_record(state: &mut State, key: &str, entry: &Entry) {
     match (&entry.after, entry.managed) {
         (Some(after), true) => {
             if let Some(existing) = state.files.get_mut(&path) {
-                if existing.matches_str(after) {
+                if existing.matches_str(after)
+                    || (existing.owned == entry.owned
+                        && agent_files::keeps_owned(&entry.path, existing, after))
+                {
                     existing.agent = entry.agents[0].to_string();
                     existing.target = key.to_string();
                     existing.format = entry.format;
@@ -2290,11 +2306,12 @@ pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterErro
 }
 
 /// Restore the exact managed files of generation `n`; recorded as a new
-/// generation. Files Muster created after `n` are removed; files it only
+/// generation. In a file its agent also saves (`agent_files`) only Muster's keys
+/// are restored: a generation never brings back an old copy of the rest. Files Muster created after `n` are removed; files it only
 /// adopted later are left as they are.
 pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
     recover(ctx)?;
-    let wanted = store::load(&ctx.state_dir, n)?;
+    let mut wanted = store::load(&ctx.state_dir, n)?;
     let note = "Rollback restores managed files; agent binaries are not downgraded.";
     ctx.diag(Diagnostic::new(
         Severity::Info,
@@ -2304,6 +2321,16 @@ pub fn rollback(ctx: &mut Context, n: u64) -> Result<Value, MusterError> {
     let current = store::latest(&ctx.state_dir)?
         .map(|(_, s)| s)
         .unwrap_or_default();
+
+    for (path, record) in &mut wanted.files {
+        if let Some(text) = agent_files::restored(Path::new(path), record, current.files.get(path))
+        {
+            record.byte_len = Some(text.len());
+            record.contents = text;
+            record.sha256 = None;
+            record.snapshot_path = None;
+        }
+    }
 
     let mut actions: Vec<(PathBuf, Option<String>, Option<&Record>, Action)> = Vec::new();
     for (path, record) in &wanted.files {
