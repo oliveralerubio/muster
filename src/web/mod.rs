@@ -19,16 +19,17 @@
 //!   the same slot from stdin via `--value-stdin`) and the normal `secret.add` /
 //!   `secret.rotate` handler runs; it never reaches ordinary parameters, the
 //!   `cli` footer, responses or history.
-//! - Two threads answer. The loop in `serve` checks every request, reads its
-//!   body and answers what is quick and only reads (assets, sign-in and
-//!   `QUICK`). Everything else runs on one worker, one command at a time and in
-//!   the order it came (`Queue`), so a slow command never holds up a quick read.
+//! - Two threads answer. The loop checks every request, reads its body and
+//!   answers what is quick and only reads (assets, sign-in and `QUICK`).
+//!   Everything else runs on one worker, one command at a time and in the order
+//!   it came (`Queue`), so a slow command never holds up a quick read. The loop
+//!   takes up a request only when it can answer it without waiting for the
+//!   worker (`Queue::receive`).
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -50,6 +51,9 @@ const COOKIE: &str = "muster_session";
 /// `<page>/<number>`: which view load of which open page asks. A page that
 /// sends a higher number has given up what its earlier loads asked for.
 const LOAD_HEADER: &str = "X-Muster-Load";
+/// Open pages remembered, and the longest name one may have.
+const MAX_PAGES: usize = 64;
+const MAX_PAGE_NAME: usize = 32;
 const MAX_BODY: u64 = 64 * 1024;
 /// `POST /api/skills/file` carries a whole file (up to 256 KB, JSON-escaped).
 const MAX_FILE_BODY: u64 = 600 * 1024;
@@ -257,8 +261,10 @@ const QUICK: &[&str] = &[
 /// that is refused; a change never is: the loop itself waits. One browser holds
 /// about six requests open, so it cannot get there.
 const MAX_WAITING: usize = 64;
-/// Stack of the worker: what the main thread of a CLI run gets.
-const WORKER_STACK: usize = 8 * 1024 * 1024;
+/// Stack of the threads that run commands: what the main thread of a CLI run gets.
+const STACK: usize = 8 * 1024 * 1024;
+/// How long the end of the panel waits for the last replies to be read.
+const LAST_REPLIES: Duration = Duration::from_secs(2);
 
 /// Reference schemes the panel may reveal. `env://` is excluded: it would read
 /// the panel process's own environment.
@@ -316,17 +322,13 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
     #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
     muster_alloc::return_freed_memory_at_once();
     let server = Arc::new(server);
-    let stop = Arc::new(AtomicBool::new(false));
     let queue = Arc::new(Queue::default());
     if std::io::stdin().is_terminal() {
         // Ctrl-D ends the session like Ctrl-C does, once the running command ends.
-        let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-        let queue = Arc::clone(&queue);
+        let end = End(Arc::clone(&server), Arc::clone(&queue));
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            stop.store(true, Ordering::SeqCst);
-            queue.stop();
-            server.unblock();
+            drop(end);
         });
     }
 
@@ -335,48 +337,58 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
         state_dir: ctx.state_dir.clone(),
         attempts: Arc::default(),
     });
-    let worker = {
-        let (api, queue) = (Arc::clone(&api), Arc::clone(&queue));
-        let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-        std::thread::Builder::new()
-            .name("commands".into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || {
-                let work = std::panic::AssertUnwindSafe(|| queue.work(&api));
-                let ended = std::panic::catch_unwind(work);
-                // A panic ends the panel, as it does on the main thread.
-                queue.stop();
-                stop.store(true, Ordering::SeqCst);
-                server.unblock();
-                if let Err(panic) = ended {
-                    std::panic::resume_unwind(panic);
-                }
-            })
-            .map_err(|e| MusterError::Operational(format!("cannot start a thread: {e}")))?
-    };
     let mut ui = Ui {
         port,
         token: Some(token),
         sessions: load_sessions(&ctx.state_dir),
-        api,
+        api: Arc::clone(&api),
         queue: Arc::clone(&queue),
     };
-    while !stop.load(Ordering::SeqCst) {
-        match server.recv() {
-            Ok(request) => ui.handle(request),
-            Err(_) => break,
+    start("commands", &server, &queue, move |server, queue| {
+        queue.work(server, &api);
+    })?;
+    start("requests", &server, &queue, move |server, queue| {
+        while let Some(request) = queue.receive(server) {
+            ui.handle(request);
         }
-    }
-    // The running command ends and answers; what waits behind it never starts.
-    queue.stop();
-    if let Err(panic) = worker.join() {
-        std::panic::resume_unwind(panic);
-    }
-    // Its clients see the panel go away when the process ends. Dropped here,
-    // each request would get an empty reply, which a view shows as no data.
-    std::mem::forget(queue);
+    })?;
+    let ended = queue.wait_until_over();
+    // The clients still waiting see the panel go away when the process ends.
+    // Dropped here, each request would get an empty reply, which a view shows as
+    // no data, and a client that does not read could hold up the end.
+    std::mem::forget((server, queue));
     let _ = std::fs::remove_file(ctx.state_dir.join(INSTANCE_FILE));
-    Ok(Value::Null)
+    ended.map(|()| Value::Null)
+}
+
+/// Ends the panel when dropped: a thread of it finished, or the user is done.
+struct End(Arc<tiny_http::Server>, Arc<Queue>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.1.stop();
+        self.0.unblock();
+    }
+}
+
+/// Run `body` on a thread of its own; the panel ends when it does.
+fn start(
+    name: &str,
+    server: &Arc<tiny_http::Server>,
+    queue: &Arc<Queue>,
+    body: impl FnOnce(&tiny_http::Server, &Queue) + Send + 'static,
+) -> Result<(), MusterError> {
+    let end = End(Arc::clone(server), Arc::clone(queue));
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let run = std::panic::AssertUnwindSafe(|| body(&end.0, &end.1));
+            let panicked = std::panic::catch_unwind(run).is_err();
+            end.1.finished(panicked);
+        })
+        .map(|_| ())
+        .map_err(|e| MusterError::Operational(format!("cannot start a thread: {e}")))
 }
 
 /// Print the login line (`url` alone as text, standard envelope as JSON).
@@ -578,6 +590,20 @@ struct Asker {
     cookie: Option<String>,
 }
 
+impl Job {
+    fn clients(&self) -> impl Iterator<Item = Client> + '_ {
+        self.askers.iter().map(|a| client(&a.request))
+    }
+}
+
+/// The connection a request came on. Replies leave it in the order of its
+/// requests: writing one waits until every earlier one is written.
+type Client = Option<SocketAddr>;
+
+fn client(request: &Request) -> Client {
+    request.remote_addr().copied()
+}
+
 /// The commands waiting for the worker, in the order they came.
 #[derive(Default)]
 struct Queue {
@@ -588,8 +614,30 @@ struct Queue {
 #[derive(Default)]
 struct QueueState {
     jobs: VecDeque<Job>,
+    /// A command runs now.
     running: bool,
+    /// Whose reply the worker computes or writes now.
+    answering: Vec<Client>,
+    /// Requests sent behind one that is not answered yet (pipelining). The loop
+    /// takes each up once it can answer without waiting.
+    parked: VecDeque<Request>,
+    /// The open pages and the newest view load each has asked for, the page that
+    /// asked last at the end.
+    pages: VecDeque<(String, u64)>,
+    /// Times the worker woke the loop to look at `parked`.
+    wakes: usize,
     stopped: bool,
+    /// Threads of the panel that ended, and whether one panicked.
+    ended: usize,
+    panicked: bool,
+}
+
+impl QueueState {
+    /// Whether an earlier request of `client` waits for the worker's answer.
+    fn owes(&self, client: Client) -> bool {
+        self.answering.contains(&client)
+            || self.jobs.iter().any(|j| j.clients().any(|c| c == client))
+    }
 }
 
 impl Queue {
@@ -601,6 +649,29 @@ impl Queue {
         self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The next request the loop can answer at once: every earlier one of its
+    /// connection has its reply. `None` when the panel ends.
+    fn receive(&self, server: &tiny_http::Server) -> Option<Request> {
+        loop {
+            let mut state = self.lock();
+            if state.stopped {
+                return None;
+            }
+            let free = (state.parked.iter()).position(|r| !state.owes(client(r)));
+            if let Some(request) = free.and_then(|i| state.parked.remove(i)) {
+                return Some(request);
+            }
+            drop(state);
+            let received = server.recv();
+            let mut state = self.lock();
+            match received {
+                Ok(request) => state.parked.push_back(request),
+                Err(_) if state.wakes > 0 => state.wakes -= 1,
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Nothing runs and nothing waits. Only the loop adds work, so on the loop
     /// this stays true until it does.
     fn idle(&self) -> bool {
@@ -610,9 +681,7 @@ impl Queue {
 
     /// Add `work` at the end, or give the request back: a read when too many wait.
     /// A GET that already waits is not run twice, unless a change waits behind
-    /// it: the answer must show that change. Nor when a request of the same
-    /// connection waits behind it: replies leave a connection in the order of
-    /// its requests, so that run would never end.
+    /// it: the answer must show that change.
     fn push(&self, work: Work, asker: Asker) -> Option<Asker> {
         let read = work.read().is_some();
         let mut state = self.lock();
@@ -633,11 +702,7 @@ impl Queue {
             .jobs
             .iter_mut()
             .rev()
-            .take_while(|job| {
-                let same_client =
-                    |a: &Asker| a.request.remote_addr() == asker.request.remote_addr();
-                job.work.read().is_some() && !job.askers.iter().any(same_client)
-            })
+            .take_while(|job| job.work.read().is_some())
             .find(|job| job.work.same_read(&work));
         match same_run {
             Some(job) => job.askers.push(asker),
@@ -650,11 +715,23 @@ impl Queue {
         None
     }
 
-    /// Drop the reads that `page` still waits for from a view load before
-    /// `number`: nobody would see them. A change is never dropped.
-    fn forget(&self, page: &str, number: u64) {
+    /// `page` asks for its view load `number`. Whether it has gone past that load
+    /// already: nobody would see the answer. Otherwise the reads it still waits
+    /// for from earlier loads are given up. Never a change.
+    fn gone_past(&self, page: &str, number: u64) -> bool {
         let mut gone: Vec<Vec<Asker>> = Vec::new();
         let mut state = self.lock();
+        let known = state.pages.iter().position(|(p, _)| p == page);
+        let newest = known
+            .and_then(|i| state.pages.remove(i))
+            .map_or(number, |(_, seen)| seen.max(number));
+        state.pages.push_back((page.to_owned(), newest));
+        if state.pages.len() > MAX_PAGES {
+            state.pages.pop_front();
+        }
+        if number < newest {
+            return true;
+        }
         for job in state.jobs.iter_mut().filter(|j| j.work.read().is_some()) {
             let (old, kept) = std::mem::take(&mut job.askers)
                 .into_iter()
@@ -665,7 +742,11 @@ impl Queue {
         state.jobs.retain(|job| !job.askers.is_empty());
         drop(state);
         self.changed.notify_all();
-        drop(gone);
+        // Each is the first unanswered one of its connection: this never waits.
+        for asker in gone.into_iter().flatten() {
+            respond(asker.request, &given_up(), asker.cookie.as_deref());
+        }
+        false
     }
 
     /// The next job, once there is one; `None` after [`Queue::stop`].
@@ -677,6 +758,7 @@ impl Queue {
             }
             if let Some(job) = state.jobs.pop_front() {
                 state.running = true;
+                state.answering = job.clients().collect();
                 self.changed.notify_all();
                 return Some(job);
             }
@@ -685,12 +767,19 @@ impl Queue {
     }
 
     /// Run the jobs one after another until [`Queue::stop`].
-    fn work(&self, api: &Api) {
+    fn work(&self, server: &tiny_http::Server, api: &Api) {
         while let Some(job) = self.next() {
             let reply = api.run(job.work);
             self.lock().running = false;
+            self.changed.notify_all();
             for asker in job.askers {
                 respond(asker.request, &reply, asker.cookie.as_deref());
+            }
+            let mut state = self.lock();
+            let answered = std::mem::take(&mut state.answering);
+            if (state.parked.iter()).any(|r| answered.contains(&client(r))) {
+                state.wakes += 1;
+                server.unblock();
             }
         }
     }
@@ -700,16 +789,47 @@ impl Queue {
         self.lock().stopped = true;
         self.changed.notify_all();
     }
+
+    /// A thread of the panel ended.
+    fn finished(&self, panicked: bool) {
+        let mut state = self.lock();
+        state.ended += 1;
+        state.panicked |= panicked;
+        self.changed.notify_all();
+    }
+
+    /// Wait for [`Queue::stop`] and then for the running command, however long it
+    /// takes, but not for ever for a client that does not read its reply.
+    fn wait_until_over(&self) -> Result<(), MusterError> {
+        let mut state = self.lock();
+        while !state.stopped || (state.running && !state.panicked) {
+            state = self.wait(state);
+        }
+        let writing = |state: &mut QueueState| state.ended < 2;
+        let (state, _) = (self.changed)
+            .wait_timeout_while(state, LAST_REPLIES, writing)
+            .unwrap_or_else(|e| e.into_inner());
+        if state.panicked {
+            return Err(MusterError::Operational("the panel crashed".into()));
+        }
+        Ok(())
+    }
 }
 
-/// The page and view load a request names in [`LOAD_HEADER`].
+/// The page and view load a GET names in [`LOAD_HEADER`].
 fn view_load(request: &Request) -> Option<(&str, u64)> {
-    let header = request
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv(LOAD_HEADER))?;
+    let mut headers = request.headers().iter();
+    let header = headers.find(|h| h.field.equiv(LOAD_HEADER))?;
     let (page, number) = header.value.as_str().split_once('/')?;
+    if *request.method() != Method::Get || page.len() > MAX_PAGE_NAME {
+        return None;
+    }
     Some((page, number.parse().ok()?))
+}
+
+/// The reply to a read that its page no longer waits for.
+fn given_up() -> Reply {
+    Reply::error(409, "the page has moved on to another view")
 }
 
 fn respond(request: Request, reply: &Reply, cookie: Option<&str>) {
@@ -771,8 +891,8 @@ impl Ui {
             self.sessions.push(session);
             self.persist_sessions();
         }
-        if let Some((page, number)) = view_load(request) {
-            self.queue.forget(page, number);
+        if view_load(request).is_some_and(|(page, number)| self.queue.gone_past(page, number)) {
+            return (given_up().into(), cookie);
         }
         (self.route(request, &method, &path, &query), cookie)
     }
@@ -1744,16 +1864,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_run_never_answers_a_connection_out_of_order() {
-        let queue = Queue::default();
-        push(&queue, "status", false, 1, "");
-        push(&queue, "plan", false, 2, "");
-        // Connection 2 gets its plan first, so this one runs after it.
-        push(&queue, "status", false, 2, "");
-        assert_eq!(drain(&queue), [("status", 1), ("plan", 1), ("status", 1)]);
-    }
-
-    #[test]
     fn a_page_that_moves_on_drops_only_the_reads_it_left() {
         let queue = Queue::default();
         push(&queue, "doctor", false, 1, "a/1");
@@ -1762,11 +1872,26 @@ mod tests {
         push(&queue, "sync", true, 4, "a/1");
         push(&queue, "skills", false, 5, "");
         push(&queue, "plan", false, 6, "a/2");
-        queue.forget("a", 2);
+        assert!(!queue.gone_past("a", 2));
         assert_eq!(
             drain(&queue),
             [("status", 1), ("sync", 1), ("skills", 1), ("plan", 1)]
         );
+    }
+
+    #[test]
+    fn a_load_the_page_has_gone_past_is_known_and_the_memory_is_bounded() {
+        let queue = Queue::default();
+        assert!(!queue.gone_past("a", 2));
+        assert!(queue.gone_past("a", 1));
+        assert!(!queue.gone_past("a", 2), "the same load asks for more");
+        assert!(!queue.gone_past("b", 1), "another page counts for itself");
+        for page in 0..2 * MAX_PAGES {
+            queue.gone_past(&page.to_string(), 1);
+            queue.gone_past("a", 2);
+        }
+        assert_eq!(queue.lock().pages.len(), MAX_PAGES);
+        assert!(queue.gone_past("a", 1), "a page in use is not forgotten");
     }
 
     #[test]
