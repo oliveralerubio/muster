@@ -5,7 +5,9 @@ report, and the history of actions.
 
 ## Sub-features
 
-- Dashboard (`#nav` data-view `dashboard`, `GET /api/status`).
+- Dashboard (`#nav` data-view `dashboard`). It is drawn from `GET /api/status?quick=true`, which leaves out
+  the convergence check, and says "Checking" under "Needs attention" until `GET /api/status` adds the
+  diagnostics of that check.
 - Doctor (`doctor` view, `GET|POST /api/doctor`, `muster doctor [--fix]`).
 - History (`history` view, generations and audit events from `history.jsonl`).
 - Footer `#cli` always shows the equivalent CLI command.

@@ -852,37 +852,15 @@ function machineIdentity(m, current) {
 
 const views = {
   async dashboard(token, ob) {
-    const [data, schedule, agentsData] = await Promise.all([api("status"), api("schedule"), api("agents")]);
+    // The full status plans every agent's files, which can take seconds. The
+    // quick one has all the page shows except the diagnostics of that plan, so
+    // it is drawn first and says that the check is still running.
+    const [data, schedule, agentsData] = await Promise.all([api("status?quick=true"), api("schedule"), api("agents")]);
     if (token !== undefined && token !== navToken) return;
     // Both fetches race to set the footer hint; the dashboard's own command wins.
     showCli("muster status");
     const r = data.result || {};
     const machines = r.machines || [];
-    const pendingMembers = (r.pending && r.pending.members) || [];
-    const pendingMachines = (r.pending && r.pending.machines) || [];
-    const pendingSecrets = r.pending_secret_approvals || [];
-    const pendingRows = [
-      ...pendingMembers.map((p) => ["Member", el("code", {}, typeof p === "string" ? p : p.name)]),
-      ...pendingMachines.map((p) => [
-        "Machine",
-        typeof p === "string"
-          ? el("code", {}, p)
-          : el("span", {},
-            el("code", {}, p.name),
-            p.approvals_required ? ` (${(p.approvals || []).length}/${p.approvals_required} approvals)` : ""),
-      ]),
-      ...pendingSecrets.map((p) => [
-        "Secret",
-        el("span", {},
-          el("code", {}, p.reference),
-          ` for ${p.agent}`),
-      ]),
-    ];
-    const drift = r.drift || {};
-    const driftCount = (drift.members || []).length + (drift.machines || []).length;
-    const diags = [...collectDiagnostics(data), ...collectDiagnostics(schedule)];
-    const flagged = diags.filter((d) => d.severity === "warning" || d.severity === "error").length;
-    const attentionCount = pendingRows.length + driftCount + flagged;
     const s = schedule.result || {};
     const defaultInterval = s.interval_minutes || 60;
     const interval = el("input", { type: "number", min: "1", value: String(defaultInterval), "aria-label": "Minutes between syncs" });
@@ -943,11 +921,78 @@ const views = {
     const fleetSub = machines.length
       ? Object.entries(byStatus).map(([status, count]) => `${count} ${status}`).join(", ")
       : "None enrolled";
-    const attentionSub = attentionCount
-      ? [pendingRows.length ? `${pendingRows.length} pending` : null,
-        driftCount ? "Drift detected" : null,
-        flagged ? `${flagged} ${flagged === 1 ? "diagnostic" : "diagnostics"}` : null].filter(Boolean).join(", ")
-      : "Fleet converged";
+    // What needs a decision, from the quick status while `checking` the rest
+    // and then from the full one.
+    const attention = (status, checking) => {
+      const r = status.result || {};
+      const pendingMembers = (r.pending && r.pending.members) || [];
+      const pendingMachines = (r.pending && r.pending.machines) || [];
+      const pendingSecrets = r.pending_secret_approvals || [];
+      const pendingRows = [
+        ...pendingMembers.map((p) => ["Member", el("code", {}, typeof p === "string" ? p : p.name)]),
+        ...pendingMachines.map((p) => [
+          "Machine",
+          typeof p === "string"
+            ? el("code", {}, p)
+            : el("span", {},
+              el("code", {}, p.name),
+              p.approvals_required ? ` (${(p.approvals || []).length}/${p.approvals_required} approvals)` : ""),
+        ]),
+        ...pendingSecrets.map((p) => [
+          "Secret",
+          el("span", {},
+            el("code", {}, p.reference),
+            ` for ${p.agent}`),
+        ]),
+      ];
+      const drift = r.drift || {};
+      const driftCount = (drift.members || []).length + (drift.machines || []).length;
+      const diags = [...collectDiagnostics(status), ...collectDiagnostics(schedule)];
+      const flagged = diags.filter((d) => d.severity === "warning" || d.severity === "error").length;
+      const attentionCount = pendingRows.length + driftCount + flagged;
+      const attentionSub = attentionCount
+        ? [pendingRows.length ? `${pendingRows.length} pending` : null,
+          driftCount ? "Drift detected" : null,
+          flagged ? `${flagged} ${flagged === 1 ? "diagnostic" : "diagnostics"}` : null].filter(Boolean).join(", ")
+        : "Fleet converged";
+
+      const driftRows = [
+        ...(drift.members || []).map((d) => [sentenceCase("member"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
+        ...(drift.machines || []).map((d) => [sentenceCase("machine"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
+      ];
+      const attentionBlocks = [
+        pendingRows.length
+          ? [el("h3", {}, `Pending approvals (${pendingRows.length})`),
+            table(["Kind", "Name"], pendingRows, null, "narrow"),
+            pendingMachines.length ? el("p", {}, button("Review machines", () => show("machines"))) : null,
+            pendingSecrets.length ? el("p", {}, button("Review secret approvals", () => show("secrets"))) : null]
+          : null,
+        driftCount
+          ? table(["Kind", "Name", "Reason"], driftRows, null, "narrow drift-table")
+          : null,
+        diags.length
+          ? [el("h3", {}, `Diagnostics (${diags.length})`), diagnosticsTable(diags)]
+          : null,
+      ].filter(Boolean);
+
+      const attentionSection = el("section", { class: "attention", "aria-labelledby": "attention-title" },
+        sectionHead("Needs attention", "attention-title",
+          attentionCount ? el("span", { class: "badge warning count", "aria-label": `${attentionCount} items` }, String(attentionCount)) : null),
+        el("p", { class: "section-desc" }, attentionBlocks.length ? "Drift, pending approvals and diagnostics that need a decision." : "Pending approvals, drift and diagnostics appear here."),
+        attentionBlocks.length
+          ? attentionBlocks
+          : el("p", { class: "quiet", role: "status" }, checking
+            ? "Still checking whether this machine matches the shared setup."
+            : "Nothing needs attention: no pending approvals, no drift and no diagnostics."));
+      const figure = attentionCount || !checking ? String(attentionCount) : "Checking";
+      const sub = !checking ? attentionSub : attentionCount ? `${attentionSub}, still checking` : "Comparing this machine with the shared setup";
+      return {
+        count: attentionCount,
+        sub,
+        section: attentionSection,
+        plate: plate("Needs attention", figure, sub, attentionCount > 0, checking && !attentionCount),
+      };
+    };
 
     const hasRemote = machines.some((m) => !m.is_current);
     const fleet = machines.length
@@ -1002,32 +1047,6 @@ const views = {
         : s.interval_minutes === 60 ? "Checks for changes every hour"
           : `Checks for changes ${everyText(s.interval_minutes)}`;
 
-    const driftRows = [
-      ...(drift.members || []).map((d) => [sentenceCase("member"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
-      ...(drift.machines || []).map((d) => [sentenceCase("machine"), el("code", {}, d.name), el("span", { class: "reason" }, driftReasonLabel(d.reason))]),
-    ];
-    const attentionBlocks = [
-      pendingRows.length
-        ? [el("h3", {}, `Pending approvals (${pendingRows.length})`),
-          table(["Kind", "Name"], pendingRows, null, "narrow"),
-          pendingMachines.length ? el("p", {}, button("Review machines", () => show("machines"))) : null,
-          pendingSecrets.length ? el("p", {}, button("Review secret approvals", () => show("secrets"))) : null]
-        : null,
-      driftCount
-        ? table(["Kind", "Name", "Reason"], driftRows, null, "narrow drift-table")
-        : null,
-      diags.length
-        ? [el("h3", {}, `Diagnostics (${diags.length})`), diagnosticsTable(diags)]
-        : null,
-    ].filter(Boolean);
-
-    const attentionSection = el("section", { class: "attention", "aria-labelledby": "attention-title" },
-        sectionHead("Needs attention", "attention-title",
-          attentionCount ? el("span", { class: "badge warning count", "aria-label": `${attentionCount} items` }, String(attentionCount)) : null),
-        el("p", { class: "section-desc" }, attentionBlocks.length ? "Drift, pending approvals and diagnostics that need a decision." : "Pending approvals, drift and diagnostics appear here."),
-        attentionBlocks.length
-          ? attentionBlocks
-          : el("p", { class: "quiet", role: "status" }, "Nothing needs attention: no pending approvals, no drift and no diagnostics."));
     const manualDesc = hasRemote
       ? "Get the latest shared setup, apply it to this machine and sync reachable fleet machines over SSH."
       : "Get the latest shared setup and apply it to this machine now.";
@@ -1035,14 +1054,19 @@ const views = {
       ? "Sync this machine and reachable fleet machines now? Muster will apply the latest shared setup here and over SSH."
       : "Sync this machine now? Muster will get the latest shared setup and apply it.";
     const checklist = buildOnboardingChecklist(ob, Boolean(s.enabled));
+    const checking = data.ok;
+    let shown = attention(data, checking);
+    const plates = (state) => [
+      plate("Machines", String(machines.length), fleetSub),
+      state.plate,
+      plate("Last sync", syncFigure, syncSub, false, !r.sync)];
+    const plateList = el("dl", { class: "plates", "aria-label": "Fleet status" }, plates(shown));
+    const fleetHead = sectionHead("Fleet");
     render("Dashboard", [],
-      el("dl", { class: "plates", "aria-label": "Fleet status" },
-        plate("Machines", String(machines.length), fleetSub),
-        plate("Needs attention", String(attentionCount), attentionSub, attentionCount > 0),
-        plate("Last sync", syncFigure, syncSub, false, !r.sync)),
+      plateList,
       checklist,
-      attentionCount > 0 ? attentionSection : null,
-      sectionHead("Fleet"),
+      shown.count > 0 ? shown.section : null,
+      fleetHead,
       fleet,
       agentsSection,
       sectionHead("Automatic sync", "ops-title"),
@@ -1062,8 +1086,25 @@ const views = {
             el("div", { class: "ops-controls" },
               enableBtn,
               s.enabled ? button("Turn off", () => act("Turn off automatic sync? This machine will only sync when you click Sync now.", "schedule/disable")) : "")))),
-      attentionCount > 0 ? null : attentionSection);
+      shown.count > 0 ? null : shown.section);
     setCount(`${machines.length} ${machines.length === 1 ? "machine" : "machines"}`);
+    if (!checking) return;
+    // Not awaited: the page is usable while the check runs. Only the attention
+    // plate and section change when it ends, so nothing typed here is lost.
+    api("status").then((full) => {
+      if (token !== undefined && token !== navToken) return;
+      const before = shown;
+      const focused = document.activeElement;
+      const key = focused && before.section.contains(focused) ? focusKey() : null;
+      shown = attention({ result: full.result || data.result, diagnostics: full.diagnostics, error: full.error }, false);
+      plateList.replaceChildren(...plates(shown));
+      before.section.remove();
+      viewEl.insertBefore(shown.section, shown.count > 0 ? fleetHead : null);
+      syncScrollRegions();
+      if (key) restoreFocus(key);
+      const announcer = $("#status-announcer");
+      if (announcer) announcer.textContent = `Check finished. ${shown.sub}.`;
+    });
   },
 
   async providers(token) {

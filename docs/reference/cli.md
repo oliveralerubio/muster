@@ -1380,7 +1380,9 @@ Show fleet status and this machine's membership.
 
 Changes state: no.
 
-Parameters: none.
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--quick` | `bool` | no | Do not check whether this machine matches the shared setup: leaves out `convergence` and the diagnostics of that check |
 
 ## `sync`
 
