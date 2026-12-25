@@ -289,6 +289,7 @@ fn apply(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let result = engine::plan_and_apply(ctx, &options)?;
     if options.agent.is_none() {
         crate::team::record_applied(ctx, &result)?;
+        engine::save_converged(ctx);
     }
     Ok(super::text::human(ctx, result, super::text::agents_apply))
 }

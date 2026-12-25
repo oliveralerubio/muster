@@ -75,7 +75,7 @@ fn plan(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         } else {
             let plan = engine::plan(ctx, &options)?;
             let out = plan.to_json(true, false, plan.base_generation());
-            plan.maybe_save_stat_cache(ctx, &out, false);
+            plan.save_if_converged(ctx);
             out
         }
     } else {

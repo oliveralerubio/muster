@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use super::{read_optional, Entry, Ours, Roots};
+use super::{read_optional, read_seen, Entry, Ours, Roots};
 use crate::adapters::{self, FileFormat};
 use crate::context::Context;
 use crate::errors::MusterError;
@@ -171,7 +171,7 @@ pub(super) fn plan(
                 continue;
             }
         };
-        let before = read_optional(&path)?;
+        let (before, seen) = read_seen(&path)?;
         let record = ours(&path);
         entries.insert(
             path.clone(),
@@ -182,6 +182,7 @@ pub(super) fn plan(
                 agents: vec![OWNER],
                 format: FileFormat::Text,
                 before,
+                seen,
                 after: Some(after),
                 managed: true,
                 owned: vec![vec!["file".into()]],
@@ -210,6 +211,7 @@ pub(super) fn plan(
             format: FileFormat::Text,
             drift: before.is_some() && !untouched,
             before,
+            seen: None,
             after,
             managed: false,
             owned: Vec::new(),

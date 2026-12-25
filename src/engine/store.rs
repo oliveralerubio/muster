@@ -261,6 +261,11 @@ fn root(state_dir: &Path) -> PathBuf {
     state_dir.join(DIR)
 }
 
+/// Where generation `n` keeps its metadata.
+pub(super) fn metadata_path(state_dir: &Path, n: u64) -> PathBuf {
+    root(state_dir).join(n.to_string()).join(META)
+}
+
 /// Committed generation numbers, ascending.
 pub fn numbers(state_dir: &Path) -> Result<Vec<u64>, MusterError> {
     let dir = root(state_dir);

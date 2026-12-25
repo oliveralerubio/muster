@@ -76,6 +76,8 @@ struct Entry {
     agents: Vec<&'static str>,
     format: FileFormat,
     before: Option<String>,
+    /// The file as `before` was read (`None`: unknown, never cached).
+    seen: Option<stat_cache::Seen>,
     after: Option<String>,
     /// Still rendered by an adapter (false: only pruned, no longer managed).
     managed: bool,
@@ -132,10 +134,67 @@ pub struct Plan {
     /// Whether this plan only uses local/vault inputs (no dynamic `env://`,
     /// external CLI providers, or `muster.lock` agent binary pins).
     cacheable_inputs: bool,
+    /// Whether the next plan finds nothing to do once this one is applied and
+    /// repeats what this one reports (see [`Plan::converged`]).
+    settles: bool,
+    /// What a global plan of every agent read, as it was before reading it.
+    sources: Option<stat_cache::Sources>,
+    manifest: Manifest,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
     /// Diagnostic index on `ctx` when `plan()` finished.
     diag_end: usize,
+}
+
+impl Entry {
+    /// What an applied file holds on disk now, if that is what was planned.
+    fn read_back(&self) -> Option<stat_cache::Seen> {
+        let (text, seen) = read_seen(&self.path).ok()?;
+        if text != self.after {
+            return None;
+        }
+        if self.agents == [dotfiles::OWNER]
+            && dotfiles::Mode::read(&self.path, self.private, self.executable)
+                .ok()?
+                .is_some_and(|mode| mode.changed)
+        {
+            return None;
+        }
+        seen
+    }
+}
+
+/// [`Plan::to_json`] of a plan with nothing left to do.
+#[derive(Serialize)]
+struct SettledPlan<'p> {
+    target: &'static str,
+    dry_run: bool,
+    applied: bool,
+    generation: u64,
+    changes: usize,
+    installs: [(); 0],
+    agents: Vec<SettledAgent<'p>>,
+    files: Vec<SettledFile<'p>>,
+    approvals: [(); 0],
+    skipped_skills: &'p [String],
+    disabled: &'p [Value],
+}
+
+#[derive(Serialize)]
+struct SettledAgent<'p> {
+    id: &'static str,
+    status: &'static str,
+    files: Vec<SettledFile<'p>>,
+}
+
+#[derive(Serialize)]
+struct SettledFile<'p> {
+    path: &'p Path,
+    action: Action,
+    changed: bool,
+    drift: bool,
+    private: bool,
+    diff: &'static str,
 }
 
 impl Plan {
@@ -240,6 +299,25 @@ pub fn global_approved(state_dir: &Path) -> Result<ApprovalDigests, MusterError>
     Ok(ApprovalDigests::of(&approved))
 }
 
+/// Plan warnings that only depend on the configuration, so the next plan
+/// repeats them. After an apply with any other one, the next run decides.
+const LASTING_DIAGNOSTICS: [&str; 14] = [
+    "instructions_overlay_skipped",
+    "instructions_overlay_unknown_agent",
+    "mcp_runtime_secret_binding_invalid",
+    "mcp_runtime_secrets_unsupported",
+    "provider_kind_unsupported",
+    "provider_plaintext_key",
+    "secret_not_allowed_for_agent",
+    "skill_invalid",
+    "skill_unreviewed",
+    "skill_verification_failed",
+    "subagent_field_untranslated",
+    "subagent_invalid",
+    "toggle_unknown_item",
+    "unsupported_feature",
+];
+
 /// `muster plan` / `sync` / `agents apply` options.
 pub struct Options<'a> {
     pub target: Target,
@@ -287,6 +365,9 @@ pub fn try_converged_fast_path(
 /// diagnostics; the other adapters are still planned.
 pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let diag_start = ctx.diagnostics().len();
+    let mut sources = (options.target == Target::Global && options.agent.is_none())
+        .then(|| stat_cache::Sources::observe(ctx))
+        .flatten();
     let manifest = Manifest::load(&ctx.config_dir)?;
     let layers = match &options.target {
         Target::Global => layer::global_layers(
@@ -298,6 +379,9 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     };
     // The single place layers become desired state.
     let mut merged = layer::merge(&layers);
+    if let Some(sources) = &mut sources {
+        watch_declared_sources(sources, &ctx.config_dir, &manifest, &merged);
+    }
     let register_builtin_mcp = manifest.registers_builtin_mcp();
     let mut inherited_known: BTreeSet<(&'static str, String)> = BTreeSet::new();
     if matches!(options.target, Target::Project(_)) {
@@ -691,6 +775,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let mut entries: BTreeMap<PathBuf, Entry> = BTreeMap::new();
     let mut agents = BTreeMap::new();
     let mut codex_hooks = None;
+    let mut settles = true;
     let mut records_by_agent: std::collections::HashMap<&str, Vec<(&str, &Record)>> =
         std::collections::HashMap::new();
     for (path, record) in records {
@@ -829,7 +914,8 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                 None
             },
         )
-        .and_then(|(planned, mut diagnostics)| {
+        .and_then(|(planned, mut diagnostics, settled)| {
+            settles &= settled;
             diagnostics.extend(left_behind(
                 adapter,
                 &agent_desired,
@@ -856,7 +942,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                             continue;
                         }
                         let path = PathBuf::from(path_str);
-                        match read_optional(&path) {
+                        match read_seen(&path) {
                             Ok(before) => {
                                 let (entry, diag) =
                                     unmanaged_entry(adapter.id, &path, before, record);
@@ -917,7 +1003,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                     continue;
                 }
                 let path = PathBuf::from(path_str);
-                match read_optional(&path) {
+                match read_seen(&path) {
                     Ok(before) => {
                         let (entry, diag) = unmanaged_entry(agent, &path, before, record);
                         if let Some(d) = diag {
@@ -927,6 +1013,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                             merge_entry(&mut entries, entry);
                         }
                         agents.entry(agent).or_insert(None);
+                        settles = false;
                     }
                     Err(err) => {
                         ctx.diag(adapter_failure(agent, agent, &err.to_string()));
@@ -949,6 +1036,10 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
 
     let secret_matcher = SecretMatcher::new(&secrets);
     for entry in entries.values_mut() {
+        let changed = entry.before != entry.after;
+        if changed && entry.managed && settles {
+            settles = settles_alone(entry, &secrets);
+        }
         if !entry.private {
             if is_agent_config(entry.format) {
                 entry.private = true;
@@ -968,6 +1059,8 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                         .is_some_and(|t| secret_matcher.is_match(t))
                 };
                 entry.private = before_has || after_has;
+                // Dotfiles take this from the manifest, not from the record.
+                settles &= !(changed && entry.private && entry.agents == [dotfiles::OWNER]);
             }
         }
         if entry.managed && entry.agents == [dotfiles::OWNER] && entry.before.is_some() {
@@ -1077,9 +1170,58 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         layers,
         codex_hooks,
         cacheable_inputs,
+        settles,
+        sources,
+        manifest,
         diag_start,
         diag_end,
     })
+}
+
+/// Sources the manifest places outside the folders [`stat_cache::Sources`]
+/// always watches.
+fn watch_declared_sources(
+    sources: &mut stat_cache::Sources,
+    config_dir: &Path,
+    manifest: &Manifest,
+    merged: &layer::Merged,
+) {
+    // An invalid path is an error of the plan itself.
+    if let Ok((instructions, _)) = merged.instructions_path() {
+        if let Some(dir) = instructions.parent() {
+            // Listed for overlays of unknown agents.
+            sources.watch_file(dir);
+        }
+        for adapter in adapters::ADAPTERS {
+            sources.watch_file(&instructions.with_file_name(format!("AGENTS.{}.md", adapter.id)));
+        }
+        sources.watch_file(&instructions);
+    }
+    let trees = [merged.skills_path(), merged.subagents_path()];
+    for dir in trees.into_iter().flatten().flatten() {
+        sources.watch_tree(&dir);
+    }
+    for file in manifest.files.values() {
+        sources.watch_file(&config_dir.join(&file.source));
+    }
+}
+
+/// Whether a changed file looks the same to the next plan: adapters that
+/// share a merged file could still answer each other's output, and a literal
+/// credential first written now marks other files private from then on.
+fn settles_alone(entry: &Entry, secrets: &BTreeMap<String, SecretValue>) -> bool {
+    let Some(after) = entry.after.as_deref() else {
+        return true;
+    };
+    if entry.format != FileFormat::Text && entry.agents.len() > 1 {
+        return false;
+    }
+    entry
+        .agents
+        .iter()
+        .filter_map(|id| adapters::find(id))
+        .flat_map(|adapter| adapter.sensitive_values(&entry.path, after))
+        .all(|(_, new)| secrets.values().any(|known| known.expose() == new.expose()))
 }
 
 /// The hooks the Codex adapter writes for `target`, if any.
@@ -1282,7 +1424,7 @@ fn plan_adapter(
     ours: &Ours<'_>,
     pending: &BTreeMap<PathBuf, Entry>,
     project_overlay: Option<&str>,
-) -> Result<(Vec<Entry>, Vec<Diagnostic>), MusterError> {
+) -> Result<(Vec<Entry>, Vec<Diagnostic>, bool), MusterError> {
     // What the adapter owns today = what it writes into an empty file.
     // Skills only populate `rendered.tree`, not `rendered.files`, so skip
     // cloning/formatting every skill on this ownership-only probe.
@@ -1311,12 +1453,7 @@ fn plan_adapter(
         .collect();
     let mut diagnostics = Vec::new();
 
-    let mut files: Vec<(
-        &'static ManagedFile,
-        PathBuf,
-        Option<String>,
-        Option<String>,
-    )> = Vec::new();
+    let mut files: Vec<(&'static ManagedFile, PathBuf, Before, Option<String>)> = Vec::new();
     let mut current = Current::new();
     for file in adapter.files {
         let Some(path) = roots.locate(file, target) else {
@@ -1325,10 +1462,10 @@ fn plan_adapter(
         // A file another adapter already planned (shared project AGENTS.md)
         // continues from that adapter's output.
         let (before, text) = match pending.get(&path) {
-            Some(entry) => (entry.before.clone(), entry.after.clone()),
+            Some(entry) => ((entry.before.clone(), None), entry.after.clone()),
             None => {
-                let text = read_optional(&path)?;
-                (text.clone(), text)
+                let (text, seen) = read_seen(&path)?;
+                ((text.clone(), seen), text)
             }
         };
         let text = match (text, ours(&path)) {
@@ -1368,15 +1505,20 @@ fn plan_adapter(
         matches!(target, Target::Project(_)),
         project_overlay,
     )?;
-    let mut entries = Vec::new();
-    for (file, path, before, pruned) in files {
+    let mut entries: Vec<Entry> = Vec::new();
+    // What the adapter reads once these entries are applied.
+    let mut next = Current::new();
+    for (file, path, (before, seen), pruned) in files {
         let record = ours(&path);
         let created = record.map_or(before.is_none(), |r| r.created);
         let drift = record.is_some_and(|r| before.as_deref().is_none_or(|b| !r.matches_str(b)));
         let output = rendered.files.iter().find(|r| r.file.path == file.path);
         let (after, managed) = match output {
             Some(out) => (Some(out.contents.clone()), true),
-            None if record.is_none() => continue,
+            None if record.is_none() => {
+                next.extend(before.map(|text| (file.path, text)));
+                continue;
+            }
             None => match pruned {
                 Some(text) if created && is_empty_created_file(file.format, &path, &text) => {
                     (None, false)
@@ -1384,11 +1526,13 @@ fn plan_adapter(
                 other => (other, false),
             },
         };
+        next.extend(after.clone().map(|text| (file.path, text)));
         entries.push(Entry {
             path,
             agents: vec![adapter.id],
             format: file.format,
             before,
+            seen,
             after,
             managed,
             owned: if managed {
@@ -1403,6 +1547,24 @@ fn plan_adapter(
             drift,
         });
     }
+    // Rendering again over the result must change nothing: only then is the
+    // next plan known without computing it. Whole files always settle.
+    let settles = *target != Target::Global
+        || entries.iter().all(|e| e.before == e.after)
+        || match (
+            adapter.render(&probe_desired, &current),
+            adapter.render(&probe_desired, &next),
+        ) {
+            (Ok(now), Ok(again)) => {
+                again.diagnostics == now.diagnostics
+                    && again.files.len() == rendered.files.len()
+                    && again
+                        .files
+                        .iter()
+                        .all(|f| next.get(f.file.path) == Some(&f.contents))
+            }
+            _ => false,
+        };
     // Whole files at render-time paths (skills): Muster owns the file.
     let tree_targets: Vec<_> = rendered
         .tree
@@ -1418,9 +1580,9 @@ fn plan_adapter(
 
     let build_tree_entry =
         |(path, file): &(PathBuf, &adapters::RenderedTreeFile)| -> Result<Entry, MusterError> {
-            let before = match pending.get(path) {
-                Some(entry) => entry.before.clone(),
-                None => read_optional(path)?,
+            let (before, seen) = match pending.get(path) {
+                Some(entry) => (entry.before.clone(), None),
+                None => read_seen(path)?,
             };
             let record = ours(path);
             Ok(Entry {
@@ -1430,6 +1592,7 @@ fn plan_adapter(
                 agents: vec![adapter.id],
                 format: FileFormat::Text,
                 before,
+                seen,
                 after: Some(file.contents.clone()),
                 managed: true,
                 owned: ownership::owned_keys(FileFormat::Text, &file.contents),
@@ -1486,7 +1649,7 @@ fn plan_adapter(
 
     entries.extend(tree_entries);
     diagnostics.extend(rendered.diagnostics);
-    Ok((entries, diagnostics))
+    Ok((entries, diagnostics, settles))
 }
 
 fn is_empty_created_file(format: FileFormat, path: &Path, contents: &str) -> bool {
@@ -1501,7 +1664,7 @@ fn is_empty_created_file(format: FileFormat, path: &Path, contents: &str) -> boo
 fn unmanaged_entry(
     agent: &'static str,
     path: &Path,
-    before: Option<String>,
+    (before, seen): Before,
     record: &Record,
 ) -> (Option<Entry>, Option<Diagnostic>) {
     let Some(text) = before.as_ref() else {
@@ -1541,6 +1704,7 @@ fn unmanaged_entry(
             format: record.format,
             drift,
             before,
+            seen,
             after,
             managed: false,
             owned: Vec::new(),
@@ -1854,40 +2018,121 @@ impl Plan {
         self.base.as_ref().map(|(n, _)| *n)
     }
 
-    /// Persist a stat-cache entry when this plan represents a converged Global
-    /// run with no pending changes, approvals, or failures.
-    pub fn maybe_save_stat_cache(&self, ctx: &Context, json_value: &Value, include_apply: bool) {
-        let Some(generation) = self.base_generation() else {
-            return;
-        };
-        if !self.cacheable_inputs
-            || self.target != Target::Global
-            || self.has_changes()
+    /// Persist a stat-cache entry when this plan, which was not applied,
+    /// found a converged Global target.
+    pub(crate) fn save_if_converged(self, ctx: &Context) {
+        // Trusting Codex hooks is up to a sync, and so is updating the records
+        // of drifted or released files.
+        if self.has_changes()
             || !self.approvals.is_empty()
-            || self.agents.values().any(Option::is_some)
-            || (!include_apply && self.codex_hooks.is_some())
+            || self.codex_hooks.is_some()
+            || self.entries.iter().any(|e| e.drift || !e.managed)
         {
             return;
         }
-        let all_diags = ctx.diagnostics();
-        let diag_start = self.diag_start.min(all_diags.len());
-        let diag_end = self.diag_end.min(all_diags.len()).max(diag_start);
-        let plan_diagnostics = all_diags[diag_start..diag_end].to_vec();
-        let apply_diagnostics = if include_apply {
-            all_diags[diag_end..].to_vec()
-        } else {
-            Vec::new()
-        };
-        let targets: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
-        let _ = stat_cache::save(
-            ctx,
+        if let Some(converged) = self.converged(ctx, None) {
+            converged.save(ctx);
+        }
+    }
+
+    /// What the next run would find now that this plan is applied, unless it
+    /// has to look for itself. `written`: the generation this apply recorded.
+    fn converged(mut self, ctx: &Context, written: Option<u64>) -> Option<stat_cache::Converged> {
+        let base = self.base_generation();
+        let generation = written.or(base)?;
+        let mut sources = self.sources.take()?;
+        if !self.cacheable_inputs
+            || (written.is_some() && !self.settles)
+            || !self.installs.is_empty()
+            || self.agents.values().any(Option::is_some)
+            || !sources.describes(base)
+        {
+            return None;
+        }
+        let diagnostics = ctx.diagnostics();
+        let mut plan_diagnostics = diagnostics.get(self.diag_start..self.diag_end)?.to_vec();
+        // Applying adds one-time reports, except that Codex cannot be asked.
+        let apply_diagnostics: Vec<_> = diagnostics[self.diag_end..]
+            .iter()
+            .filter(|d| d.code.starts_with("codex_hook"))
+            .cloned()
+            .collect();
+        if apply_diagnostics
+            .iter()
+            .any(|d| d.code != "codex_hooks_untrusted")
+        {
+            return None;
+        }
+        if written.is_some() {
+            // Reported once: the apply restored the files and their records.
+            plan_diagnostics.retain(|d| d.code != "drift");
+            if !plan_diagnostics
+                .iter()
+                .all(|d| LASTING_DIAGNOSTICS.contains(&d.code.as_str()))
+            {
+                return None;
+            }
+        }
+
+        let plan_json = serde_json::to_vec(&SettledPlan {
+            target: "global",
+            dry_run: false,
+            applied: false,
             generation,
-            json_value,
-            &plan_diagnostics,
-            &apply_diagnostics,
-            &targets,
-            &[],
-        );
+            changes: 0,
+            installs: [],
+            agents: self
+                .agents
+                .keys()
+                .map(|id| SettledAgent {
+                    id,
+                    status: "unchanged",
+                    files: self.settled_files(|e| e.agents.contains(id)),
+                })
+                .collect(),
+            files: self.settled_files(|e| e.agents == [dotfiles::OWNER]),
+            approvals: [],
+            skipped_skills: &self.skipped_skills,
+            disabled: &self.disabled,
+        })
+        .ok()?;
+
+        let mut targets = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.into_iter().filter(|e| e.managed) {
+            let seen = if written.is_some() && entry.action() != Action::Unchanged {
+                entry.read_back()?
+            } else {
+                entry.seen?
+            };
+            targets.push((entry.path, seen));
+        }
+        if let Some(generation) = written {
+            sources.applied(ctx, generation);
+        }
+        Some(stat_cache::Converged {
+            generation,
+            plan_json,
+            plan_diagnostics,
+            apply_diagnostics,
+            sources,
+            targets,
+            manifest: self.manifest,
+        })
+    }
+
+    fn settled_files(&self, belongs: impl Fn(&Entry) -> bool) -> Vec<SettledFile<'_>> {
+        self.entries
+            .iter()
+            .filter(|e| e.managed && belongs(e))
+            .map(|e| SettledFile {
+                path: &e.path,
+                action: Action::Unchanged,
+                changed: false,
+                drift: false,
+                private: e.private,
+                diff: "",
+            })
+            .collect()
     }
 
     pub fn to_json(&self, dry_run: bool, applied: bool, generation: Option<u64>) -> Value {
@@ -1993,9 +2238,10 @@ pub(crate) fn interrupted(state_dir: &std::path::Path) -> bool {
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
 pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
+    ctx.converged = None;
     if ctx.dry_run {
         let out = plan.to_json(true, false, plan.base_generation());
-        plan.maybe_save_stat_cache(ctx, &out, false);
+        plan.save_if_converged(ctx);
         return Ok(out);
     }
     let unattended = !ctx.is_tty && !ctx.yes;
@@ -2070,7 +2316,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
         if records_match(&next.files, &base_state.files) {
             let out = plan.to_json(false, false, plan.base_generation());
-            plan.maybe_save_stat_cache(ctx, &out, true);
+            ctx.converged = plan.converged(ctx, None);
             return Ok(out);
         }
     }
@@ -2194,7 +2440,21 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
     }
     ctx.progress(&format!("Applied generation {generation}"));
-    Ok(plan.to_json(false, true, Some(generation)))
+    let out = plan.to_json(false, true, Some(generation));
+    if failed.is_empty() {
+        ctx.converged = plan.converged(ctx, Some(generation));
+    }
+    Ok(out)
+}
+
+/// Lets the next run reuse what the last [`apply`] left converged. Commands
+/// call it after `team::record_applied`, which rewrites the manifest.
+pub(crate) fn save_converged(ctx: &mut Context) {
+    let converged = ctx.converged.take();
+    interrupt_sync("before-converged-save");
+    if let Some(converged) = converged.filter(|_| !ctx.failed()) {
+        converged.save(ctx);
+    }
 }
 
 /// Record `path`'s current contents when Muster manages it.
@@ -2280,6 +2540,21 @@ fn interrupt_sync(point: &str) {
         == Some(std::ffi::OsStr::new(point))
     {
         std::process::exit(86);
+    }
+    // `<point>:<file>`: create the file and wait until the test removes it.
+    #[cfg(debug_assertions)]
+    if let Some(marker) = crate::platform::env::var("MUSTER_TEST_SYNC_PAUSE")
+        .ok()
+        .as_deref()
+        .and_then(|pause| pause.strip_prefix(point)?.strip_prefix(':'))
+    {
+        let _ = crate::platform::fs::write(marker, "");
+        for _ in 0..12_000 {
+            if !crate::platform::exists(Path::new(marker)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     let _ = point;
 }
@@ -3101,6 +3376,13 @@ fn read_user_skills(
     Ok((skills, skipped))
 }
 
+/// Contents of an installed file and what the stat cache needs to know of it.
+type Before = (Option<String>, Option<stat_cache::Seen>);
+
+fn read_seen(path: &Path) -> Result<Before, MusterError> {
+    stat_cache::read_text(path).map_err(|e| io_error(path, e))
+}
+
 fn read_optional(path: &Path) -> Result<Option<String>, MusterError> {
     match crate::platform::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -3731,7 +4013,7 @@ mod tests {
             home: dir.path().into(),
             xdg_config: dir.path().join("config"),
         };
-        let (entries, diagnostics) = plan_adapter(
+        let (entries, diagnostics, _) = plan_adapter(
             adapter,
             &desired,
             &roots,
@@ -3938,11 +4220,13 @@ mod tests {
             "original\n".into(),
         );
 
-        let (entry, diag) = unmanaged_entry("claude", &path, Some("original\n".into()), &record);
+        let (entry, diag) =
+            unmanaged_entry("claude", &path, (Some("original\n".into()), None), &record);
         assert_eq!(entry.unwrap().after, None, "an untouched file is removed");
         assert!(diag.is_none());
 
-        let (entry, diag) = unmanaged_entry("claude", &path, Some("my notes\n".into()), &record);
+        let (entry, diag) =
+            unmanaged_entry("claude", &path, (Some("my notes\n".into()), None), &record);
         let entry = entry.unwrap();
         assert_eq!(
             entry.after.as_deref(),
@@ -3968,7 +4252,8 @@ mod tests {
             "original\n".into(),
         );
 
-        let (entry, diag) = unmanaged_entry("claude", &path, Some("original\n".into()), &record);
+        let (entry, diag) =
+            unmanaged_entry("claude", &path, (Some("original\n".into()), None), &record);
         let entry = entry.unwrap();
         assert_eq!(
             entry.after.as_deref(),
