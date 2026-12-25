@@ -467,6 +467,8 @@ esac"#,
     assert_private(&out);
     let calls = overlaps(&env).len();
     assert!((20..=28).contains(&calls), "{calls} calls");
+    let left = std::fs::read_dir(env.path().join("cli-log/running")).unwrap();
+    assert_eq!(left.count(), 0, "every call runs to its own end");
 }
 
 #[test]

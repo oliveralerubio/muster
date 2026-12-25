@@ -302,12 +302,13 @@ impl Cli {
                 break false;
             }
         };
-        // Nobody will use the others: close their output unread.
-        for (_, child) in &mut running {
-            drop((child.stdout.take(), child.stderr.take()));
-        }
-        for (_, mut child) in running {
-            let _ = child.wait();
+        // Let the others end by themselves, with someone reading: closing their
+        // output would kill a CLI in the middle of its own work.
+        for (_, child) in running {
+            if let Ok(mut output) = child.wait_with_output() {
+                output.stdout.zeroize();
+                output.stderr.zeroize();
+            }
         }
         go_on.then_some(delivered)
     }
