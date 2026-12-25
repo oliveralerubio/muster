@@ -342,7 +342,7 @@ fn a_pending_complete_bundle_is_sent_unchanged() {
             "refs/heads/main",
         ],
     );
-    let key = "7c0d3c5e-3f0a-4c83-9a53-0d9f3c0f5b11";
+    let key = "7c0d3c5e-3f0a-4c83-9a53-0d9f3c0f5b11"; // gitleaks:allow (fake idempotency key)
     std::fs::write(
         cloud.join("push-intent.json"),
         format!(
