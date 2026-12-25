@@ -1900,7 +1900,7 @@ fn git_commands(env: &MusterEnv, pin: Option<&[u8]>) -> Vec<String> {
 }
 
 #[test]
-fn checking_a_long_history_starts_no_more_git_processes_than_a_short_one() {
+fn a_pinned_machine_starts_no_more_git_processes_for_a_longer_history() {
     let (short, short_pins) = long_history(3);
     let (long, long_pins) = long_history(12);
     wrap_git(&short, "");
@@ -1920,7 +1920,6 @@ fn checking_a_long_history_starts_no_more_git_processes_than_a_short_one() {
             "10 behind",
             git_commands(&long, Some(&behind(&long_pins, 10))),
         ),
-        ("no pin", git_commands(&long, None)),
     ] {
         assert_eq!(commands.len(), expected.len(), "{what}: {commands:#?}");
         // The walk ended at the same pin the machine had before.
@@ -1929,6 +1928,12 @@ fn checking_a_long_history_starts_no_more_git_processes_than_a_short_one() {
                 .unwrap();
         assert_eq!(pin["epoch"], 13, "{what}: {pin}");
     }
+    // A machine with no pin reads the full history and never the quick one.
+    let quick = |commands: &[String]| commands.iter().any(|c| c.contains("cat-file --batch"));
+    assert!(quick(&expected), "{expected:#?}");
+    let first_use = git_commands(&long, None);
+    assert!(!quick(&first_use), "{first_use:#?}");
+    assert!(first_use.iter().any(|c| c.contains("log --reverse")));
 }
 
 /// Git may die while it answers the batch, cut its output short or answer
