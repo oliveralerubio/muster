@@ -204,7 +204,7 @@ pub fn rebase(
     };
     let changed = change(before)?;
     let same = match after {
-        Some(after) => settings(format, &changed)? == settings(format, after)?,
+        Some(after) => settings(format, &changed, stale)? == settings(format, after, stale)?,
         None => is_empty(format, &changed),
     };
     if !same {
@@ -225,13 +225,15 @@ pub fn rebase(
 /// Tables whose entries Muster writes one by one.
 const ONE_BY_ONE: [&str; 3] = ["mcpServers", "mcp", "mcp_servers"];
 
-/// What `text` says, without an empty table of MCP servers: after the last one
-/// is removed it may stay or go. Any other empty table is a setting.
-fn settings(format: FileFormat, text: &str) -> Option<Value> {
+/// What `text` says, without an empty table of MCP servers that a `stale` one
+/// was in: after the last one is removed it may stay or go. Any other empty
+/// table is a setting, whatever its name: agents name that table differently.
+fn settings(format: FileFormat, text: &str, stale: &[Vec<String>]) -> Option<Value> {
     let mut value = parse(format, text)?;
     value.as_object_mut()?.retain(|name, value| {
-        !ONE_BY_ONE.contains(&name.as_str())
-            || value.as_object().is_none_or(|table| !table.is_empty())
+        let emptied = ONE_BY_ONE.contains(&name.as_str())
+            && stale.iter().any(|key| key.len() > 1 && key[0] == *name);
+        !emptied || value.as_object().is_none_or(|table| !table.is_empty())
     });
     Some(value)
 }
@@ -539,7 +541,7 @@ mod tests {
                             "model": "m", "count": 2, "new": [1, 2],
                             "mcp": {"one": entry("one"), "two": entry("two"), "mine": entry("mine")},
                         });
-                        assert_eq!(settings(format, &text).unwrap(), expected, "{now}");
+                        assert_eq!(parse(format, &text).unwrap(), expected, "{now}");
                     }
                 }
             }
@@ -604,6 +606,13 @@ mod tests {
                 FileFormat::Toml,
                 "m = 1\n",
                 "m = 1\n[tui]\n",
+                "m = 1\nn = 2\n",
+            ),
+            // Not where Codex keeps its servers.
+            (
+                FileFormat::Toml,
+                "m = 1\n",
+                "m = 1\n[mcp]\n",
                 "m = 1\nn = 2\n",
             ),
             (
