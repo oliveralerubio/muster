@@ -343,6 +343,34 @@ fn kept(env: &MusterEnv) -> bool {
     latest.is_some() && cached == latest
 }
 
+/// Takes out of `full` the one thing the cache leaves for a later full plan on
+/// purpose: that an agent saved its own file, with nothing to change in it.
+fn without_agent_saves(cached: &Value, mut full: Value) -> Value {
+    let files = |agent: usize| format!("/result/agents/{agent}/files");
+    for agent in 0.. {
+        let Some(count) = full.pointer(&files(agent)).and_then(Value::as_array) else {
+            return full;
+        };
+        for file in 0..count.len() {
+            let at = format!("{}/{file}", files(agent));
+            let entry = full.pointer_mut(&at).unwrap();
+            let path = entry["path"].clone();
+            let own = path.as_str().is_some_and(|path| {
+                path.ends_with("/.claude.json") || path.ends_with("/.codex/config.toml")
+            });
+            let silent = cached
+                .pointer(&at)
+                .is_some_and(|cached| cached["path"] == path && cached["drift"] == false);
+            if own && silent && entry["drift"] == true && entry["changed"] == false {
+                entry["drift"] = false.into();
+                let diagnostics = full["diagnostics"].as_array_mut().unwrap();
+                diagnostics.retain(|d| d["code"] != "drift" || d["path"] != path);
+            }
+        }
+    }
+    unreachable!()
+}
+
 /// `plan` says the same with the cache and without it: result, diagnostics
 /// and exit code. The cache is left as the first of the two had it.
 fn assert_same_answer(env: &MusterEnv, when: &str) {
@@ -353,7 +381,8 @@ fn assert_same_answer(env: &MusterEnv, when: &str) {
     let cached = answer(env);
     let aside = cache(env).with_extension("aside");
     let had_cache = fs::rename(cache(env), &aside).is_ok();
-    let full = answer(env);
+    let (code, full) = answer(env);
+    let full = (code, without_agent_saves(&cached.1, full));
     assert_eq!(cached, full, "{when}: the cache changed the answer");
     if had_cache {
         fs::rename(&aside, cache(env)).unwrap();
