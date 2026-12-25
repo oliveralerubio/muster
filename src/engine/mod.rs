@@ -23,6 +23,7 @@ pub(crate) mod ownership;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -779,9 +780,19 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                     .disabled("mcp", BUILTIN_MCP_NAME, adapter.id)
                     .is_none()
             {
+                // Unreadable files are reported when the adapter is planned.
+                let current: Current = adapter
+                    .files
+                    .iter()
+                    .filter_map(|file| {
+                        let path = roots.locate(file, &options.target)?;
+                        Some((file.path, read_optional(&path).ok()??))
+                    })
+                    .collect();
+                let command = kept_builtin_mcp_command(adapter, &current, command, false);
                 agent_mcp.insert(
                     BUILTIN_MCP_NAME.to_owned(),
-                    builtin_mcp_server(command, adapter.id),
+                    builtin_mcp_server(&command, adapter.id),
                 );
             }
         }
@@ -2920,6 +2931,29 @@ fn builtin_mcp_command() -> Result<String, MusterError> {
     exe.into_os_string()
         .into_string()
         .map_err(|_| MusterError::Operational("Muster executable path is not valid UTF-8".into()))
+}
+
+/// `command`, unless `current` (the adapter's files) already starts this very
+/// executable by its full path: a timer and a terminal with another `PATH`
+/// would otherwise rewrite each other's files for ever. Only that path is kept.
+/// It names the binary that is running, while a bare `muster` that this `PATH`
+/// does not resolve to it could start anything.
+fn kept_builtin_mcp_command<'a>(
+    adapter: &Adapter,
+    current: &Current,
+    command: &'a str,
+    project: bool,
+) -> Cow<'a, str> {
+    if command == BUILTIN_MCP_NAME {
+        if let Some(exe) = crate::platform::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.into_os_string().into_string().ok())
+            .filter(|exe| effective::starts_builtin_mcp(adapter, current, exe, project))
+        {
+            return Cow::Owned(exe);
+        }
+    }
+    Cow::Borrowed(command)
 }
 
 fn builtin_mcp_server(command: &str, agent: &str) -> McpServer {
