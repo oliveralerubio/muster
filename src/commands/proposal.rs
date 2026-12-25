@@ -135,8 +135,6 @@ pub fn plan_with_overrides(
         web_approval: false,
     })?;
     temp_ctx.state_dir = ctx.state_dir.clone();
-    // A preview: what it plans is not what this machine's files must hold.
-    temp_ctx.read_only = true;
 
     let options = Options {
         target: Target::Global,

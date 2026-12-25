@@ -24,6 +24,8 @@
 //!   checked by digest.
 //! - Contains zero secret values (only redacted JSON plan output, diagnostics,
 //!   path stat tuples and digests).
+//! - A file its agent saves too (`engine::agent_files`) may differ in anything
+//!   but the keys Muster owns.
 
 #[cfg(not(feature = "native"))]
 use std::path::PathBuf;
@@ -32,6 +34,8 @@ use serde_json::Value;
 
 #[cfg(not(feature = "native"))]
 use crate::context::Context;
+#[cfg(not(feature = "native"))]
+use crate::engine::agent_files::OwnedKeys;
 #[cfg(not(feature = "native"))]
 use crate::errors::MusterError;
 use crate::output::Diagnostic;
@@ -68,6 +72,7 @@ pub(crate) fn save(
     _apply_diagnostics: &[Diagnostic],
     _target_paths: &[PathBuf],
     _extra_watched: &[PathBuf],
+    _agent_files: &[OwnedKeys],
     _started: &Started,
 ) -> Result<(), MusterError> {
     Ok(())
@@ -88,12 +93,13 @@ mod native {
     use crate::output::Diagnostic;
 
     use super::FastHit;
+    use crate::engine::agent_files::OwnedKeys;
     use crate::engine::{store, Roots};
 
     /// Format version. `02` added the Muster binary to the watched paths and
-    /// `03` the inputs from `PATH`, `04` the digests, so older caches are
-    /// dropped once.
-    const MAGIC: &[u8; 8] = b"MSTRSC04";
+    /// `03` the inputs from `PATH`, `04` the digests and `05` those of the
+    /// files agents save, so older caches are dropped once.
+    const MAGIC: &[u8; 8] = b"MSTRSC05";
     const CACHE_FILE: &str = "converged-cache.bin";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,16 +118,6 @@ mod native {
         fn read(path: &Path) -> Option<Self> {
             use std::os::unix::fs::MetadataExt;
             match std::fs::symlink_metadata(path) {
-                // Its agent saves it all the time: `agent_files` checks the rest.
-                Ok(m) if crate::engine::agent_files::is_agent_file(path) => Some(Self {
-                    exists: true,
-                    dev: 0,
-                    ino: 0,
-                    mtime_sec: 0,
-                    mtime_nsec: 0,
-                    size: 0,
-                    mode: m.mode(),
-                }),
                 Ok(m) => Some(Self {
                     exists: true,
                     dev: m.dev(),
@@ -151,6 +147,11 @@ mod native {
 
         fn is_symlink(&self) -> bool {
             self.mode & 0o170_000 == 0o120_000
+        }
+
+        /// Whether both are a regular file with the same mode.
+        fn same_kind(&self, other: &Self) -> bool {
+            self.exists && self.mode & 0o170_000 == 0o100_000 && self.mode == other.mode
         }
     }
 
@@ -468,6 +469,7 @@ mod native {
         let plan_bytes = r.bytes()?;
         let plan_diags_bytes = r.bytes()?;
         let apply_diags_bytes = r.bytes()?;
+        let agent_files: Vec<OwnedKeys> = serde_json::from_slice(r.bytes()?).ok()?;
         let digests = r.digests()?;
         let count = if unchecked.is_some() {
             0
@@ -507,7 +509,11 @@ mod native {
                 return false;
             };
             if cur != entry.stamp {
-                return false;
+                // Saved by its agent: only Muster's keys in it have to hold.
+                return cur.same_kind(&entry.stamp)
+                    && agent_files
+                        .iter()
+                        .any(|file| file.is_for(&entry.path) && file.hold());
             }
             if let Some(sha256) = digests.get(entry.path.as_path()) {
                 return digest(&entry.path).is_some_and(|now| now[..] == **sha256);
@@ -611,6 +617,7 @@ mod native {
         apply_diagnostics: &[Diagnostic],
         target_paths: &[PathBuf],
         extra_watched: &[PathBuf],
+        agent_files: &[OwnedKeys],
         started: &Started,
     ) -> Result<(), MusterError> {
         let Some(exe) = std::env::current_exe()
@@ -717,6 +724,8 @@ mod native {
             .map_err(|e| MusterError::Operational(format!("serialize stat cache diags: {e}")))?;
         let apply_diags_bytes = serde_json::to_vec(apply_diagnostics)
             .map_err(|e| MusterError::Operational(format!("serialize stat cache diags: {e}")))?;
+        let agent_files_bytes = serde_json::to_vec(agent_files)
+            .map_err(|e| MusterError::Operational(format!("serialize stat cache keys: {e}")))?;
 
         let mut buf = Vec::with_capacity(
             plan_bytes.len() + plan_diags_bytes.len() + apply_diags_bytes.len() + paths.len() * 96,
@@ -732,6 +741,7 @@ mod native {
         put_bytes(&mut buf, &plan_bytes);
         put_bytes(&mut buf, &plan_diags_bytes);
         put_bytes(&mut buf, &apply_diags_bytes);
+        put_bytes(&mut buf, &agent_files_bytes);
         put_u32(&mut buf, started.known.len() as u32);
         for (path, (_, sha256)) in &started.known {
             let Some(path) = path.to_str() else {
@@ -818,7 +828,7 @@ mod native {
         let Some(plan_bytes) = r.bytes() else {
             return false;
         };
-        if r.bytes().is_none() || r.bytes().is_none() {
+        if r.bytes().is_none() || r.bytes().is_none() || r.bytes().is_none() {
             return false;
         }
         let (Some(digests), Some(count)) = (r.digests(), r.u32()) else {

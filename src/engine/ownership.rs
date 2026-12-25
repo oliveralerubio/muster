@@ -364,17 +364,18 @@ fn remove_json(map: &mut serde_json::Map<String, Value>, key: &[String]) -> bool
     removed
 }
 
-/// The values at `keys`, in order (`[]` where there is none). `None` for text
-/// that cannot be parsed and for other formats.
-pub fn values(format: FileFormat, text: &str, keys: &[Vec<String>]) -> Option<Value> {
+/// The values at `keys`, in order. `None` when one is missing, for text that
+/// cannot be parsed and for other formats.
+pub fn values(format: FileFormat, text: &str, keys: &[Vec<String>]) -> Option<Vec<Value>> {
     let root = match format {
         FileFormat::Json => serde_json::from_str::<Value>(text).ok()?,
         FileFormat::Toml => serde_json::to_value(text.parse::<toml::Table>().ok()?).ok()?,
         FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => return None,
     };
-    let at = |key: &Vec<String>| key.iter().try_fold(&root, |value, name| value.get(name));
-    let found = |key| Value::Array(at(key).cloned().into_iter().collect());
-    Some(Value::Array(keys.iter().map(found).collect()))
+    keys.iter()
+        .map(|key| key.iter().try_fold(&root, |value, name| value.get(name)))
+        .map(|value| value.cloned())
+        .collect()
 }
 
 /// True when nothing but empty structure is left (a file Muster created and
