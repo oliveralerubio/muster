@@ -18,7 +18,7 @@
 //! refused nothing at all is changed. Every overwritten or moved file is kept
 //! under `<state_dir>/doctor-backups/<time>/`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -2431,11 +2431,17 @@ fn check_keys(ctx: &Context, manifest: &Manifest) -> Check {
             );
             continue;
         }
-        for (at, reference) in references {
-            if let Err(e) = provider.resolve(&reference) {
+        let distinct: BTreeSet<_> = references.iter().map(|(_, r)| r.clone()).collect();
+        let distinct: Vec<_> = distinct.into_iter().collect();
+        let results: BTreeMap<_, _> = distinct
+            .iter()
+            .zip(provider.resolve_many(&distinct, false))
+            .collect();
+        for (at, reference) in &references {
+            if let Err(e) = &results[reference] {
                 diags.push(
                     Diagnostic::error(e.code(), format!("{}: {e}", reference.as_str()))
-                        .with_path(at)
+                        .with_path(at.clone())
                         .with_suggestion(hint(e.code())),
                 );
             }
@@ -2475,11 +2481,15 @@ fn key_suggestion(code: &str, provider: &str, binary: Option<&str>) -> String {
 /// or reporting external secret CLI output. Network validation is separate.
 fn check_ai_providers(ctx: &Context, manifest: &Manifest) -> Check {
     let merged = crate::engine::layer::global_merge(&ctx.config_dir, &ctx.state_dir, manifest);
-    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let keys = merged
+        .ai_providers
+        .values()
+        .filter_map(|p| p.key.as_deref());
+    let resolved = Providers::new(&ctx.config_dir, &ctx.state_dir).resolve_all(keys);
     let mut diagnostics = Vec::new();
     for (id, ai_provider) in &merged.ai_providers {
         if let Some(reference) = &ai_provider.key {
-            if secret_providers.resolve(reference).is_err() {
+            if resolved[reference].is_err() {
                 diagnostics.push(
                     Diagnostic::new(
                         Severity::Warning,
@@ -2492,7 +2502,6 @@ fn check_ai_providers(ctx: &Context, manifest: &Manifest) -> Check {
             }
         }
     }
-    drop(secret_providers);
     for (agent, id) in &merged.agents.ai_providers {
         if merged
             .agents

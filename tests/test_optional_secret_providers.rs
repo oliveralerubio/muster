@@ -311,3 +311,238 @@ fn doctor_reports_optional_provider_health_and_safe_remediation() {
         assert_no_persisted_values(&env.path());
     }
 }
+
+/// Script that holds every call after the first until `total` calls have
+/// started, so it only ends quickly when they run at the same time. It gives
+/// up after ten seconds and leaves `$log/gave-up`.
+fn wait_until_started(total: usize) -> String {
+    format!(
+        r#"tries=0
+started() {{ n=0; while read -r _; do n=$((n+1)); done < "$log/calls"; echo $n; }}
+while [ "$(started)" -gt 1 ] && [ "$(started)" -lt {total} ] && [ $tries -lt 200 ]; do
+  sleep 0.05; tries=$((tries+1))
+done
+[ $tries -lt 200 ] || echo alone >> "$log/gave-up"
+printf '%s' "$TEST_PROVIDER_VALUE""#
+    )
+}
+
+/// Add `count` MCP servers that each need `reference(i)`, and a fake `binary`
+/// that logs every call, and how many copies were running as it started,
+/// before it runs `script`. In the script, `running` prints how many run now.
+fn servers_with_recorded_cli(
+    env: &MusterEnv,
+    binary: &str,
+    count: usize,
+    reference: impl Fn(usize) -> String,
+    script: &str,
+) {
+    let manifest = env.config_dir().join("muster.toml");
+    let mut text = std::fs::read_to_string(&manifest).unwrap();
+    for i in 0..count {
+        text.push_str(&format!(
+            "\n[mcp.server-{i:02}]\ncommand = \"tools\"\nenv = {{ API_KEY = \"{}\" }}\n",
+            reference(i)
+        ));
+    }
+    std::fs::write(manifest, text).unwrap();
+    for tool in ["rm", "sleep"] {
+        env.link_system_exe(tool);
+    }
+    let log = env.path().join("cli-log");
+    std::fs::create_dir_all(log.join("running")).unwrap();
+    env.fake_exe(
+        binary,
+        &format!(
+            r#"log='{}'
+running() {{ set -- "$log"/running/*; echo $#; }}
+: > "$log/running/$$"
+running >> "$log/overlap"
+echo call >> "$log/calls"
+{script}
+code=$?
+rm "$log/running/$$"
+exit $code"#,
+            log.display()
+        ),
+    );
+}
+
+/// How many copies ran at once as each call started, in starting order.
+fn overlaps(env: &MusterEnv) -> Vec<usize> {
+    std::fs::read_to_string(env.path().join("cli-log/overlap"))
+        .unwrap_or_default()
+        .lines()
+        .map(|n| n.trim().parse().unwrap())
+        .collect()
+}
+
+fn warnings(envelope: &Envelope) -> Vec<String> {
+    let diagnostics = envelope.diagnostics().as_array().unwrap().clone();
+    diagnostics
+        .iter()
+        .filter(|d| {
+            d["code"] == "secret_not_found" || d["code"].as_str().unwrap().starts_with("provider_")
+        })
+        .map(|d| {
+            format!(
+                "{} {}",
+                d["code"].as_str().unwrap(),
+                d["message"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn vendor_clis_resolve_together_after_the_first_call_and_within_a_bound() {
+    let env = machine();
+    // Eight calls at once: numbers 2 to 9 leave together.
+    servers_with_recorded_cli(
+        &env,
+        "op",
+        25,
+        |i| format!("op://vault/item-{i}/field"),
+        &wait_until_started(9),
+    );
+    let (out, envelope) = run(&env, &["--format", "json", "plan"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(warnings(&envelope), Vec::<String>::new());
+    assert_private(&out);
+
+    let overlaps = overlaps(&env);
+    assert_eq!(overlaps.len(), 25, "one call per reference");
+    assert!(
+        !env.path().join("cli-log/gave-up").exists(),
+        "calls ran one at a time: {overlaps:?}"
+    );
+    assert_eq!(overlaps[0], 1);
+    assert_eq!(overlaps.iter().max(), Some(&8), "{overlaps:?}");
+}
+
+#[test]
+fn a_vendor_cli_that_is_not_signed_in_is_never_asked_twice_at_once() {
+    let env = machine();
+    servers_with_recorded_cli(
+        &env,
+        "op",
+        10,
+        |i| format!("op://vault/item-{i}/field"),
+        "sleep 0.05; printf 'not signed in: %s' \"$TEST_PROVIDER_VALUE\" >&2; false",
+    );
+    let (out, envelope) = run(&env, &["--format", "json", "plan"]);
+    let warnings = warnings(&envelope);
+    assert_eq!(warnings.len(), 10);
+    for (i, warning) in warnings.iter().enumerate() {
+        assert!(
+            warning.starts_with(&format!("provider_unauthorized MCP server `server-{i:02}`")),
+            "{warning}"
+        );
+    }
+    assert_private(&out);
+    assert_eq!(overlaps(&env), vec![1; 10]);
+}
+
+#[test]
+fn failures_caused_by_running_together_are_asked_again_alone() {
+    let env = machine();
+    // Two items do not exist; every other call fails while another one runs.
+    servers_with_recorded_cli(
+        &env,
+        "op",
+        20,
+        |i| format!("op://vault/item-{i}/field"),
+        r#"sleep 0.2
+case "$3" in
+  */item-4/*|*/item-15/*) echo 'item not found' >&2; false ;;
+  *) if [ "$(running)" -gt 1 ]; then echo 'too many requests' >&2; false
+     else printf '%s' "$TEST_PROVIDER_VALUE"; fi ;;
+esac"#,
+    );
+    let (out, envelope) = run(&env, &["--format", "json", "plan"]);
+    let warnings = warnings(&envelope);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].starts_with("secret_not_found MCP server `server-04`"));
+    assert!(warnings[1].starts_with("secret_not_found MCP server `server-15`"));
+    assert_private(&out);
+    let calls = overlaps(&env).len();
+    assert!((20..=28).contains(&calls), "{calls} calls");
+}
+
+#[test]
+fn infisical_runs_one_copy_at_a_time_and_a_shared_reference_is_asked_once() {
+    let env = machine();
+    servers_with_recorded_cli(
+        &env,
+        "infisical",
+        8,
+        |i| format!("infisical://project-id/env-{}/API_KEY", i / 2),
+        "sleep 0.05; printf '%s' \"$TEST_PROVIDER_JSON\"",
+    );
+    let (out, envelope) = run(&env, &["--format", "json", "plan"]);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(warnings(&envelope), Vec::<String>::new());
+    assert_eq!(overlaps(&env), vec![1; 4]);
+}
+
+/// `secret run` with `count` references; the child prints `ran`.
+fn secret_run(env: &MusterEnv, count: usize) -> (Output, Envelope) {
+    let bindings: Vec<String> = (0..count)
+        .map(|i| format!("KEY_{i:02}=op://vault/item-{i:02}/field"))
+        .collect();
+    let mut args = vec!["--format", "json", "--yes", "secret", "run"];
+    for binding in &bindings {
+        args.extend(["--env", binding.as_str()]);
+    }
+    args.extend(["--", "sh", "-c", "echo ran"]);
+    env.link_system_exe("sh");
+    run(env, &args)
+}
+
+fn audited_runs(env: &MusterEnv) -> Vec<String> {
+    muster::audit::events(&env.path().join(".local/state/muster"))
+        .unwrap()
+        .into_iter()
+        .filter(|event| event["action"] == "secret.run")
+        .map(|event| event["subject"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn secret_run_fetches_together_audits_in_order_and_stops_at_the_first_failure() {
+    let item = |i: usize| format!("op://vault/item-{i:02}/field");
+    let env = machine();
+    servers_with_recorded_cli(&env, "op", 0, item, &wait_until_started(9));
+    let (out, envelope) = secret_run(&env, 10);
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(envelope.result()["stdout"], "ran\n");
+    assert_private(&out);
+    assert_eq!(audited_runs(&env), (0..10).map(item).collect::<Vec<_>>());
+    let seen = overlaps(&env);
+    assert_eq!((seen.len(), seen[0]), (10, 1));
+    assert_eq!(seen.iter().max(), Some(&8), "{seen:?}");
+    assert!(!env.path().join("cli-log/gave-up").exists());
+
+    // The fourth item is missing: the three before it are on record, and the
+    // command never starts.
+    let env = machine();
+    servers_with_recorded_cli(
+        &env,
+        "op",
+        0,
+        item,
+        "case \"$3\" in */item-03/*) echo 'item not found' >&2; false ;; *) echo value ;; esac",
+    );
+    let (out, envelope) = secret_run(&env, 10);
+    assert_eq!(out.status.code(), Some(1), "{}", envelope.raw);
+    assert_eq!(envelope.diagnostics()[0]["code"], "secret_not_found");
+    assert_eq!(audited_runs(&env), (0..3).map(item).collect::<Vec<_>>());
+
+    // Not signed in: one call, one prompt.
+    let env = machine();
+    servers_with_recorded_cli(&env, "op", 0, item, "echo 'not signed in' >&2; false");
+    let (out, _) = secret_run(&env, 10);
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(overlaps(&env), [1]);
+    assert!(audited_runs(&env).is_empty());
+}

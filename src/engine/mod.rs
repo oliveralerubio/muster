@@ -472,28 +472,18 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
-    let mut secrets = resolve_secrets(ctx, &merged.mcp);
-    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let mut ai_keys = Vec::new();
     for (id, ai_provider) in &merged.ai_providers {
         let needs_key = merged.agents.ai_providers.iter().any(|(agent, selected)| {
             selected == id
                 && !adapters::find(agent)
                     .is_some_and(|adapter| adapter.uses_runtime_key_helper(ai_provider))
         });
-        if !needs_key {
-            continue;
-        }
-        if let Some(reference) = &ai_provider.key {
-            if !secrets.contains_key(reference) {
-                // The adapter reports an unresolved reference without exposing
-                // provider CLI output (which may include sensitive values).
-                if let Ok(value) = secret_providers.resolve(reference) {
-                    secrets.insert(reference.clone(), value);
-                }
-            }
+        if needs_key {
+            ai_keys.extend(ai_provider.key.as_deref());
         }
     }
-    drop(secret_providers);
+    let mut secrets = resolve_secrets(ctx, &merged.mcp, &ai_keys);
     // Grants come only from the config repo's manifest: a project's own
     // `.muster/muster.toml` cannot grant itself secrets.
     let project = match &options.target {
@@ -2784,41 +2774,50 @@ fn redact(text: &str, secrets: &BTreeMap<String, SecretValue>) -> String {
 
 /// Resolve secrets written by adapters. Runtime stdio bindings are resolved by
 /// the wrapper after it checks the agent's policy at server launch.
+/// An AI provider key that fails gets no diagnostic here: the adapter reports
+/// the unresolved reference.
 fn resolve_secrets(
     ctx: &mut Context,
     mcp: &BTreeMap<String, McpServer>,
+    ai_keys: &[&str],
 ) -> BTreeMap<String, SecretValue> {
-    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
-    let mut resolved = BTreeMap::new();
-    let mut failed = BTreeSet::new();
+    let mut uses = Vec::new();
     for (name, server) in mcp {
         if server.uses_runtime_secrets() {
             continue;
         }
         for (key, value) in server.env.iter().chain(&server.headers) {
             for reference in adapters::secret_references(value) {
-                if resolved.contains_key(&reference) || failed.contains(&reference) {
-                    continue;
-                }
-                match secret_providers.resolve(&reference) {
-                    Ok(secret) => {
-                        resolved.insert(reference, secret);
-                    }
-                    Err(err) => {
-                        failed.insert(reference);
-                        ctx.diag(
-                            Diagnostic::new(
-                                Severity::Warning,
-                                err.code(),
-                                format!("MCP server `{name}` key `{key}`: {err}"),
-                            )
-                            .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
-                        );
-                    }
-                }
+                uses.push((name, key, reference));
             }
         }
     }
+    let references = uses.iter().map(|(_, _, reference)| reference.as_str());
+    let mut results = Providers::new(&ctx.config_dir, &ctx.state_dir)
+        .resolve_all(references.chain(ai_keys.iter().copied()));
+    let mut resolved = BTreeMap::new();
+    // A reference is reported once, where the manifest first uses it.
+    for (name, key, reference) in uses {
+        match results.remove(&reference) {
+            Some(Ok(secret)) => {
+                resolved.insert(reference, secret);
+            }
+            Some(Err(err)) => ctx.diag(
+                Diagnostic::new(
+                    Severity::Warning,
+                    err.code(),
+                    format!("MCP server `{name}` key `{key}`: {err}"),
+                )
+                .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
+            ),
+            None => {}
+        }
+    }
+    resolved.extend(
+        results
+            .into_iter()
+            .filter_map(|(reference, result)| Some((reference, result.ok()?))),
+    );
     resolved
 }
 
