@@ -3,7 +3,8 @@
 //! `tests/*.rs` file here with a `#[path]` module line (`autotests` is off in
 //! `Cargo.toml`); `every_test_file_runs` fails until you do.
 //! `test_effective_engine` stays its own binary because it changes `HOME` for
-//! the whole process.
+//! the whole process, and `test_usage_allocations` because it also replaces the
+//! global allocator.
 
 #[path = "../fake_oauth/mod.rs"]
 mod fake_oauth;
@@ -58,6 +59,8 @@ mod test_enroll_revoke;
 mod test_experimental_adapters;
 #[path = "../test_fleet_state.rs"]
 mod test_fleet_state;
+#[path = "../test_generation_sharing.rs"]
+mod test_generation_sharing;
 #[path = "../test_git_main_branch.rs"]
 mod test_git_main_branch;
 #[path = "../test_git_pending_operation.rs"]
@@ -108,6 +111,10 @@ mod test_providers;
 mod test_remote_mcp;
 #[path = "../test_review_fixes.rs"]
 mod test_review_fixes;
+#[path = "../test_secret_lease_model.rs"]
+mod test_secret_lease_model;
+#[path = "../test_secret_leases.rs"]
+mod test_secret_leases;
 #[path = "../test_secrets.rs"]
 mod test_secrets;
 #[path = "../test_security_properties.rs"]
