@@ -1177,6 +1177,144 @@ pub fn file_at(dir: &Path, commit: &str, path: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// [`file_at`] for many commits with one git process: a `git cat-file --batch`
+/// that is asked for one file at a time, so neither side ever waits on a full
+/// pipe. It answers exactly what [`file_at`] answers. Anything other than a
+/// complete file or git's own `missing` line (git died, a cut-off reply, a
+/// directory) ends the batch, and that file and the later ones are read with
+/// [`file_at`]: a broken batch never makes a file look absent.
+pub(crate) struct FileReader<'a> {
+    dir: &'a Path,
+    #[cfg(feature = "native")]
+    batch: Batch,
+}
+
+#[cfg(feature = "native")]
+enum Batch {
+    NotStarted,
+    Running(BatchProcess),
+    Failed,
+}
+
+impl<'a> FileReader<'a> {
+    pub(crate) fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            #[cfg(feature = "native")]
+            batch: Batch::NotStarted,
+        }
+    }
+
+    /// `path` as of `commit`, if it existed.
+    #[cfg(feature = "native")]
+    pub(crate) fn file_at(&mut self, commit: &str, path: &str) -> Option<String> {
+        let request = format!("{commit}:{path}");
+        // Requests are lines, and git drops a carriage return before the end.
+        if request.contains(['\n', '\r', '\0']) {
+            return file_at(self.dir, commit, path);
+        }
+        if matches!(self.batch, Batch::NotStarted) {
+            self.batch = BatchProcess::start(self.dir).map_or(Batch::Failed, Batch::Running);
+        }
+        if let Batch::Running(process) = &mut self.batch {
+            match process.read(&request) {
+                Ok(file) => return file.map(|b| String::from_utf8_lossy(&b).into_owned()),
+                Err(_) => self.batch = Batch::Failed,
+            }
+        }
+        file_at(self.dir, commit, path)
+    }
+
+    /// The in-memory git starts no processes, so there is nothing to batch.
+    #[cfg(not(feature = "native"))]
+    pub(crate) fn file_at(&mut self, commit: &str, path: &str) -> Option<String> {
+        file_at(self.dir, commit, path)
+    }
+}
+
+#[cfg(feature = "native")]
+struct BatchProcess {
+    child: std::process::Child,
+    /// `None` only while dropping.
+    pipes: Option<(
+        std::process::ChildStdin,
+        std::io::BufReader<std::process::ChildStdout>,
+    )>,
+}
+
+#[cfg(feature = "native")]
+impl BatchProcess {
+    fn start(dir: &Path) -> Option<Self> {
+        use std::process::Stdio;
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let pipes = child.stdin.take().zip(child.stdout.take());
+        Some(Self {
+            child,
+            pipes: pipes.map(|(stdin, stdout)| (stdin, std::io::BufReader::new(stdout))),
+        })
+    }
+
+    /// The file `request` names, `None` when git says it is missing, an error
+    /// for any other reply.
+    fn read(&mut self, request: &str) -> std::io::Result<Option<Vec<u8>>> {
+        use std::io::Write;
+        let (stdin, stdout) = self.pipes.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        stdin.write_all(format!("{request}\n").as_bytes())?;
+        stdin.flush()?;
+        read_batch_reply(stdout, request)
+    }
+}
+
+#[cfg(feature = "native")]
+impl Drop for BatchProcess {
+    /// Closing both pipes ends git; waiting leaves no zombie.
+    fn drop(&mut self) {
+        self.pipes = None;
+        let _ = self.child.wait();
+    }
+}
+
+/// One `git cat-file --batch` reply: `<oid> blob <size>`, the bytes and a
+/// newline, or `<request> missing`.
+#[cfg(feature = "native")]
+fn read_batch_reply(
+    out: &mut impl std::io::BufRead,
+    request: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+    let mut header = Vec::new();
+    out.read_until(b'\n', &mut header)?;
+    let header = std::str::from_utf8(&header)
+        .ok()
+        .and_then(|h| h.strip_suffix('\n'))
+        .ok_or_else(invalid)?;
+    if header.strip_suffix(" missing") == Some(request) {
+        return Ok(None);
+    }
+    let size: u64 = match header.split(' ').collect::<Vec<_>>()[..] {
+        [_, "blob", size] => size.parse().map_err(|_| invalid())?,
+        _ => return Err(invalid()),
+    };
+    // Grows with what arrives: a damaged object can claim any size.
+    let mut bytes = Vec::new();
+    out.take(size).read_to_end(&mut bytes)?;
+    let mut end = [0];
+    out.read_exact(&mut end)?;
+    if bytes.len() as u64 != size || end != *b"\n" {
+        return Err(invalid());
+    }
+    Ok(Some(bytes))
+}
+
 /// Every commit touching `path`, oldest first.
 pub fn commits_touching_oldest_first(dir: &Path, path: &str) -> Result<Vec<String>, MusterError> {
     let out = run(dir, &["log", "--reverse", "--format=%H", "--", path])?;
@@ -1210,10 +1348,12 @@ pub fn commits_touching(dir: &Path, path: &str, limit: usize) -> Vec<String> {
 /// The commit whose `fleet.state.json` has payload hash `payload_hash`
 /// (newest first among the last 100 commits touching it).
 pub fn commit_with_state(dir: &Path, payload_hash: &str) -> Option<String> {
+    let mut files = FileReader::new(dir);
     commits_touching(dir, crate::fleet_state::STATE_FILE, 100)
         .into_iter()
         .find(|commit| {
-            file_at(dir, commit, crate::fleet_state::STATE_FILE)
+            files
+                .file_at(commit, crate::fleet_state::STATE_FILE)
                 .and_then(|text| serde_json::from_str::<crate::fleet_state::FleetState>(&text).ok())
                 .and_then(|state| state.payload_hash().ok())
                 .as_deref()
@@ -1428,5 +1568,122 @@ mod fast_git_tests {
 
         std::fs::write(&cfg, "[include]\n\tpath = extra.cfg\n").unwrap();
         assert_eq!(fast_has_remote_origin(dir.path()), None);
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod file_reader_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = run(dir, args).unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn commit_all(dir: &Path) -> String {
+        git(dir, &["add", "-A"]);
+        let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(dir, &[&id[..], &["commit", "-qm", "c"]].concat());
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Every kind of path gives what `git show` gives, whatever was read
+    /// before it, and the reader still answers afterwards.
+    #[test]
+    fn answers_exactly_what_file_at_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("plain"), "one\n\ntwo missing\n").unwrap();
+        std::fs::write(dir.join("empty"), "").unwrap();
+        std::fs::write(dir.join("no newline"), "x").unwrap();
+        std::fs::write(dir.join("binary"), [0, 255, 10, 13, 0]).unwrap();
+        std::fs::write(dir.join("big"), "0123456789abcde\n".repeat(200_000)).unwrap();
+        std::fs::write(dir.join("a\nb"), "newline in the name").unwrap();
+        std::fs::write(dir.join("cr\r"), "carriage return").unwrap();
+        std::fs::write(dir.join("ñ blob 3"), "looks like a header").unwrap();
+        std::os::unix::fs::symlink("plain", dir.join("link")).unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("folder/file"), "inside").unwrap();
+        let commit = commit_all(dir);
+        let absent = "0".repeat(40);
+        let paths = [
+            "plain",
+            "empty",
+            "no newline",
+            "binary",
+            "big",
+            "a\nb",
+            "cr\r",
+            "ñ blob 3",
+            "link",
+            "folder/file",
+            "gone",
+            "gone missing",
+            "folder",
+        ];
+        let mut shared = FileReader::new(dir);
+        for path in paths.iter().chain(&paths) {
+            for commit in [&commit, &absent] {
+                let expected = file_at(dir, commit, path);
+                assert_eq!(shared.file_at(commit, path), expected, "{path:?}");
+                assert_eq!(FileReader::new(dir).file_at(commit, path), expected);
+            }
+        }
+        assert_eq!(shared.file_at(&commit, "link").as_deref(), Some("plain"));
+        assert_eq!(shared.file_at(&commit, "gone"), None);
+    }
+
+    /// A damaged object reads as `git show` reads it, and the files after it
+    /// are still found.
+    #[test]
+    fn a_damaged_object_does_not_hide_the_files_after_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("a"), "damaged ".repeat(50)).unwrap();
+        std::fs::write(dir.join("b"), "intact").unwrap();
+        let commit = commit_all(dir);
+        let id = git(dir, &["rev-parse", &format!("{commit}:a")]);
+        let object = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        let whole = std::fs::read(&object).unwrap();
+        std::fs::set_permissions(&object, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut flipped = whole.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        for bytes in [&whole[..0], &whole[..whole.len() - 6], &flipped, b"junk"] {
+            std::fs::write(&object, bytes).unwrap();
+            let mut files = FileReader::new(dir);
+            assert_eq!(files.file_at(&commit, "b").as_deref(), Some("intact"));
+            assert_eq!(files.file_at(&commit, "a"), file_at(dir, &commit, "a"));
+            assert_eq!(files.file_at(&commit, "b").as_deref(), Some("intact"));
+        }
+    }
+
+    /// Only a whole file or git's own `missing` line is an answer.
+    #[test]
+    fn a_reply_cut_at_any_byte_is_an_error() {
+        let read = |bytes: &[u8]| read_batch_reply(&mut &bytes[..], "c:p").map_err(|e| e.kind());
+        let whole = b"0123 blob 5\nab\ncd\n";
+        assert_eq!(read(whole), Ok(Some(b"ab\ncd".to_vec())));
+        let missing = b"c:p missing\n";
+        assert_eq!(read(missing), Ok(None));
+        for reply in [&whole[..], missing] {
+            for cut in 0..reply.len() {
+                assert!(read(&reply[..cut]).is_err(), "cut at {cut}");
+            }
+        }
+        for other in [
+            "c:other missing\n",
+            "c:p ambiguous\n",
+            "0123 submodule\n",
+            "0123 tree 0\n\n",
+            "0123 blob -1\n\n",
+            "0123 blob 18446744073709551615\nab\n",
+            "0123 blob 1\nabc\n",
+        ] {
+            assert!(read(other.as_bytes()).is_err(), "{other:?}");
+        }
     }
 }

@@ -990,8 +990,9 @@ pub(crate) fn history_chain(
     head_manifest: &Manifest,
 ) -> Result<BTreeMap<u64, (FleetState, Manifest)>, MusterError> {
     let mut candidates: BTreeMap<String, (FleetState, Manifest)> = BTreeMap::new();
+    let mut files = crate::git::FileReader::new(config_dir);
     for commit in crate::git::commits_touching_oldest_first(config_dir, STATE_FILE)? {
-        let Some(text) = crate::git::file_at(config_dir, &commit, STATE_FILE) else {
+        let Some(text) = files.file_at(&commit, STATE_FILE) else {
             continue;
         };
         let Ok(mut past) = serde_json::from_str::<FleetState>(&text) else {
@@ -1014,9 +1015,7 @@ pub(crate) fn history_chain(
             }
             continue;
         }
-        let Some(manifest_text) =
-            crate::git::file_at(config_dir, &commit, crate::manifest::FILE_NAME)
-        else {
+        let Some(manifest_text) = files.file_at(&commit, crate::manifest::FILE_NAME) else {
             continue;
         };
         let Ok(past_manifest) = Manifest::parse(&manifest_text, crate::manifest::FILE_NAME) else {
