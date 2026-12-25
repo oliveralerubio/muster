@@ -113,6 +113,9 @@ struct Approval {
     detail: String,
 }
 
+/// What came of asking a provider for each reference, without the values.
+pub(crate) type Asked = BTreeMap<String, Result<(), MusterError>>;
+
 /// The planned change set. Not `Debug`: entries hold resolved secrets.
 pub struct Plan {
     target: Target,
@@ -129,6 +132,8 @@ pub struct Plan {
     approved: Approved,
     base: Option<(u64, State)>,
     secrets: BTreeMap<String, SecretValue>,
+    /// Every reference this plan asked its provider for, without the value.
+    asked: Asked,
     layers: Vec<layer::Layer>,
     /// Codex hooks to mark trusted once applied.
     codex_hooks: Option<adapters::codex_trust::HookTrust>,
@@ -146,6 +151,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn asked(&self) -> &Asked {
+        &self.asked
+    }
+
     /// Whether applying this plan needs the user's approval (new or changed
     /// hooks, MCP servers, permissions, providers or managed files).
     pub fn needs_approval(&self) -> bool {
@@ -483,7 +492,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             ai_keys.extend(ai_provider.key.as_deref());
         }
     }
-    let mut secrets = resolve_secrets(ctx, &merged.mcp, &ai_keys);
+    let (mut secrets, asked) = resolve_secrets(ctx, &merged.mcp, &ai_keys);
     // Grants come only from the config repo's manifest: a project's own
     // `.muster/muster.toml` cannot grant itself secrets.
     let project = match &options.target {
@@ -1093,6 +1102,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         approved,
         base,
         secrets,
+        asked,
         layers,
         codex_hooks,
         cacheable_inputs,
@@ -2780,7 +2790,7 @@ fn resolve_secrets(
     ctx: &mut Context,
     mcp: &BTreeMap<String, McpServer>,
     ai_keys: &[&str],
-) -> BTreeMap<String, SecretValue> {
+) -> (BTreeMap<String, SecretValue>, Asked) {
     let mut uses = Vec::new();
     for (name, server) in mcp {
         if server.uses_runtime_secrets() {
@@ -2793,32 +2803,33 @@ fn resolve_secrets(
         }
     }
     let references = uses.iter().map(|(_, _, reference)| reference.as_str());
-    let mut results = Providers::new(&ctx.config_dir, &ctx.state_dir)
+    let results = Providers::new(&ctx.config_dir, &ctx.state_dir)
         .resolve_all(references.chain(ai_keys.iter().copied()));
     let mut resolved = BTreeMap::new();
-    // A reference is reported once, where the manifest first uses it.
-    for (name, key, reference) in uses {
-        match results.remove(&reference) {
-            Some(Ok(secret)) => {
-                resolved.insert(reference, secret);
+    let mut asked = Asked::new();
+    for (reference, result) in results {
+        let outcome = result.map(|secret| {
+            resolved.insert(reference.clone(), secret);
+        });
+        asked.insert(reference, outcome);
+    }
+    // A failed reference is reported once, where the manifest first uses it.
+    let mut reported = BTreeSet::new();
+    for (name, key, reference) in &uses {
+        if let Some(Err(err)) = asked.get(reference) {
+            if reported.insert(reference) {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        err.code(),
+                        format!("MCP server `{name}` key `{key}`: {err}"),
+                    )
+                    .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
+                );
             }
-            Some(Err(err)) => ctx.diag(
-                Diagnostic::new(
-                    Severity::Warning,
-                    err.code(),
-                    format!("MCP server `{name}` key `{key}`: {err}"),
-                )
-                .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
-            ),
-            None => {}
         }
     }
-    resolved.extend(
-        results
-            .into_iter()
-            .filter_map(|(reference, result)| Some((reference, result.ok()?))),
-    );
-    resolved
+    (resolved, asked)
 }
 
 /// Whether `skip_instructions` turns instructions off for this agent here.

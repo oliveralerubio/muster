@@ -330,6 +330,7 @@ printf '%s' "$TEST_PROVIDER_VALUE""#
 /// Add `count` MCP servers that each need `reference(i)`, and a fake `binary`
 /// that logs every call, and how many copies were running as it started,
 /// before it runs `script`. In the script, `running` prints how many run now.
+/// It is too old for `op inject`, so nothing is answered in one batch.
 fn servers_with_recorded_cli(
     env: &MusterEnv,
     binary: &str,
@@ -354,7 +355,8 @@ fn servers_with_recorded_cli(
     env.fake_exe(
         binary,
         &format!(
-            r#"log='{}'
+            r#"[ "$1" != inject ] || {{ echo 'unknown command "inject" for "op"' >&2; exit 1; }}
+log='{}'
 running() {{ set -- "$log"/running/*; echo $#; }}
 : > "$log/running/$$"
 running >> "$log/overlap"
@@ -545,4 +547,305 @@ fn secret_run_fetches_together_audits_in_order_and_stops_at_the_first_failure() 
     assert_eq!(out.status.code(), Some(5));
     assert_eq!(overlaps(&env), [1]);
     assert!(audited_runs(&env).is_empty());
+}
+
+/// A fake `op` that logs its arguments and answers `read` and `inject` the way
+/// 1Password documents them: `inject` replaces each `{{ reference }}` of the
+/// template on standard input with the exact value, looks at no value again,
+/// and fails without output when one reference does. `values` sets `$v` for
+/// `$ref` (and `$mode`, `read` or `inject`), or returns 1.
+fn fake_op(env: &MusterEnv, values: &str) {
+    env.fake_exe(
+        "op",
+        &format!(
+            r#"echo "$*" >> '{}'
+[ "$1" != --version ] || {{ echo 2.43.0; exit 0; }}
+mode=$1
+value() {{ {values}
+}}
+fail() {{ echo "[ERROR] item $ref not found: $TEST_PROVIDER_VALUE" >&2; exit 1; }}
+if [ "$1" = read ]; then ref=$3; value || fail; printf '%s' "$v"; exit 0; fi
+[ "$*" = inject ] || {{ echo 'unknown command' >&2; exit 1; }}
+IFS= read -r template
+out=
+while :; do
+  case "$template" in *'{{{{ '*) ;; *) break ;; esac
+  out="$out${{template%%'{{{{ '*}}"
+  template="${{template#*'{{{{ '}}"
+  ref="${{template%%' }}}}'*}}"
+  template="${{template#*' }}}}'}}"
+  value || fail
+  out="$out$v"
+done
+printf '%s\n' "$out$template""#,
+            env.path().join("cli-args").display()
+        ),
+    );
+}
+
+fn cli_calls(env: &MusterEnv) -> Vec<String> {
+    std::fs::read_to_string(env.path().join("cli-args"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `secret run` whose child prints `same` when `KEY_nn` is `expected[nn]`.
+fn child_sees(env: &MusterEnv, references: &[&str], expected: &[&str]) -> (Output, Envelope) {
+    env.link_system_exe("sh");
+    let bindings: Vec<_> = references
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("KEY_{i:02}={r}"))
+        .collect();
+    let test: Vec<_> = (0..references.len())
+        .map(|i| format!("[ \"$KEY_{i:02}\" = \"$WANT_{i:02}\" ]"))
+        .collect();
+    let script = format!("{} && echo same", test.join(" && "));
+    let mut args = vec!["--format", "json", "--yes", "secret", "run"];
+    for binding in &bindings {
+        args.extend(["--env", binding.as_str()]);
+    }
+    args.extend(["--", "sh", "-c", &script]);
+    let mut cmd = env.run_isolated(&args);
+    cmd.env("TEST_PROVIDER_VALUE", VALUE);
+    for (i, value) in expected.iter().enumerate() {
+        cmd.env(format!("WANT_{i:02}"), value);
+    }
+    support::json(cmd)
+}
+
+#[test]
+fn op_answers_many_references_in_one_call_with_the_exact_bytes() {
+    let env = machine();
+    fake_op(
+        &env,
+        r#"case "$ref" in
+  */item-01/*) v="$WANT_01" ;; */item-02/*) v="$WANT_02" ;; */item-03/*) v="$WANT_03" ;;
+  */item-04/*) v="$WANT_04" ;; */"item 05"/*) v="$WANT_05" ;; *) v=first ;;
+esac"#,
+    );
+    let (out, envelope) = child_sees(
+        &env,
+        &[
+            "op://vault/item-00/field",
+            "op://vault/item-01/field",
+            "op://vault/item-02/field",
+            "op://vault/item-03/field",
+            "op://vault/item-04/field",
+            "op://vault/item 05/field",
+        ],
+        &[
+            "first",
+            // Another item's tag comes back as text and is never resolved.
+            "a {{ op://vault/item-02/field }} op://vault/item-03/field }} {{",
+            "line one\nline two\n\nend",
+            "0123456789abcdef0123456789abcdef}}{{ \"$HOME\" ${PATH} \\",
+            " spaces and \u{e9}\u{1f511} ",
+            "last",
+        ],
+    );
+    assert!(out.status.success(), "{}", envelope.raw);
+    assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
+    assert_eq!(
+        cli_calls(&env),
+        ["read --no-newline op://vault/item-00/field", "inject"]
+    );
+}
+
+#[test]
+fn a_batch_that_fails_or_is_not_certain_is_asked_again_one_by_one() {
+    let references = |range: std::ops::Range<usize>| {
+        range
+            .map(|i| format!("op://vault/item-{i:02}/field"))
+            .collect::<Vec<_>>()
+    };
+    let refs = references(0..12);
+    let refs: Vec<_> = refs.iter().map(String::as_str).collect();
+    let reads = |calls: &[String]| {
+        let mut reads: Vec<_> = calls
+            .iter()
+            .filter_map(|c| c.strip_prefix("read --no-newline "))
+            .map(str::to_owned)
+            .collect();
+        reads.sort();
+        reads
+    };
+
+    // One item is missing: the whole call fails and only that one is reported.
+    let env = machine();
+    servers_with_recorded_cli(&env, "op", 12, |i| refs[i].to_owned(), "");
+    fake_op(
+        &env,
+        "case \"$ref\" in */item-07/*) return 1 ;; *) v=$TEST_PROVIDER_VALUE ;; esac",
+    );
+    let (out, envelope) = run(&env, &["--format", "json", "plan"]);
+    let found = warnings(&envelope);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("secret_not_found MCP server `server-07`"));
+    assert_private(&out);
+    let calls = cli_calls(&env);
+    assert_eq!(calls.iter().filter(|c| *c == "inject").count(), 1);
+    assert_eq!(reads(&calls), references(0..12));
+
+    // A tag left as it was and an empty value: exit code 0, but not certain.
+    let env = machine();
+    fake_op(
+        &env,
+        r#"case "$mode $ref" in
+  "inject "*/item-03/*) v="{{ $ref }}" ;; "inject "*/item-04/*) v= ;; *) v=good ;;
+esac"#,
+    );
+    let (_, envelope) = child_sees(&env, &refs, &["good"; 12]);
+    assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
+    let alone: Vec<_> = [0, 3, 4].iter().map(|i| refs[*i].to_owned()).collect();
+    assert_eq!(reads(&cli_calls(&env)), alone);
+
+    // Output that lost a mark is thrown away as a whole.
+    let env = machine();
+    env.fake_exe(
+        "op",
+        &format!(
+            "echo \"$*\" >> '{}'\nif [ \"$1\" = read ]; then printf good; else read -r t; echo \"${{t%%\\{{*}}bad\"; fi",
+            env.path().join("cli-args").display()
+        ),
+    );
+    let (_, envelope) = child_sees(&env, &refs, &["good"; 12]);
+    assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
+    assert_eq!(reads(&cli_calls(&env)), references(0..12));
+}
+
+#[test]
+fn op_is_asked_alone_first_and_for_references_a_template_would_change() {
+    // Not signed in: every reference is asked on its own, none in a batch.
+    let env = machine();
+    servers_with_recorded_cli(&env, "op", 5, |i| format!("op://vault/item-{i}/field"), "");
+    env.fake_exe(
+        "op",
+        &format!(
+            "echo \"$*\" >> '{}'\necho 'not signed in' >&2\nexit 1",
+            env.path().join("cli-args").display()
+        ),
+    );
+    let (_, envelope) = run(&env, &["--format", "json", "plan"]);
+    assert_eq!(warnings(&envelope).len(), 5);
+    let calls = cli_calls(&env);
+    assert_eq!(calls.len(), 5);
+    assert!(calls.iter().all(|c| c.starts_with("read ")), "{calls:?}");
+
+    // Variables, quotes, braces and one-time codes never enter a template.
+    let env = machine();
+    fake_op(&env, "v=plain");
+    let references = [
+        "op://vault/item/first",
+        "op://$HOME/item/field",
+        "op://vault/it\"em/field",
+        "op://vault/item/code?attribute=otp",
+        "op://vault/it}}em/field",
+        "op://vault/item /field",
+    ];
+    let (_, envelope) = child_sees(&env, &references, &["plain"; 6]);
+    assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
+    let calls = cli_calls(&env);
+    assert_eq!(calls.len(), 6);
+    assert!(calls.iter().all(|c| c.starts_with("read ")), "{calls:?}");
+}
+
+#[test]
+fn doppler_and_infisical_answer_the_names_of_one_scope_together() {
+    let logged = |env: &MusterEnv, script: &str| {
+        let log = env.path().join("cli-args");
+        format!("echo \"$*\" >> '{}'\n{script}", log.display())
+    };
+    let wanted = ["one", "two\n<&> \u{e9}\n", "three"];
+
+    let env = machine();
+    let json = serde_json::json!({
+        "B": { "computed": wanted[1], "note": "" },
+        "C": { "computed": wanted[2], "note": "" },
+    });
+    env.fake_exe(
+        "doppler",
+        &logged(
+            &env,
+            &format!("case \"$*\" in *--plain) echo one ;; *) printf '%s' '{json}' ;; esac"),
+        ),
+    );
+    let references = ["A", "B", "C"].map(|name| format!("doppler://app/prd/{name}"));
+    let references: Vec<_> = references.iter().map(String::as_str).collect();
+    let (_, envelope) = child_sees(&env, &references, &wanted);
+    assert_eq!(envelope.result()["stdout"], "same\n", "{}", envelope.raw);
+    assert_eq!(
+        cli_calls(&env),
+        [
+            "secrets get A --project app --config prd --plain",
+            "secrets get B C --project app --config prd --json"
+        ]
+    );
+
+    // Infisical marks a missing name, so the others keep their batch.
+    let env = machine();
+    let secret =
+        |name: &str, value: &str| serde_json::json!({ "secretKey": name, "secretValue": value });
+    let first = serde_json::json!([secret("A", wanted[0])]);
+    let rest = serde_json::json!([
+        secret("B", wanted[1]),
+        secret("C", "*not found*"),
+        secret("D", wanted[2])
+    ]);
+    let names = ["A", "B", "C", "D"];
+    servers_with_recorded_cli(
+        &env,
+        "infisical",
+        4,
+        |i| format!("infisical://id/prd/team/{}", names[i]),
+        "",
+    );
+    env.fake_exe(
+        "infisical",
+        &logged(
+            &env,
+            &format!(
+                "case \"$*\" in *' A '*) printf '%s' '{first}' ;; *) printf '%s' '{rest}' ;; esac"
+            ),
+        ),
+    );
+    let (_, envelope) = run(&env, &["--format", "json", "plan"]);
+    let found = warnings(&envelope);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("secret_not_found MCP server `server-02`"));
+    let flags = "--projectId id --env prd --path /team --output json --silent";
+    assert_eq!(
+        cli_calls(&env),
+        [
+            format!("sm secrets get A {flags}"),
+            format!("sm secrets get B C D {flags}")
+        ]
+    );
+}
+
+#[test]
+fn doctor_asks_for_each_reference_once() {
+    let env = machine();
+    servers_with_recorded_cli(&env, "op", 6, |i| format!("op://vault/item-{i}/field"), "");
+    fake_op(
+        &env,
+        "case \"$ref\" in */item-4/*) return 1 ;; *) v=value ;; esac",
+    );
+    let (out, envelope) = run(&env, &["--format", "json", "doctor"]);
+    assert_private(&out);
+    let missing: Vec<_> = envelope
+        .diagnostics()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "secret_not_found")
+        .map(|d| d["message"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(missing[0].starts_with("op://vault/item-4/field: "));
+    let calls = cli_calls(&env);
+    // One read for each, the batch that failed, and the version check.
+    assert_eq!(calls.len(), 8, "{calls:?}");
 }

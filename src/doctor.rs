@@ -783,14 +783,17 @@ fn examine(ctx: &mut Context) -> Checkup {
         }
         None => Check::skipped("adapters"),
     });
+    // The plan already asked for most references: do not ask again.
+    let none = engine::Asked::new();
+    let asked = plan.as_ref().map_or(&none, Plan::asked);
     checks.push(match &manifest {
         _ if held => Check::skipped("keys"),
-        Some(m) => check_keys(ctx, m),
+        Some(m) => check_keys(ctx, m, asked),
         None => Check::skipped("keys"),
     });
     checks.push(match &manifest {
         _ if held => Check::skipped("providers"),
-        Some(m) => check_ai_providers(ctx, m),
+        Some(m) => check_ai_providers(ctx, m, asked),
         None => Check::skipped("providers"),
     });
     // Commits and agent files wait until the config they would publish or
@@ -2359,7 +2362,8 @@ fn engine_suggestion(code: &str) -> &'static str {
 }
 
 /// Validate references, then check providers and values for eager bindings.
-fn check_keys(ctx: &Context, manifest: &Manifest) -> Check {
+/// References in `asked` keep the outcome they have there.
+fn check_keys(ctx: &Context, manifest: &Manifest, asked: &engine::Asked) -> Check {
     let merged = crate::engine::layer::global_merge(&ctx.config_dir, &ctx.state_dir, manifest);
     let agents = engine::enabled_adapters(Some(&merged.agents)).unwrap_or_default();
     let mut diags = Vec::new();
@@ -2431,14 +2435,22 @@ fn check_keys(ctx: &Context, manifest: &Manifest) -> Check {
             );
             continue;
         }
-        let distinct: BTreeSet<_> = references.iter().map(|(_, r)| r.clone()).collect();
+        let distinct: BTreeSet<_> = references
+            .iter()
+            .filter(|(_, r)| !asked.contains_key(r.as_str()))
+            .map(|(_, r)| r.clone())
+            .collect();
         let distinct: Vec<_> = distinct.into_iter().collect();
         let results: BTreeMap<_, _> = distinct
             .iter()
             .zip(provider.resolve_many(&distinct, false))
             .collect();
         for (at, reference) in &references {
-            if let Err(e) = &results[reference] {
+            let failed = match asked.get(reference.as_str()) {
+                Some(outcome) => outcome.as_ref().err(),
+                None => results[reference].as_ref().err(),
+            };
+            if let Some(e) = failed {
                 diags.push(
                     Diagnostic::error(e.code(), format!("{}: {e}", reference.as_str()))
                         .with_path(at.clone())
@@ -2479,17 +2491,22 @@ fn key_suggestion(code: &str, provider: &str, binary: Option<&str>) -> String {
 
 /// Resolve each configured endpoint on this machine, without retaining values
 /// or reporting external secret CLI output. Network validation is separate.
-fn check_ai_providers(ctx: &Context, manifest: &Manifest) -> Check {
+fn check_ai_providers(ctx: &Context, manifest: &Manifest, asked: &engine::Asked) -> Check {
     let merged = crate::engine::layer::global_merge(&ctx.config_dir, &ctx.state_dir, manifest);
     let keys = merged
         .ai_providers
         .values()
-        .filter_map(|p| p.key.as_deref());
+        .filter_map(|p| p.key.as_deref())
+        .filter(|key| !asked.contains_key(*key));
     let resolved = Providers::new(&ctx.config_dir, &ctx.state_dir).resolve_all(keys);
     let mut diagnostics = Vec::new();
     for (id, ai_provider) in &merged.ai_providers {
         if let Some(reference) = &ai_provider.key {
-            if resolved[reference].is_err() {
+            let failed = match asked.get(reference) {
+                Some(outcome) => outcome.is_err(),
+                None => resolved[reference].is_err(),
+            };
+            if failed {
                 diagnostics.push(
                     Diagnostic::new(
                         Severity::Warning,
