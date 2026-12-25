@@ -45,11 +45,12 @@ impl Machine {
         let url = format!("ssh://fakehost{}", bare.display());
         git(&env.config_dir(), &["remote", "add", "origin", &url]);
         let machine = Self { env, bare };
-        assert!(machine.sync(&[]).starts_with("fetch push"));
+        assert_eq!(machine.sync(&[]), "fetch push");
         machine
     }
 
-    /// Runs a sync that must work and returns the connections it opened.
+    /// Runs a sync that must work and returns the kinds of connection it
+    /// opened, in order; several fetches in a row count as one.
     fn sync(&self, flags: &[&str]) -> String {
         let log = self.env.path().join("connections");
         std::fs::write(&log, "").unwrap();
@@ -64,7 +65,9 @@ impl Machine {
         let pushed = &envelope.result()["transport"]["pushed"];
         assert_eq!(*pushed, !flags.contains(&"--pull"), "the report stays");
         let log = std::fs::read_to_string(&log).unwrap();
-        log.split_whitespace().collect::<Vec<_>>().join(" ")
+        let mut kinds: Vec<&str> = log.split_whitespace().collect();
+        kinds.dedup();
+        kinds.join(" ")
     }
 
     fn config(&self, args: &[&str]) {
