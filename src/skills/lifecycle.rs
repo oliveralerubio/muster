@@ -210,8 +210,15 @@ impl<'a> Sources<'a> {
                             while let Some(group) = groups.get(next.fetch_add(1, Ordering::Relaxed))
                             {
                                 for (remote, names) in *group {
-                                    let fetched = fetcher.fetch(remote);
-                                    done.push((names.clone(), fetched.map_err(|e| e.to_string())));
+                                    match fetcher.fetch(remote) {
+                                        // Git could not start: too many open files or
+                                        // processes. `checkout` tries again, alone.
+                                        Err(MusterError::Unavailable(_)) => {}
+                                        fetched => done.push((
+                                            names.clone(),
+                                            fetched.map_err(|e| e.to_string()),
+                                        )),
+                                    }
                                 }
                             }
                             done
@@ -1132,5 +1139,32 @@ mod tests {
         assert_eq!(seen.peak, MAX_PARALLEL_FETCHES);
         assert!(!seen.overlap, "two refs of one URL were fetched at once");
         assert_eq!(seen.refs, ["v1", "v2", "v3"]);
+    }
+
+    /// Too many open files or processes for parallel fetches: one at a time
+    /// still works, so the source is not reported as unreachable.
+    #[test]
+    fn a_fetch_that_could_not_start_in_parallel_is_tried_again_alone() {
+        struct OnlyOn(std::thread::ThreadId);
+        impl UpstreamFetcher for OnlyOn {
+            fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
+                if std::thread::current().id() != self.0 {
+                    return Err(MusterError::Unavailable("cannot run git".into()));
+                }
+                Ok(Checkout {
+                    dir: PathBuf::from("/tmp/fake"),
+                    commit: remote.name.clone(),
+                })
+            }
+        }
+        let text = "version = 1\n[agents.skills]\nsource = \"skills\"\n\
+            [[agents.skills.remote]]\nname = \"a\"\nurl = \"https://example.com/a\"\n\
+            [[agents.skills.remote]]\nname = \"b\"\nurl = \"https://example.com/b\"\n";
+        let manifest = Manifest::parse(text, "muster.toml").unwrap();
+        let fetcher = OnlyOn(std::thread::current().id());
+        let mut sources = Sources::new(&manifest, &fetcher);
+        sources.prefetch_parallel(&["a", "b"], &fetcher);
+        assert_eq!(sources.checkout("a").unwrap().1.commit, "a");
+        assert_eq!(sources.checkout("b").unwrap().1.commit, "b");
     }
 }
