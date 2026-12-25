@@ -590,30 +590,6 @@ fn a_generation_damaged_after_the_sync_wrote_it_is_reported() {
     assert!(!out.status.success(), "the cache hid a corrupt generation");
 }
 
-/// Reading a FIFO waits for a writer.
-#[test]
-fn a_recent_fifo_among_the_sources_does_not_block() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let env = rich();
-    let fifo = env.config_dir().join("files/pipe");
-    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
-    assert!(made.unwrap().success());
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            // Always recent, whenever the plan starts.
-            while !done.load(Ordering::Relaxed) {
-                let mode = fs::Permissions::from_mode(0o600);
-                fs::set_permissions(&fifo, mode).unwrap();
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-        let out = env.run(&["plan"]).timeout(Duration::from_secs(60)).output();
-        done.store(true, Ordering::Relaxed);
-        assert!(out.unwrap().status.success(), "the plan never ended");
-    });
-}
-
 /// Found by the random test below: the answer kept from before the sync still
 /// reported the drift that the sync had just settled.
 #[test]

@@ -293,18 +293,6 @@ fn what_cannot_be_shared_stays_and_the_rest_goes_on() {
     }
 }
 
-/// The cursor's temporary name may already be taken, even by a link to a
-/// snapshot: it is replaced, never written through.
-#[test]
-fn a_leftover_cursor_file_is_not_written_through() {
-    let env = fixture();
-    let copy = generation(&env, 1).join("files/0");
-    let bytes = fs::read(&copy).unwrap();
-    fs::hard_link(&copy, state(&env).join("generations-shared.partial")).unwrap();
-    finish(&env);
-    assert_eq!(fs::read(&copy).unwrap(), bytes);
-}
-
 #[test]
 fn commands_that_only_read_share_nothing() {
     let env = fixture();

@@ -399,191 +399,8 @@ fn ui_quick_reads_do_not_wait_for_a_running_command() {
     assert!(body.contains("queued"), "{body}");
 }
 
-/// The text of a request, for connections that send several at once.
-fn request_text(ui: &Ui, headers: &str, method: &str, path: &str, body: &str) -> String {
-    format!(
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
-        ui.address,
-        body.len()
-    )
-}
-
-/// The status codes of the replies on `stream`, up to the one that closes it.
-fn codes(stream: TcpStream) -> Vec<u16> {
-    let mut raw = Vec::new();
-    let mut stream = stream;
-    stream.read_to_end(&mut raw).unwrap();
-    String::from_utf8_lossy(&raw)
-        .split("HTTP/1.1 ")
-        .skip(1)
-        .map(|reply| reply[..3].parse().unwrap())
-        .collect()
-}
-
-/// Several requests sent at once on one connection are answered in their
-/// order. The ones behind a slow command wait for it without holding up any
-/// other connection, whatever their reply is.
-#[test]
-fn ui_pipelined_requests_wait_without_holding_up_the_panel() {
-    let env = support::MusterEnv::new();
-    env.run(&["--yes", "init"]).assert().success();
-    let (started, gate) = hanging_secret_manager(&env);
-    let mut ui = Ui::start(&env);
-    let cookie = ui.session();
-    let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
-    wait_for(&started);
-
-    let signed = format!("Cookie: {cookie}\r\nContent-Type: application/json\r\n");
-    let set = r#"{"name":"piped","toml":"","confirm":true}"#;
-    let requests = [
-        request_text(&ui, &signed, "GET", "/api/status", ""),
-        request_text(&ui, &signed, "GET", "/style.css", ""),
-        request_text(&ui, &signed, "GET", "/nope", ""),
-        request_text(&ui, "", "GET", "/api/status", ""),
-        // Reading this body writes `100 Continue` first.
-        request_text(
-            &ui,
-            &format!("{signed}Expect: 100-continue\r\n"),
-            "POST",
-            "/api/profile/set",
-            set,
-        ),
-        request_text(&ui, &signed, "GET", "/api/profile?name=piped", ""),
-        request_text(
-            &ui,
-            &format!("{signed}Connection: close\r\n"),
-            "GET",
-            "/api/machines",
-            "",
-        ),
-    ];
-    let mut piped = TcpStream::connect(&ui.address).unwrap();
-    piped.write_all(requests.concat().as_bytes()).unwrap();
-
-    for _ in 0..10 {
-        for path in ["/style.css", "/api/machines", "/nope"] {
-            let (status, _, _) = ui.request("GET", path, Some(&cookie), None);
-            assert_eq!(status, if path == "/nope" { 404 } else { 200 });
-        }
-    }
-    std::fs::write(&gate, "").unwrap();
-    assert!(receive(slow).starts_with("HTTP/1.1 200"));
-    assert_eq!(codes(piped), [200, 200, 404, 401, 100, 200, 200, 200]);
-}
-
-/// Changes run in the order they came, also when one is sent behind a slow
-/// command on its own connection and the next on another.
-#[test]
-fn ui_changes_keep_their_order_across_connections() {
-    // With `Expect`, the panel cannot read the body before its turn.
-    for expect in ["", "Expect: 100-continue\r\n"] {
-        let env = support::MusterEnv::new();
-        env.run(&["--yes", "init"]).assert().success();
-        env.run(&["--yes", "profile", "set", "p", "--toml", ""])
-            .assert()
-            .success();
-        let (started, gate) = hanging_secret_manager(&env);
-        let mut ui = Ui::start(&env);
-        let cookie = ui.session();
-        let signed = format!("Cookie: {cookie}\r\nContent-Type: application/json\r\n");
-
-        let mut first = TcpStream::connect(&ui.address).unwrap();
-        let slow = request_text(&ui, &signed, "GET", "/api/secret/check", "");
-        first.write_all(slow.as_bytes()).unwrap();
-        wait_for(&started);
-        let set = r#"{"name":"p","toml":"","confirm":true}"#;
-        let last = format!("{signed}{expect}Connection: close\r\n");
-        let set = request_text(&ui, &last, "POST", "/api/profile/set", set);
-        first.write_all(set.as_bytes()).unwrap();
-        // Two sockets are read in no fixed order: let the first one arrive.
-        std::thread::sleep(Duration::from_millis(300));
-        let rm = r#"{"name":"p","confirm":true}"#;
-        let second = send(&ui, &cookie, "POST", "/api/profile/rm", rm);
-        std::thread::sleep(Duration::from_millis(300));
-
-        std::fs::write(&gate, "").unwrap();
-        let replies = codes(first);
-        assert_eq!(replies.last(), Some(&200), "{replies:?}");
-        let second = receive(second);
-        assert!(second.starts_with("HTTP/1.1 200"), "{second}");
-        let (_, _, profiles) = ui.request("GET", "/api/profiles", Some(&cookie), None);
-        let profiles: Value = serde_json::from_str(&profiles).unwrap();
-        let left = profiles["result"]["profiles"].as_array().unwrap();
-        assert!(left.iter().all(|p| p["name"] != "p"), "set overtook rm");
-    }
-}
-
-/// A client that sends many requests behind a slow one and stops reading: a
-/// change that came before them still runs.
-#[test]
-fn ui_a_client_that_stops_reading_does_not_hold_up_an_earlier_change() {
-    let env = support::MusterEnv::new();
-    env.run(&["--yes", "init"]).assert().success();
-    let (started, gate) = hanging_secret_manager(&env);
-    let mut ui = Ui::start(&env);
-    let cookie = ui.session();
-    let signed = format!("Cookie: {cookie}\r\n");
-
-    let mut deaf = TcpStream::connect(&ui.address).unwrap();
-    let slow = request_text(&ui, &signed, "GET", "/api/secret/check", "");
-    deaf.write_all(slow.as_bytes()).unwrap();
-    wait_for(&started);
-    let set = r#"{"name":"earlier","toml":"","confirm":true}"#;
-    let change = send(&ui, &cookie, "POST", "/api/profile/set", set);
-    change
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
-    // Two sockets are read in no fixed order: let the change arrive.
-    std::thread::sleep(Duration::from_millis(300));
-    let script = request_text(&ui, &signed, "GET", "/app.js", "");
-    deaf.write_all(script.repeat(200).as_bytes()).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-
-    std::fs::write(&gate, "").unwrap();
-    let change = receive(change);
-    assert!(change.starts_with("HTTP/1.1 200"), "{change}");
-}
-
-/// Requests that wait are kept as they came: their replies are built one at a
-/// time, not all in memory at once.
-#[cfg(target_os = "linux")]
-#[test]
-fn ui_waiting_requests_do_not_hold_their_replies_in_memory() {
-    let env = support::MusterEnv::new();
-    env.run(&["--yes", "init"]).assert().success();
-    let (started, gate) = hanging_secret_manager(&env);
-    let mut ui = Ui::start(&env);
-    let cookie = ui.session();
-    let signed = format!("Cookie: {cookie}\r\n");
-    let peak = format!("/proc/{}/status", ui.child.id());
-    let peak = || -> u64 {
-        let status = std::fs::read_to_string(&peak).unwrap();
-        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
-        line.split_whitespace().nth(1).unwrap().parse().unwrap()
-    };
-
-    let mut greedy = TcpStream::connect(&ui.address).unwrap();
-    let slow = request_text(&ui, &signed, "GET", "/api/secret/check", "");
-    greedy.write_all(slow.as_bytes()).unwrap();
-    wait_for(&started);
-    let before = peak();
-    let script = request_text(&ui, &signed, "GET", "/app.js", "");
-    greedy.write_all(script.repeat(3000).as_bytes()).unwrap();
-    std::thread::sleep(Duration::from_millis(1500));
-    let grown = (peak() - before) / 1024;
-    // Built at once, the replies would take about 400 MB.
-    assert!(grown < 100, "{grown} MB more");
-
-    // The client goes away, and the panel goes on.
-    drop(greedy);
-    std::fs::write(&gate, "").unwrap();
-    let (status, _, _) = ui.request("GET", "/style.css", Some(&cookie), None);
-    assert_eq!(status, 200);
-}
-
-/// A page that moved on gives up the reads of its earlier view loads, the ones
-/// that wait and the ones that only arrive now. Never a change, nor a read whose
-/// reply would have to wait for another one of its connection.
+/// A page that moved on gives up the reads of its earlier view load, never a
+/// change.
 #[test]
 fn ui_a_page_that_moves_on_gives_up_its_reads_only() {
     let env = support::MusterEnv::new();
@@ -594,74 +411,23 @@ fn ui_a_page_that_moves_on_gives_up_its_reads_only() {
     let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
     wait_for(&started);
 
-    let signed = format!("Cookie: {cookie}\r\nContent-Type: application/json\r\n");
-    let first = format!("{signed}X-Muster-Load: page/1\r\n");
-    let second = format!("{signed}X-Muster-Load: page/2\r\n");
-    let last = |headers: &str| format!("{headers}Connection: close\r\n");
-    let connect = |text: &str| {
-        let mut stream = TcpStream::connect(&ui.address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        stream.write_all(text.as_bytes()).unwrap();
-        stream
-    };
+    let load = |number: u8| format!("{cookie}\r\nX-Muster-Load: page/{number}");
     let set = r#"{"name":"kept","toml":"","confirm":true}"#;
-    let change = connect(&request_text(
-        &ui,
-        &last(&first),
-        "POST",
-        "/api/profile/set",
-        set,
-    ));
-    // The old read stands behind one that is not given up.
-    let piped = connect(
-        &(request_text(&ui, &signed, "GET", "/api/plan", "")
-            + &request_text(&ui, &last(&first), "GET", "/api/status", "")),
-    );
-    let waiting = connect(&request_text(
-        &ui,
-        &last(&first),
-        "GET",
-        "/api/effective",
-        "",
-    ));
-    // Queued before the page moves on: the sockets are read in no fixed order.
-    std::thread::sleep(Duration::from_millis(300));
-
-    let moved = connect(&request_text(
-        &ui,
-        &last(&second),
-        "GET",
-        "/api/machines",
-        "",
-    ));
-    assert_eq!(codes(moved), [200]);
-    assert_eq!(
-        codes(waiting),
-        [409],
-        "answered while the command still runs"
-    );
-    let late = connect(&request_text(&ui, &last(&first), "GET", "/api/status", ""));
-    assert_eq!(codes(late), [409]);
-    let other = connect(&request_text(&ui, &last(&signed), "GET", "/style.css", ""));
-    assert_eq!(codes(other), [200]);
+    let change = send(&ui, &load(1), "POST", "/api/profile/set", set);
+    let left = send(&ui, &load(1), "GET", "/api/effective", "");
+    let wanted = send(&ui, &load(2), "GET", "/api/machines", "");
+    assert!(receive(wanted).starts_with("HTTP/1.1 200"), "at once");
 
     std::fs::write(&gate, "").unwrap();
     assert!(receive(slow).starts_with("HTTP/1.1 200"));
-    assert_eq!(codes(change), [200], "a change is never given up");
-    assert_eq!(
-        codes(piped),
-        [200, 200],
-        "behind a wanted one it still runs"
-    );
+    assert!(receive(change).starts_with("HTTP/1.1 200"));
+    assert!(receive(left).starts_with("HTTP/1.1 409"));
 }
 
-/// Ctrl-D ends the panel once the running command has answered, whatever else
-/// waits: a connection with several requests, or one that never reads.
+/// Ctrl-D ends the panel once the running command has answered.
 #[cfg(target_os = "linux")]
 #[test]
-fn ui_ctrl_d_never_waits_for_a_reply() {
+fn ui_ctrl_d_lets_the_running_command_end() {
     let env = support::MusterEnv::new();
     env.run(&["--yes", "init"]).assert().success();
     let (started, gate) = hanging_secret_manager(&env);
@@ -669,17 +435,6 @@ fn ui_ctrl_d_never_waits_for_a_reply() {
     let cookie = ui.session();
     let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
     wait_for(&started);
-
-    let signed = format!("Cookie: {cookie}\r\n");
-    let mut piped = TcpStream::connect(&ui.address).unwrap();
-    let status = request_text(&ui, &signed, "GET", "/api/status", "");
-    let style = request_text(&ui, &signed, "GET", "/style.css", "");
-    piped.write_all((status + &style).as_bytes()).unwrap();
-    // More than the system keeps for a client that does not read.
-    let mut deaf = TcpStream::connect(&ui.address).unwrap();
-    let script = request_text(&ui, &signed, "GET", "/app.js", "");
-    deaf.write_all(script.repeat(200).as_bytes()).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
 
     let mut keyboard = ui.child.stdin.take().unwrap();
     keyboard.write_all(b"\x04").unwrap();

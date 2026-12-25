@@ -233,21 +233,10 @@ mod native {
 
     type Sha = [u8; 32];
 
-    /// Bytes of a regular file; `None` for anything else: reading a FIFO, say,
-    /// would wait for a writer.
+    /// Bytes of a regular file; `None` for anything else.
     pub(crate) fn read_regular(path: &Path) -> Option<Vec<u8>> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        // Opening a FIFO waits too, and it may take the file's place at any time.
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-        let mut file = options.open(path).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
-        Some(bytes)
+        let is_file = std::fs::metadata(path).ok()?.is_file();
+        is_file.then(|| std::fs::read(path).ok()).flatten()
     }
 
     /// SHA-256 of a regular file's bytes or of a folder's entry names.

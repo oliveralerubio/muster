@@ -22,15 +22,14 @@
 //! - Two threads answer. The loop checks every request, reads its body and
 //!   answers what is quick and only reads (assets, sign-in and `QUICK`).
 //!   Everything else runs on one worker, one command at a time and in the order
-//!   it came (`Queue`), so a slow command never holds up a quick read. A request
-//!   sent behind an unanswered one of its own connection waits its turn there
-//!   too, whatever it is: the loop never writes behind another reply.
+//!   it came, so a slow command never holds up a quick read.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashMap;
 use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Map, Value};
@@ -51,9 +50,6 @@ const COOKIE: &str = "muster_session";
 /// `<page>/<number>`: which view load of which open page asks. A page that
 /// sends a higher number has given up what its earlier loads asked for.
 const LOAD_HEADER: &str = "X-Muster-Load";
-/// Open pages remembered, and the longest name one may have.
-const MAX_PAGES: usize = 64;
-const MAX_PAGE_NAME: usize = 32;
 const MAX_BODY: u64 = 64 * 1024;
 /// `POST /api/skills/file` carries a whole file (up to 256 KB, JSON-escaped).
 const MAX_FILE_BODY: u64 = 600 * 1024;
@@ -257,17 +253,8 @@ const QUICK: &[&str] = &[
     "skills/file",
 ];
 
-/// Reads, and apart from them changes, that may wait for the worker. A read past
-/// that is refused; a change never is: the loop itself waits. One browser holds
-/// about six requests open, so it cannot get there.
-const MAX_WAITING: usize = 64;
-/// Largest result kept for equal reads that wait: with the limit above, all the
-/// ones kept at once take less than 64 MB.
-const MAX_SHARED: usize = 2 * 1024 * 1024;
-/// Stack of the threads that run commands: what the main thread of a CLI run gets.
+/// Stack of the worker: what the main thread of a CLI run gets.
 const STACK: usize = 8 * 1024 * 1024;
-/// How long the end of the panel waits for the last replies to be read.
-const LAST_REPLIES: Duration = Duration::from_secs(2);
 
 /// Reference schemes the panel may reveal. `env://` is excluded: it would read
 /// the panel process's own environment.
@@ -325,10 +312,11 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
     #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
     muster_alloc::return_freed_memory_at_once();
     let server = Arc::new(server);
-    let queue = Arc::new(Queue::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let end = || End(Arc::clone(&server), Arc::clone(&stop));
     if std::io::stdin().is_terminal() {
         // Ctrl-D ends the session like Ctrl-C does, once the running command ends.
-        let end = End(Arc::clone(&server), Arc::clone(&queue));
+        let end = end();
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
             drop(end);
@@ -340,58 +328,62 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
         state_dir: ctx.state_dir.clone(),
         attempts: Arc::default(),
     });
+    let waiting = Arc::new(Waiting::default());
+    let (jobs, queue) = mpsc::channel();
+    let worker = {
+        let (api, waiting, end) = (Arc::clone(&api), Arc::clone(&waiting), end());
+        std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || work(&queue, &api, &waiting, &end))
+            .map_err(|e| MusterError::Operational(format!("cannot start a thread: {e}")))?
+    };
     let mut ui = Ui {
         port,
         token: Some(token),
         sessions: load_sessions(&ctx.state_dir),
-        api: Arc::clone(&api),
-        queue: Arc::clone(&queue),
+        api,
+        waiting,
+        jobs,
     };
-    start("commands", &server, &queue, move |_, queue| {
-        queue.work(&api);
-    })?;
-    start("requests", &server, &queue, move |server, queue| {
-        while let (Ok(request), false) = (server.recv(), queue.stopped()) {
-            ui.handle(request);
+    while !stop.load(Ordering::SeqCst) {
+        match server.recv() {
+            Ok(request) => ui.handle(request),
+            Err(_) => break,
         }
-    })?;
-    let ended = queue.wait_until_over();
-    // The clients still waiting see the panel go away when the process ends.
-    // Dropped here, each request would get an empty reply, which a view shows as
-    // no data, and a client that does not read could hold up the end.
-    std::mem::forget((server, queue));
+    }
+    stop.store(true, Ordering::SeqCst);
+    drop(ui);
+    let ended = worker.join();
     let _ = std::fs::remove_file(ctx.state_dir.join(INSTANCE_FILE));
-    ended.map(|()| Value::Null)
+    ended
+        .map(|()| Value::Null)
+        .map_err(|_| MusterError::Operational("the panel crashed".into()))
 }
 
-/// Ends the panel when dropped: a thread of it finished, or the user is done.
-struct End(Arc<tiny_http::Server>, Arc<Queue>);
+/// Ends the panel when dropped: the user is done, or the worker crashed.
+struct End(Arc<tiny_http::Server>, Arc<AtomicBool>);
 
 impl Drop for End {
     fn drop(&mut self) {
-        self.1.stop();
+        self.1.store(true, Ordering::SeqCst);
         self.0.unblock();
     }
 }
 
-/// Run `body` on a thread of its own; the panel ends when it does.
-fn start(
-    name: &str,
-    server: &Arc<tiny_http::Server>,
-    queue: &Arc<Queue>,
-    body: impl FnOnce(&tiny_http::Server, &Queue) + Send + 'static,
-) -> Result<(), MusterError> {
-    let end = End(Arc::clone(server), Arc::clone(queue));
-    std::thread::Builder::new()
-        .name(name.into())
-        .stack_size(STACK)
-        .spawn(move || {
-            let run = std::panic::AssertUnwindSafe(|| body(&end.0, &end.1));
-            let panicked = std::panic::catch_unwind(run).is_err();
-            end.1.finished(panicked);
-        })
-        .map(|_| ())
-        .map_err(|e| MusterError::Operational(format!("cannot start a thread: {e}")))
+/// The worker: runs the jobs one after another until the panel ends.
+fn work(queue: &mpsc::Receiver<Job>, api: &Api, waiting: &Waiting, end: &End) {
+    for job in queue {
+        if end.1.load(Ordering::SeqCst) {
+            return;
+        }
+        let reply = if waiting.gave_up(job.load.as_ref()) {
+            Reply::error(409, "the page has moved on to another view")
+        } else {
+            api.run(job.work, false)
+        };
+        waiting.jobs.fetch_sub(1, Ordering::SeqCst);
+        respond(job.request, reply, job.cookie.as_deref());
+    }
 }
 
 /// Print the login line (`url` alone as text, standard envelope as JSON).
@@ -499,7 +491,8 @@ struct Ui {
     token: Option<String>,
     sessions: Vec<String>,
     api: Arc<Api>,
-    queue: Arc<Queue>,
+    waiting: Arc<Waiting>,
+    jobs: mpsc::Sender<Job>,
 }
 
 /// Runs commands, for the loop and for the worker.
@@ -547,11 +540,6 @@ enum Work {
     Command(Call),
     Reveal(Map<String, Value>),
     Connect(Map<String, Value>),
-    /// The result of an equal read that ran while this one waited.
-    Shared(Arc<Reply>),
-    /// Not looked into yet: it waits behind an unanswered request of its own
-    /// connection, and nothing it needs is read or kept before its turn.
-    Later,
 }
 
 impl From<Reply> for Work {
@@ -573,271 +561,56 @@ impl Work {
         match self {
             Self::Reply(_) | Self::Onboarding | Self::Attempt(_) => true,
             Self::Command(call) => !call.route.post && QUICK.contains(&call.route.path),
-            Self::Reveal(_) | Self::Connect(_) | Self::Shared(_) | Self::Later => false,
+            Self::Reveal(_) | Self::Connect(_) => false,
         }
-    }
-
-    /// Whether one run answers both: the same GET with the same parameters.
-    fn is_same_read(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Command(a), Self::Command(b))
-            if !a.route.post && !b.route.post
-                && a.route.path == b.route.path && a.params == b.params && a.flags == b.flags)
     }
 }
 
-/// A request, what it asks for and the session cookie its reply sets.
+/// A request that waits for the worker.
 struct Job {
     work: Work,
     request: Request,
     cookie: Option<String>,
-    /// An equal read started while this one waited: its result will do.
-    same_runs: bool,
+    load: Option<Load>,
 }
 
-impl Job {
-    fn client(&self) -> Client {
-        client(&self.request)
-    }
+/// The open page and the number of the view load that a read is for.
+type Load = (String, u64);
 
-    /// Whether it may change something.
-    fn is_change(&self) -> bool {
-        *self.request.method() == Method::Post
-    }
-}
-
-/// The connection a request came on. Replies leave it in the order of its
-/// requests: writing one waits until every earlier one is written.
-type Client = Option<SocketAddr>;
-
-fn client(request: &Request) -> Client {
-    request.remote_addr().copied()
-}
-
-/// What waits for the worker: first in, first out.
+/// What the loop tells the worker besides the jobs.
 #[derive(Default)]
-struct Queue {
-    state: Mutex<QueueState>,
-    changed: Condvar,
+struct Waiting {
+    /// Jobs not run to their end yet.
+    jobs: AtomicUsize,
+    /// The newest view load each open page has asked for.
+    loads: Mutex<HashMap<String, u64>>,
 }
 
-#[derive(Default)]
-struct QueueState {
-    jobs: VecDeque<Job>,
-    /// A command runs now.
-    running: bool,
-    /// Whose reply the worker computes or writes now.
-    answering: Vec<Client>,
-    /// The open pages and the newest view load each has asked for, the page that
-    /// asked last at the end.
-    pages: VecDeque<(String, u64)>,
-    stopped: bool,
-    /// Threads of the panel that ended, and whether one panicked.
-    ended: usize,
-    panicked: bool,
-}
+impl Waiting {
+    fn asks(&self, (page, number): &Load) {
+        let mut loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+        let newest = loads.entry(page.clone()).or_default();
+        *newest = (*newest).max(*number);
+    }
 
-impl QueueState {
-    /// Whether an earlier request of `client` waits for the worker's answer.
-    fn owes(&self, client: Client) -> bool {
-        self.answering.contains(&client) || self.jobs.iter().any(|j| j.client() == client)
+    /// Whether the page has moved on: nobody would see the answer.
+    fn gave_up(&self, load: Option<&Load>) -> bool {
+        let loads = self.loads.lock().unwrap_or_else(|e| e.into_inner());
+        load.is_some_and(|(page, number)| loads.get(page).is_some_and(|newest| newest > number))
     }
 }
 
-impl Queue {
-    fn lock(&self) -> MutexGuard<'_, QueueState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn wait<'a>(&self, state: MutexGuard<'a, QueueState>) -> MutexGuard<'a, QueueState> {
-        self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Whether an earlier request of `client` is not answered yet. Only the loop
-    /// adds work, so on the loop a `false` stays true until it does.
-    fn owes(&self, client: Client) -> bool {
-        self.lock().owes(client)
-    }
-
-    /// Nothing runs and nothing waits; stays true like [`Queue::owes`].
-    fn idle(&self) -> bool {
-        let state = self.lock();
-        state.answering.is_empty() && state.jobs.is_empty()
-    }
-
-    fn stopped(&self) -> bool {
-        self.lock().stopped
-    }
-
-    /// Add `job` at the end, or give it back when the loop can answer it now.
-    ///
-    /// When too many wait, a read is refused. A change makes the loop wait, and
-    /// so does a read behind an unanswered request of its own connection, where
-    /// the refusal could not leave either.
-    fn push(&self, mut job: Job) -> Option<Job> {
-        let mut state = self.lock();
-        loop {
-            let behind = state.owes(job.client());
-            if job.work.is_quick() && !behind {
-                return Some(job);
-            }
-            let alike = |j: &&Job| j.is_change() == job.is_change();
-            if state.stopped || state.jobs.iter().filter(alike).count() < MAX_WAITING {
-                break;
-            }
-            if job.is_change() || behind {
-                state = self.wait(state);
-            } else {
-                job.work = Reply::error(503, "too many requests are waiting; try again").into();
-            }
-        }
-        state.jobs.push_back(job);
-        self.changed.notify_all();
-        None
-    }
-
-    /// The next job, once there is one; `None` after [`Queue::stop`].
-    fn next(&self) -> Option<Job> {
-        let mut state = self.lock();
-        loop {
-            if state.stopped {
-                return None;
-            }
-            if let Some(job) = state.jobs.pop_front() {
-                // Not past a change: a read behind one must show it.
-                let reads = state.jobs.iter_mut().take_while(|j| !j.is_change());
-                for read in reads.filter(|read| read.work.is_same_read(&job.work)) {
-                    read.same_runs = true;
-                }
-                state.running = !matches!(job.work, Work::Later);
-                state.answering = vec![job.client()];
-                self.changed.notify_all();
-                return Some(job);
-            }
-            state = self.wait(state);
-        }
-    }
-
-    /// Run the jobs one after another until [`Queue::stop`].
-    fn work(&self, api: &Api) {
-        while let Some(mut job) = self.next() {
-            if matches!(job.work, Work::Later) {
-                // A client may never send its body: nothing runs meanwhile, and
-                // the end of the panel does not wait for it.
-                job.work = api.route(&mut job.request);
-                let mut state = self.lock();
-                state.running = !state.stopped;
-                if state.stopped {
-                    std::mem::forget(job);
-                    return;
-                }
-            }
-            let reply = match job.work {
-                Work::Shared(reply) => reply,
-                work => Arc::new(api.run(work, false)),
-            };
-            self.ran(&reply);
-            respond(job.request, &reply, job.cookie.as_deref());
-            self.lock().answering.clear();
-        }
-    }
-
-    /// The command that ran gave `reply`. The equal reads that waited when it
-    /// started get it too, each in its turn.
-    fn ran(&self, reply: &Arc<Reply>) {
-        let mut state = self.lock();
-        state.running = false;
-        for job in &mut state.jobs {
-            if std::mem::take(&mut job.same_runs) && reply.body.len() <= MAX_SHARED {
-                job.work = Work::Shared(Arc::clone(reply));
-            }
-        }
-        self.changed.notify_all();
-    }
-
-    /// `page` asks for its view load `number`. Whether it has gone past that load
-    /// already: nobody would see the answer. Otherwise the reads it still waits
-    /// for from earlier loads are given up, except one behind another request of
-    /// its connection: its reply would have to wait. Never a change.
-    fn gone_past(&self, page: &str, number: u64) -> bool {
-        let mut state = self.lock();
-        let known = state.pages.iter().position(|(p, _)| p == page);
-        let newest = known
-            .and_then(|i| state.pages.remove(i))
-            .map_or(number, |(_, seen)| seen.max(number));
-        state.pages.push_back((page.to_owned(), newest));
-        if state.pages.len() > MAX_PAGES {
-            state.pages.pop_front();
-        }
-        if number < newest {
-            return true;
-        }
-        let mut owed: HashSet<Client> = state.answering.iter().copied().collect();
-        let (gone, kept): (Vec<Job>, _) =
-            std::mem::take(&mut state.jobs)
-                .into_iter()
-                .partition(|job| {
-                    let old = view_load(&job.request).is_some_and(|(p, n)| p == page && n < number);
-                    owed.insert(job.client()) && old && !job.is_change()
-                });
-        state.jobs = kept.into();
-        drop(state);
-        self.changed.notify_all();
-        for job in gone {
-            respond(job.request, &given_up(), job.cookie.as_deref());
-        }
-        false
-    }
-
-    /// Start nothing more.
-    fn stop(&self) {
-        self.lock().stopped = true;
-        self.changed.notify_all();
-    }
-
-    /// A thread of the panel ended.
-    fn finished(&self, panicked: bool) {
-        let mut state = self.lock();
-        state.ended += 1;
-        state.panicked |= panicked;
-        self.changed.notify_all();
-    }
-
-    /// Wait for [`Queue::stop`] and then for the running command, however long it
-    /// takes, but not for ever for a client that does not read its reply.
-    fn wait_until_over(&self) -> Result<(), MusterError> {
-        let mut state = self.lock();
-        while !state.stopped || (state.running && !state.panicked) {
-            state = self.wait(state);
-        }
-        let writing = |state: &mut QueueState| state.ended < 2;
-        let (state, _) = (self.changed)
-            .wait_timeout_while(state, LAST_REPLIES, writing)
-            .unwrap_or_else(|e| e.into_inner());
-        if state.panicked {
-            return Err(MusterError::Operational("the panel crashed".into()));
-        }
-        Ok(())
-    }
-}
-
-/// The page and view load a GET names in [`LOAD_HEADER`].
-fn view_load(request: &Request) -> Option<(&str, u64)> {
+/// The view load a GET names in [`LOAD_HEADER`]; a change is never given up.
+fn view_load(request: &Request) -> Option<Load> {
     let mut headers = request.headers().iter();
     let header = headers.find(|h| h.field.equiv(LOAD_HEADER))?;
     let (page, number) = header.value.as_str().split_once('/')?;
-    if *request.method() != Method::Get || page.len() > MAX_PAGE_NAME {
-        return None;
-    }
-    Some((page, number.parse().ok()?))
+    let read = *request.method() == Method::Get;
+    read.then_some((page.to_owned(), number.parse().ok()?))
 }
 
-/// The reply to a read that its page no longer waits for.
-fn given_up() -> Reply {
-    Reply::error(409, "the page has moved on to another view")
-}
-
-fn respond(request: Request, reply: &Reply, cookie: Option<&str>) {
-    let mut response = Response::from_string(reply.body.as_str())
+fn respond(request: Request, reply: Reply, cookie: Option<&str>) {
+    let mut response = Response::from_string(reply.body)
         .with_status_code(reply.status)
         .with_header(header("Content-Type", reply.content_type))
         .with_header(header("Cache-Control", "no-store"))
@@ -858,21 +631,30 @@ fn respond(request: Request, reply: &Reply, cookie: Option<&str>) {
 impl Ui {
     fn handle(&mut self, mut request: Request) {
         let (refusal, cookie) = self.admit(&request);
+        let mut load = None;
         let work = match refusal {
             Some(refusal) => refusal.into(),
-            None if self.queue.owes(client(&request)) => Work::Later,
-            None => self.api.route(&mut request),
+            None => {
+                load = view_load(&request);
+                if let Some(load) = &load {
+                    self.waiting.asks(load);
+                }
+                self.api.route(&mut request)
+            }
         };
-        let job = Job {
+        if work.is_quick() {
+            let beside = self.waiting.jobs.load(Ordering::SeqCst) > 0;
+            respond(request, self.api.run(work, beside), cookie.as_deref());
+            return;
+        }
+        self.waiting.jobs.fetch_add(1, Ordering::SeqCst);
+        // Fails only when the worker is gone, and then the panel is ending.
+        let _ = self.jobs.send(Job {
             work,
             request,
             cookie,
-            same_runs: false,
-        };
-        if let Some(job) = self.queue.push(job) {
-            let reply = self.api.run(job.work, !self.queue.idle());
-            respond(job.request, &reply, job.cookie.as_deref());
-        }
+            load,
+        });
     }
 
     /// The refusal of a request that may not ask, and the session cookie to set
@@ -901,9 +683,7 @@ impl Ui {
             self.sessions.push(session);
             self.persist_sessions();
         }
-        let late =
-            view_load(request).is_some_and(|(page, number)| self.queue.gone_past(page, number));
-        (late.then(given_up), cookie)
+        (None, cookie)
     }
 }
 
@@ -1008,7 +788,6 @@ impl Api {
             Work::Command(call) => self.call(call, beside),
             Work::Reveal(body) => self.reveal(body),
             Work::Connect(body) => self.connect(body),
-            Work::Shared(_) | Work::Later => unreachable!("looked into before it runs"),
         }
     }
 
@@ -1790,202 +1569,6 @@ fn scrub_remote_url(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A request for `route` from the connection on `port`.
-    fn job(route: &str, post: bool, port: u16) -> Job {
-        job_from(route, post, port, "")
-    }
-
-    fn job_from(route: &str, post: bool, port: u16, load: &str) -> Job {
-        let route = ROUTES
-            .iter()
-            .find(|r| r.path == route && r.post == post)
-            .unwrap();
-        Job {
-            work: Work::Command(Call {
-                route,
-                params: Vec::new(),
-                flags: Flags::default(),
-                secret: None,
-            }),
-            request: tiny_http::TestRequest::new()
-                .with_method(if post { Method::Post } else { Method::Get })
-                .with_remote_addr(([127, 0, 0, 1], port).into())
-                .with_header(header(LOAD_HEADER, load))
-                .into(),
-            cookie: None,
-            same_runs: false,
-        }
-    }
-
-    /// Run everything that waits: each route, "+" when it got a shared result.
-    fn drain(queue: &Queue, result: usize) -> Vec<String> {
-        let mut runs = Vec::new();
-        while !queue.lock().jobs.is_empty() {
-            let job = queue.next().unwrap();
-            runs.push(match &job.work {
-                Work::Command(call) => call.route.path.to_owned(),
-                Work::Shared(_) => "+".to_owned(),
-                _ => unreachable!(),
-            });
-            queue.ran(&Arc::new(Reply::new(200, "", "x".repeat(result))));
-        }
-        runs
-    }
-
-    #[test]
-    fn waiting_reads_share_a_result_in_their_turn_but_never_across_a_change() {
-        let queue = Queue::default();
-        let sent = [
-            ("status", false),
-            ("plan", false),
-            ("status", false),
-            ("sync", true),
-            ("status", false),
-            ("sync", true),
-            ("sync", true),
-            ("plan", false),
-            ("plan", false),
-        ];
-        let push_all = || {
-            for (port, (route, post)) in (1..).zip(sent) {
-                assert!(queue.push(job(route, post, port)).is_none());
-            }
-        };
-        push_all();
-        let shared = [
-            "status", "plan", "+", "sync", "status", "sync", "sync", "plan", "+",
-        ];
-        assert_eq!(drain(&queue, 1), shared);
-        // A result too large to keep is not kept.
-        push_all();
-        assert_eq!(drain(&queue, MAX_SHARED + 1), sent.map(|(route, _)| route));
-    }
-
-    #[test]
-    fn a_read_that_already_runs_is_not_shared_with_a_later_one() {
-        let queue = Queue::default();
-        queue.push(job("status", false, 1));
-        queue.next().unwrap();
-        queue.push(job("status", false, 2));
-        queue.ran(&Arc::new(Reply::new(200, "", "")));
-        assert_eq!(drain(&queue, 1), ["status"]);
-    }
-
-    #[test]
-    fn a_page_that_moves_on_drops_only_the_reads_it_left() {
-        let queue = Queue::default();
-        for (route, post, port, load) in [
-            ("doctor", false, 1, "a/1"),
-            ("status", false, 2, "a/1"),
-            ("effective", false, 3, "b/1"),
-            ("sync", true, 4, "a/1"),
-            ("skills", false, 5, ""),
-            // Behind another request of its connection: it cannot go now.
-            ("usage", false, 5, "a/1"),
-            ("plan", false, 6, "a/2"),
-        ] {
-            assert!(queue.push(job_from(route, post, port, load)).is_none());
-        }
-        assert!(!queue.gone_past("a", 2));
-        assert_eq!(
-            drain(&queue, 1),
-            ["effective", "sync", "skills", "usage", "plan"]
-        );
-    }
-
-    #[test]
-    fn a_load_the_page_has_gone_past_is_known_and_the_memory_is_bounded() {
-        let queue = Queue::default();
-        assert!(!queue.gone_past("a", 2));
-        assert!(queue.gone_past("a", 1));
-        assert!(!queue.gone_past("a", 2), "the same load asks for more");
-        assert!(!queue.gone_past("b", 1), "another page counts for itself");
-        for page in 0..2 * MAX_PAGES {
-            queue.gone_past(&page.to_string(), 1);
-            queue.gone_past("a", 2);
-        }
-        assert_eq!(queue.lock().pages.len(), MAX_PAGES);
-        assert!(queue.gone_past("a", 1), "a page in use is not forgotten");
-    }
-
-    fn route_of(job: &Job) -> &'static str {
-        let Work::Command(call) = &job.work else {
-            unreachable!()
-        };
-        call.route.path
-    }
-
-    #[test]
-    fn commands_run_in_the_order_they_came() {
-        let queue = Queue::default();
-        assert!(queue.idle());
-        // Connection 1 sends several at once: its later change keeps its place.
-        let sent = [
-            ("status", false, 1),
-            ("profile/set", true, 1),
-            ("status", false, 2),
-            ("profile/rm", true, 3),
-        ];
-        for (route, post, port) in sent {
-            assert!(queue.push(job(route, post, port)).is_none());
-        }
-        for (route, _, _) in sent {
-            assert_eq!(route_of(&queue.next().unwrap()), route);
-        }
-        assert!(!queue.idle(), "the last one still runs");
-    }
-
-    #[test]
-    fn a_quick_read_waits_its_turn_only_behind_its_own_connection() {
-        let queue = Queue::default();
-        assert!(queue.push(job("machines", false, 1)).is_some(), "at once");
-        assert!(queue.push(job("status", false, 1)).is_none());
-        assert!(queue.push(job("sync", true, 2)).is_none());
-        assert!(queue.push(job("machines", false, 1)).is_none());
-        assert!(queue.push(job("agents", false, 3)).is_some(), "at once");
-        for route in ["status", "sync", "machines"] {
-            assert_eq!(route_of(&queue.next().unwrap()), route);
-        }
-    }
-
-    #[test]
-    fn past_the_limit_a_read_is_refused_and_what_cannot_be_refused_waits() {
-        let queue = Queue::default();
-        for _ in 0..MAX_WAITING {
-            assert!(queue.push(job("status", false, 1)).is_none());
-            assert!(queue.push(job("sync", true, 2)).is_none());
-        }
-        let refused = queue.push(job("plan", false, 3)).unwrap();
-        assert!(matches!(refused.work, Work::Reply(reply) if reply.status == 503));
-        assert!(
-            queue.push(job("agents", false, 3)).is_some(),
-            "still at once"
-        );
-        std::thread::scope(|scope| {
-            // A change, and a quick read behind its own connection. One place of
-            // each kind frees up: both get in, whenever their threads start.
-            let change = scope.spawn(|| queue.push(job("rollback", true, 4)).is_none());
-            let behind = scope.spawn(|| queue.push(job("machines", false, 1)).is_none());
-            assert_eq!(route_of(&queue.next().unwrap()), "status");
-            assert_eq!(route_of(&queue.next().unwrap()), "sync");
-            assert!(change.join().unwrap() && behind.join().unwrap());
-        });
-        let waiting: Vec<_> = queue.lock().jobs.iter().map(route_of).collect();
-        assert_eq!(waiting.len(), 2 * MAX_WAITING);
-        let last = &waiting[2 * MAX_WAITING - 2..];
-        assert!(last.contains(&"rollback") && last.contains(&"machines"));
-    }
-
-    #[test]
-    fn stopping_starts_nothing_that_waits() {
-        let queue = Queue::default();
-        queue.push(job("status", false, 1));
-        queue.push(job("sync", true, 2));
-        let _running = queue.next().unwrap();
-        queue.stop();
-        assert!(queue.next().is_none());
-    }
 
     /// Why `execute_beside` may leave the guard out: apart from its crash
     /// recovery it does nothing for a quick route, whatever the repo holds.
