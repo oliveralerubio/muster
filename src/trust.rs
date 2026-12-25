@@ -17,7 +17,7 @@ use crate::signing::{self, Signer};
 /// Commands that consume security state (recipients, vault ciphertext,
 /// roles, secret policies) and so verify the signed fleet state first.
 /// Everything else only gets the one-time legacy migration below.
-const SECURITY_CONSUMING: &[&str] = &[
+pub(crate) const SECURITY_CONSUMING: &[&str] = &[
     "sync",
     "status",
     "doctor",

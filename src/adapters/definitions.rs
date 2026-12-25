@@ -609,8 +609,9 @@ pub struct Active {
 static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 static ACTIVE: RwLock<Option<Arc<Active>>> = RwLock::new(None);
-/// Agent id -> (installed version it was resolved for, layout).
-type LayoutCache = BTreeMap<&'static str, (Option<Version>, Option<Arc<ResolvedLayout>>)>;
+/// Agent id -> (serial of the definitions and installed version it was resolved
+/// for, layout).
+type LayoutCache = BTreeMap<&'static str, (u64, Option<Version>, Option<Arc<ResolvedLayout>>)>;
 static LAYOUTS: Mutex<LayoutCache> = Mutex::new(BTreeMap::new());
 /// Executable as invoked -> (what it resolves to, its modification time and
 /// size, muster.lock's modification time; the version found).
@@ -796,8 +797,9 @@ pub fn layout(adapter: &Adapter) -> Option<Arc<ResolvedLayout>> {
         return None;
     }
     let installed = installed_version(adapter);
-    if let Some((version, cached)) = LAYOUTS.lock().expect("layouts lock").get(adapter.id) {
-        if *version == installed {
+    let serial = active.definitions.serial;
+    if let Some((of, version, cached)) = LAYOUTS.lock().expect("layouts lock").get(adapter.id) {
+        if *of == serial && *version == installed {
             return cached.clone();
         }
     }
@@ -812,7 +814,7 @@ pub fn layout(adapter: &Adapter) -> Option<Arc<ResolvedLayout>> {
     LAYOUTS
         .lock()
         .expect("layouts lock")
-        .insert(adapter.id, (installed, resolved.clone()));
+        .insert(adapter.id, (serial, installed, resolved.clone()));
     resolved
 }
 

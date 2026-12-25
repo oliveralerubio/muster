@@ -281,6 +281,79 @@ fn ui_doctor_uses_only_the_simulated_machine_path() {
     assert_eq!(api["ok"], true);
 }
 
+/// The panel answers quick reads while a command runs, and a change sent
+/// meanwhile still waits for that command. Nothing here is timed: the slow
+/// command ends only once the quick answers have arrived.
+#[test]
+fn ui_quick_reads_do_not_wait_for_a_running_command() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    for tool in ["touch", "sleep"] {
+        env.link_system_exe(tool);
+    }
+    let (started, gate) = (env.path().join("started"), env.path().join("gate"));
+    // A secret manager that hangs until the gate opens (or this test gave up).
+    env.fake_exe(
+        "op",
+        &format!(
+            "touch '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\necho 2.30.0",
+            started.display(),
+            gate.display()
+        ),
+    );
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let manifest = env.config_dir().join("muster.toml");
+    let send = |ui: &Ui, method: &str, path: &str, body: &str| {
+        let mut stream = TcpStream::connect(&ui.address).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nCookie: {cookie}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            ui.address,
+            body.len()
+        )
+        .unwrap();
+        stream
+    };
+    let read = |mut stream: TcpStream| {
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+
+    let slow = send(&ui, "GET", "/api/secret/check", "");
+    while !started.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let set = r#"{"name":"queued","toml":"","confirm":true}"#;
+    let change = send(&ui, "POST", "/api/profile/set", set);
+
+    let quick = ["/", "/style.css", "/app.js", "/api/onboarding"];
+    let views = ["machines", "members", "groups", "agents", "schedule"];
+    let views = views.iter().map(|v| format!("/api/{v}"));
+    for path in quick.iter().map(ToString::to_string).chain(views) {
+        let (status, _, body) = ui.request("GET", &path, Some(&cookie), None);
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    // Checked before anything waits: a bad request is refused at once.
+    let (status, _, _) = ui.request("GET", "/api/status", None, None);
+    assert_eq!(status, 401);
+    assert!(
+        !std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("queued"),
+        "a change never runs next to another command"
+    );
+
+    std::fs::write(&gate, "").unwrap();
+    assert!(read(slow).starts_with("HTTP/1.1 200"));
+    let change = read(change);
+    assert!(change.starts_with("HTTP/1.1 200"), "{change}");
+    let (_, _, body) = ui.request("GET", "/api/profiles", Some(&cookie), None);
+    assert!(body.contains("queued"), "{body}");
+}
+
 #[test]
 fn ui_secret_reveal_requires_confirmation_and_is_recorded() {
     let env = support::MusterEnv::new();
