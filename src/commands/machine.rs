@@ -715,6 +715,7 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
     let local_name = machine::load_name(&ctx.state_dir);
     let local_sync = machine::local_last_sync(&ctx.state_dir);
 
+    let groups = layer::GroupProfiles::new(&manifest);
     let mut machines = Vec::new();
     for (name, m) in &manifest.machines {
         let is_current = is_current_machine(
@@ -730,7 +731,7 @@ fn list(ctx: &mut Context, _params: &Params) -> Result<Value, MusterError> {
         } else if m.applied_profile.is_none() {
             "enrolled"
         } else {
-            let target_digest = layer::digest(&ctx.config_dir, &manifest, name);
+            let target_digest = layer::digest_in(&ctx.config_dir, &manifest, &groups, name);
             if m.applied_profile.as_deref() == Some(target_digest.as_str()) {
                 "active"
             } else {
