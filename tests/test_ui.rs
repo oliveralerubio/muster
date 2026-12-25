@@ -1,6 +1,6 @@
 use crate::support;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -464,9 +464,51 @@ fn ui_pipelined_requests_wait_without_holding_up_the_panel() {
     assert_eq!(codes(piped), [200, 200, 404, 401, 100, 200, 200, 200]);
 }
 
-/// A page that moved on gives up the reads of its earlier view loads: the ones
-/// that wait, wherever they stand on their connection, and the ones that only
-/// arrive now. Never a change.
+/// Changes run in the order they came, also when one is sent behind a slow
+/// command on its own connection and the next on another.
+#[test]
+fn ui_changes_keep_their_order_across_connections() {
+    // With `Expect`, the panel cannot read the body before its turn.
+    for expect in ["", "Expect: 100-continue\r\n"] {
+        let env = support::MusterEnv::new();
+        env.run(&["--yes", "init"]).assert().success();
+        env.run(&["--yes", "profile", "set", "p", "--toml", ""])
+            .assert()
+            .success();
+        let (started, gate) = hanging_secret_manager(&env);
+        let mut ui = Ui::start(&env);
+        let cookie = ui.session();
+        let signed = format!("Cookie: {cookie}\r\nContent-Type: application/json\r\n");
+
+        let mut first = TcpStream::connect(&ui.address).unwrap();
+        let slow = request_text(&ui, &signed, "GET", "/api/secret/check", "");
+        first.write_all(slow.as_bytes()).unwrap();
+        wait_for(&started);
+        let set = r#"{"name":"p","toml":"","confirm":true}"#;
+        let last = format!("{signed}{expect}Connection: close\r\n");
+        let set = request_text(&ui, &last, "POST", "/api/profile/set", set);
+        first.write_all(set.as_bytes()).unwrap();
+        // Two sockets are read in no fixed order: let the first one arrive.
+        std::thread::sleep(Duration::from_millis(300));
+        let rm = r#"{"name":"p","confirm":true}"#;
+        let second = send(&ui, &cookie, "POST", "/api/profile/rm", rm);
+        std::thread::sleep(Duration::from_millis(300));
+
+        std::fs::write(&gate, "").unwrap();
+        let replies = codes(first);
+        assert_eq!(replies.last(), Some(&200), "{replies:?}");
+        let second = receive(second);
+        assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+        let (_, _, profiles) = ui.request("GET", "/api/profiles", Some(&cookie), None);
+        let profiles: Value = serde_json::from_str(&profiles).unwrap();
+        let left = profiles["result"]["profiles"].as_array().unwrap();
+        assert!(left.iter().all(|p| p["name"] != "p"), "set overtook rm");
+    }
+}
+
+/// A page that moved on gives up the reads of its earlier view loads, the ones
+/// that wait and the ones that only arrive now. Never a change, nor a read whose
+/// reply would have to wait for another one of its connection.
 #[test]
 fn ui_a_page_that_moves_on_gives_up_its_reads_only() {
     let env = support::MusterEnv::new();
@@ -533,7 +575,11 @@ fn ui_a_page_that_moves_on_gives_up_its_reads_only() {
     std::fs::write(&gate, "").unwrap();
     assert!(receive(slow).starts_with("HTTP/1.1 200"));
     assert_eq!(codes(change), [200], "a change is never given up");
-    assert_eq!(codes(piped), [200, 409]);
+    assert_eq!(
+        codes(piped),
+        [200, 200],
+        "behind a wanted one it still runs"
+    );
 }
 
 /// Ctrl-D ends the panel once the running command has answered, whatever else
@@ -2217,6 +2263,119 @@ fn history_is_a_registry_command_matching_the_web_route() {
     assert!(web["result"]["generations"].as_array().is_some());
 }
 
+/// State with 30 generations and 200 events, plus one torn log line that
+/// `history` has always skipped. Generation 23 is a copied folder whose file
+/// still says 1: folders, not files, number the generations.
+fn long_history(env: &support::MusterEnv) -> std::path::PathBuf {
+    env.run(&["--yes", "init"]).assert().success();
+    let state = env.path().join(".local/state/muster");
+    for n in 1..=30 {
+        let dir = state.join(format!("generations/{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let generation = json!({
+            "number": if n == 23 { 1 } else { n }, "created_at": "2026-12-01T10:00:00Z", "kind": "apply",
+            "files": {}, "approved": {}, "backups": [],
+        });
+        std::fs::write(dir.join("generation.json"), generation.to_string()).unwrap();
+    }
+    let mut log = String::from("{\"at\":\"2026{\"at\":\"2026-12-01T10:00:00Z\"}\n");
+    for n in 1..=200 {
+        let event = json!({
+            "at": "2026-12-01T10:00:00Z", "action": "secret.get",
+            "subject": format!("app/{n}"), "actor": "box",
+        });
+        log += &format!("{event}\n");
+    }
+    std::fs::write(state.join("history.jsonl"), log).unwrap();
+    state
+}
+
+#[test]
+fn text_history_opens_only_the_generations_it_prints() {
+    let env = support::MusterEnv::new();
+    let state = long_history(&env);
+    // Reading any generation below the ten newest would fail the command.
+    for n in 1..=20 {
+        std::fs::write(state.join(format!("generations/{n}/generation.json")), "{").unwrap();
+    }
+    let out = env.run(&["history"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("  #30   2026-12-01 10:00  apply  0 file(s)\n  #29 "));
+    assert!(
+        text.contains("  #21 ") && !text.contains("  #20 "),
+        "{text}"
+    );
+    assert!(text.contains("app/191 by box\n") && !text.contains("app/190 "));
+    // 20 generations and 190 events; the torn line is not an event.
+    assert!(text.contains("\n210 older entries hidden; "), "{text}");
+
+    let out = env.run(&["history", "--limit", "15"]).output().unwrap();
+    assert!(!out.status.success(), "a corrupt generation is not hidden");
+}
+
+#[test]
+fn limited_history_is_bounded_and_its_pages_reach_every_item() {
+    let env = support::MusterEnv::new();
+    long_history(&env);
+    let (_, full) = env.run_json(&["--format", "json", "history"]);
+    let full = full.result().clone();
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let mut get = |query: &str| {
+        let path = format!("/api/history?{query}");
+        let (status, web) = web_json(&mut ui, "GET", &path, &cookie, None);
+        assert_eq!(status, 200, "{web}");
+        web["result"].clone()
+    };
+    let first = get("limit=8");
+    assert_eq!(first["total"], json!({ "generations": 30, "events": 200 }));
+    assert_eq!(first["commits"], full["commits"]);
+    for list in ["generations", "events"] {
+        let mut page = first.clone();
+        let mut pages = Vec::new();
+        loop {
+            let items = page[list].as_array().unwrap().clone();
+            assert!(items.len() <= 8, "{page}");
+            pages.push(items);
+            let Some(cursor) = page["older"][list].as_str() else {
+                break;
+            };
+            page = get(&format!("limit=8&before={}", cursor.replace(':', "%3A")));
+        }
+        let paged: Vec<Value> = pages.into_iter().rev().flatten().collect();
+        let mut all = full[list].as_array().unwrap().clone();
+        if list == "generations" {
+            for generation in &mut all {
+                let generation = generation.as_object_mut().unwrap();
+                let files = generation.remove("files").unwrap();
+                generation.insert("file_count".into(), files.as_array().unwrap().len().into());
+            }
+        }
+        assert_eq!(paged, all);
+    }
+}
+
+#[test]
+fn history_rejects_paging_it_cannot_do() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    for args in [
+        &["--limit", "0"][..],
+        &["--limit", "5", "--before", "events:1"],
+        &["--format", "json", "--before", "events:1"],
+        &["--format", "json", "--limit", "5", "--before", "secrets:1"],
+        &["--format", "json", "--limit", "5", "--before", "events:-1"],
+    ] {
+        let out = env.run(&[&["history"], args].concat()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
 #[test]
 fn web_secret_write_matches_cli_stdin_write() {
     let cli_env = support::MusterEnv::new();
@@ -2350,6 +2509,33 @@ fn web_import_agents_route_matches_cli() {
         std::fs::read_to_string(env.config_dir().join("AGENTS.md")).unwrap(),
         "Be kind.\n"
     );
+}
+
+/// A reference file that is not UTF-8 makes reading it fail: the managed
+/// skill would then count as an unmanaged one.
+#[test]
+fn ui_onboarding_does_not_read_skill_contents() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    for skill in [
+        env.config_dir().join("skills/mine"),
+        env.home.path().join(".claude/skills/mine"),
+    ] {
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: mine\ndescription: Mine\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("blob.bin"), [0xff]).unwrap();
+    }
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).expect("onboarding JSON");
+    assert_eq!(reply["result"]["unmanaged_skills_count"], 0, "{reply}");
+    assert_eq!(reply["result"]["has_agent_config"], true, "{reply}");
 }
 
 #[test]

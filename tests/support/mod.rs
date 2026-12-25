@@ -250,6 +250,47 @@ impl MusterEnv {
 }
 
 impl MusterEnv {
+    /// Put a `git` in the temp bin dir that holds every download of a skill
+    /// source until `together` of them run at once, then runs the real one.
+    /// Returns a directory where `counts` lists how many were running as each
+    /// one started; `gave-up` appears there if they never ran together.
+    pub fn hold_source_downloads(&self, together: usize) -> PathBuf {
+        let dir = self.path().join("downloads");
+        std::fs::create_dir_all(dir.join("running")).expect("downloads dir");
+        let script = r#"dir='@DIR@'
+case "$*" in
+*protocol.allow=never*) ;;
+*) exec '@GIT@' "$@" ;;
+esac
+: > "$dir/running/$$"
+running=$(ls "$dir/running" | wc -l)
+echo $running >> "$dir/counts"
+[ $running -lt @TOGETHER@ ] || : > "$dir/open"
+tries=0
+until [ -e "$dir/open" ] || [ -e "$dir/gave-up" ]; do
+  tries=$((tries + 1))
+  [ $tries -lt 600 ] || : > "$dir/gave-up"
+  sleep 0.1
+done
+# Leave time for one more than allowed to start and be counted.
+sleep 0.2
+'@GIT@' "$@"
+code=$?
+rm "$dir/running/$$"
+exit $code"#;
+        let git = Path::new(&host_path()).join("git");
+        self.fake_exe(
+            "git",
+            &script
+                .replace("@DIR@", &dir.display().to_string())
+                .replace("@GIT@", &git.display().to_string())
+                .replace("@TOGETHER@", &together.to_string()),
+        );
+        dir
+    }
+}
+
+impl MusterEnv {
     /// Like [`MusterEnv::run`], but PATH is ONLY the temp bin dir, so the
     /// host's real agent CLIs never leak in. Link what the test needs with
     /// [`MusterEnv::link_system_exe`] (e.g. `git`).
