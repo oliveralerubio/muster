@@ -125,7 +125,7 @@ thread_local! {
     pub(crate) static DECRYPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-const NOT_A_RECIPIENT: &str = "this machine is not a recipient of the secret group";
+pub(crate) const NOT_A_RECIPIENT: &str = "this machine is not a recipient of the secret group";
 
 /// Whether `err` means the identity is simply not a reader of the group.
 pub fn is_not_a_recipient(err: &MusterError) -> bool {

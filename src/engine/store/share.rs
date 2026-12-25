@@ -76,6 +76,8 @@ pub(in crate::engine) fn run(state_dir: &Path, budget: Duration) -> Vec<String> 
 
 fn save(cursor: &Path, n: u64) -> Result<()> {
     let partial = cursor.with_extension("partial");
+    // Never written through: whatever has this name may share its bytes.
+    remove(&partial)?;
     write_private(&partial, &n.to_string()).map_err(|e| Error::other(e.to_string()))?;
     fs::rename(&partial, cursor)
 }

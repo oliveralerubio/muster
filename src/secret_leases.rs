@@ -5,7 +5,7 @@
 //! so approved reads run side by side. Changing the file takes it exclusively
 //! and therefore waits for the reads in progress. Nobody upgrades a lock in
 //! place: release, lock again, check again. Listing takes no lock, because the
-//! file is only ever replaced whole.
+//! file is only ever replaced whole, unless an expired lease has to leave it.
 use crate::platform::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -133,23 +133,14 @@ fn load(state: &Path) -> Result<(Data, bool), MusterError> {
     Ok((data, expired))
 }
 
-/// Drops expired leases from the file, unless that means waiting for a read in
-/// progress. They are never honored either way: every check looks at the clock.
-fn try_prune(state: &Path) -> Result<(), MusterError> {
-    let lock = open_lock(state, LOCK_FILE)?;
-    if lock.try_lock().is_ok() {
-        Store::load(state, lock)?;
-    }
-    Ok(())
-}
-
-/// Pending requests and live leases, for display only: it waits for nobody, so
-/// it must never decide whether a secret may be used.
+/// Pending requests and live leases, for display only: it takes no lock, so it
+/// must never decide whether a secret may be used. A lease seen as expired is
+/// gone for good, even if the clock moves back: it leaves the file first, which
+/// waits for the reads in progress.
 pub fn list(state: &Path) -> Result<Data, MusterError> {
     let (data, expired) = load(state)?;
     if expired {
-        // The answer is already right; the next change cleans up otherwise.
-        let _ = try_prune(state);
+        return Ok(Store::open(state)?.data);
     }
     Ok(data)
 }
@@ -160,15 +151,16 @@ pub struct ReadLock {
 }
 impl ReadLock {
     fn acquire(state: &Path) -> Result<(Self, Data), MusterError> {
-        let mut lock_file = lock(state, true)?;
-        let (mut data, expired) = load(state)?;
-        if expired {
-            drop(lock_file);
-            try_prune(state)?;
-            lock_file = lock(state, true)?;
-            data = load(state)?.0;
+        loop {
+            let lock = lock(state, true)?;
+            let (data, expired) = load(state)?;
+            if !expired {
+                return Ok((Self { _lock: lock }, data));
+            }
+            // Expired leases leave the file before anyone goes on: see `list`.
+            drop(lock);
+            drop(Store::open(state)?);
         }
-        Ok((Self { _lock: lock_file }, data))
     }
 }
 
@@ -477,29 +469,49 @@ mod tests {
         other.try_lock().unwrap();
     }
 
+    /// Whoever sees that a lease expired leaves it out of the file before
+    /// going on, so it cannot count again if the clock moves back. That waits
+    /// for the reads in progress; without expired leases nobody waits.
     #[test]
-    fn expired_leases_never_count_and_leave_the_file_once_nobody_reads() {
+    fn expired_leases_never_count_and_leave_the_file_before_anyone_goes_on() {
+        type See = fn(&Path) -> Data;
+        let ways: [See; 2] = [
+            |state| list(state).unwrap(),
+            |state| ReadLock::acquire(state).unwrap().1,
+        ];
+        for see in ways {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            let (reading, _) = ReadLock::acquire(state).unwrap();
+            seed(state, vec![lease("live", now() + 900)]);
+            assert!(see(state).approved("live", "claude", None));
+
+            // A lease ends at `expires_at`, not after it.
+            seed(
+                state,
+                vec![lease("ended", now()), lease("live", now() + 900)],
+            );
+            std::thread::scope(|scope| {
+                let seen = scope.spawn(|| see(state));
+                // It holds the gate while it waits for `reading`.
+                let gate = open_lock(state, GATE_FILE).unwrap();
+                while gate.try_lock().is_ok() {
+                    gate.unlock().unwrap();
+                    std::thread::yield_now();
+                }
+                assert!(!seen.is_finished());
+                assert_eq!(on_disk(state), ["ended", "live"]);
+                drop(reading);
+                let data = seen.join().unwrap();
+                assert!(!data.approved("ended", "claude", None));
+                assert!(data.approved("live", "claude", None));
+                assert!(!data.approved("live", "claude", Some("work")));
+            });
+            assert_eq!(on_disk(state), ["live"]);
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path();
-        let (reading, _) = ReadLock::acquire(state).unwrap();
-        // A lease ends at `expires_at`, not after it.
-        seed(
-            state,
-            vec![lease("ended", now()), lease("live", now() + 900)],
-        );
-
-        // Cleaning up would mean waiting for `reading`: nobody does.
-        let (also_reading, data) = ReadLock::acquire(state).unwrap();
-        assert!(!data.approved("ended", "claude", None));
-        assert!(data.approved("live", "claude", None));
-        assert!(!data.approved("live", "claude", Some("work")));
-        assert_eq!(list(state).unwrap().leases.len(), 1);
-        assert_eq!(on_disk(state), ["ended", "live"]);
-
-        drop((reading, also_reading));
-        assert_eq!(list(state).unwrap().leases.len(), 1);
-        assert_eq!(on_disk(state), ["live"]);
-
         seed(state, vec![lease("ended", now())]);
         // A refusal is final, even if the clock moves back afterwards.
         assert!(check_or_request(state, "ended", "claude", "cli")
