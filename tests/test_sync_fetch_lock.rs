@@ -21,6 +21,7 @@ case "$c" in *upload-pack*) echo fetch ;; *) echo push ;; esac >> "$T/connection
 [ -z "$JITTER" ] || sleep "0.0$(($$ % 10))"
 hold() { [ -s "$T/$1" ] || return 0; : > "$T/$1"; echo here > "$T/reached"; read _ < "$T/release"; }
 hold hold-before
+if [ -s "$T/fail" ]; then : > "$T/fail"; echo "the remote is broken" >&2; exit 1; fi
 sh -c "$c" || exit
 hold hold-after"#;
 
@@ -160,7 +161,9 @@ impl Fleet {
             .filter(|line| !line.contains("refs/muster/incoming/"))
             .collect();
         let status = git(&config, &["status", "--porcelain", "--branch"]);
-        format!("{}\n{}\n{status}", self.head(), refs.join("\n"))
+        // Shared by every git that fetches here.
+        let fetched = std::fs::read_to_string(config.join(".git/FETCH_HEAD")).unwrap();
+        format!("{}\n{}\n{status}\n{fetched}", self.head(), refs.join("\n"))
     }
 
     fn published(&self) -> String {
@@ -300,6 +303,28 @@ fn a_download_that_no_longer_matches_is_not_trusted() {
     let done = fleet.release(sync);
     assert_eq!(done["ok"], true, "{done}");
     assert!(fleet.connections().starts_with("fetch fetch"));
+}
+
+#[test]
+fn a_failed_download_only_counts_for_the_remote_that_failed() {
+    let fleet = Fleet::new();
+    let config = fleet.env.config_dir();
+    let sync = fleet.held_sync("hold-before", "5000");
+    std::fs::write(fleet.remote.join("fail"), "fail").unwrap();
+    let failed = fleet.release(sync);
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert!(failed.to_string().contains("the remote is broken"));
+    assert_eq!(fleet.connections(), "fetch", "not asked twice");
+
+    // Another command pointed `origin` at a working remote meanwhile.
+    let sync = fleet.held_sync("hold-before", "5000");
+    std::fs::write(fleet.remote.join("fail"), "fail").unwrap();
+    let theirs = fleet.publish_elsewhere("note");
+    let moved = format!("ssh://otherhost{}", fleet.bare().display());
+    git(&config, &["remote", "set-url", "origin", &moved]);
+    let done = fleet.release(sync);
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!((fleet.head(), fleet.tracking()), (theirs.clone(), theirs));
 }
 
 #[test]
