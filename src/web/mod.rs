@@ -1961,18 +1961,18 @@ mod tests {
             "still at once"
         );
         std::thread::scope(|scope| {
-            // A change, and a quick read behind its own connection.
+            // A change, and a quick read behind its own connection. One place of
+            // each kind frees up: both get in, whenever their threads start.
             let change = scope.spawn(|| queue.push(job("rollback", true, 4)).is_none());
             let behind = scope.spawn(|| queue.push(job("machines", false, 1)).is_none());
-            let mut runs = Vec::new();
-            for _ in 0..2 * MAX_WAITING + 2 {
-                assert!(queue.lock().jobs.len() <= 2 * MAX_WAITING);
-                runs.push(route_of(&queue.next().unwrap()));
-            }
+            assert_eq!(route_of(&queue.next().unwrap()), "status");
+            assert_eq!(route_of(&queue.next().unwrap()), "sync");
             assert!(change.join().unwrap() && behind.join().unwrap());
-            let late = &runs[2 * MAX_WAITING..];
-            assert!(late.contains(&"rollback") && late.contains(&"machines"));
         });
+        let waiting: Vec<_> = queue.lock().jobs.iter().map(route_of).collect();
+        assert_eq!(waiting.len(), 2 * MAX_WAITING);
+        let last = &waiting[2 * MAX_WAITING - 2..];
+        assert!(last.contains(&"rollback") && last.contains(&"machines"));
     }
 
     #[test]
