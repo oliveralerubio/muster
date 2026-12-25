@@ -481,6 +481,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
+    drop(secret_providers);
     // Grants come only from the config repo's manifest: a project's own
     // `.muster/muster.toml` cannot grant itself secrets.
     let project = match &options.target {

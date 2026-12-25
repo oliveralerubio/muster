@@ -1624,6 +1624,8 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
         }
         resolved.insert(reference.as_str().to_owned(), secret);
     }
+    // The command may run for hours: keep only the values it asked for.
+    drop(providers);
     drop(lease_guard);
 
     let mut child_cmd = Command::new(&command[0]);

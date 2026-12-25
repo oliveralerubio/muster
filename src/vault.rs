@@ -60,6 +60,21 @@ impl Drop for SecretEntry {
     }
 }
 
+/// A group decrypted once, for a caller that needs several of its secrets.
+/// The values are zeroized when it is dropped.
+pub(crate) struct DecryptedGroup(GroupData);
+
+impl DecryptedGroup {
+    pub(crate) fn get(&self, name: &str) -> Result<SecretValue, MusterError> {
+        let entry = self
+            .0
+            .secrets
+            .get(name)
+            .ok_or_else(|| not_found(&self.0.group, name))?;
+        Ok(SecretValue::new(entry.ciphertext_or_value.clone()))
+    }
+}
+
 /// Plaintext sidecar: same shape as [`GroupData`] minus the values.
 #[derive(Serialize, Deserialize)]
 struct GroupMeta {
@@ -101,6 +116,13 @@ pub struct GroupView {
     pub readers: Vec<String>,
     /// Secret names held in the group.
     pub secrets: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread decrypted a group file, for tests that check
+    /// that a group is not decrypted again for each of its secrets.
+    pub(crate) static DECRYPTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 const NOT_A_RECIPIENT: &str = "this machine is not a recipient of the secret group";
@@ -202,12 +224,16 @@ impl Vault {
     }
 
     pub fn get(&self, group: &str, name: &str, id: &Identity) -> Result<SecretValue, MusterError> {
-        let data = self.read(group, id)?;
-        let entry = data
-            .secrets
-            .get(name)
-            .ok_or_else(|| not_found(group, name))?;
-        Ok(SecretValue::new(entry.ciphertext_or_value.clone()))
+        self.decrypt_group(group, id)?.get(name)
+    }
+
+    /// Every value of `group`, for [`DecryptedGroup::get`].
+    pub(crate) fn decrypt_group(
+        &self,
+        group: &str,
+        id: &Identity,
+    ) -> Result<DecryptedGroup, MusterError> {
+        self.read(group, id).map(DecryptedGroup)
     }
 
     pub fn rotate(
@@ -550,6 +576,8 @@ impl Vault {
             )));
         }
         let armored = fs::read(&path).map_err(|e| io_err(&path, e))?;
+        #[cfg(test)]
+        DECRYPTIONS.set(DECRYPTIONS.get() + 1);
         let plaintext = decrypt(&armored, id)?;
         let data: GroupData =
             serde_json::from_slice(&plaintext).map_err(|e| MusterError::InvalidConfig {

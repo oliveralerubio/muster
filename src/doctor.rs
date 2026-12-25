@@ -2496,6 +2496,7 @@ fn check_ai_providers(ctx: &Context, manifest: &Manifest) -> Check {
             }
         }
     }
+    drop(secret_providers);
     for (agent, id) in &merged.agents.ai_providers {
         if merged
             .agents
