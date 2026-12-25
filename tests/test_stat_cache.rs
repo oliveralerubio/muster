@@ -251,10 +251,13 @@ fn a_change_on_path_is_planned() {
     assert_eq!(changes(&env), 0);
     assert_ne!(fs::metadata(&cache).unwrap().modified().unwrap(), saved);
 
-    // On `PATH`, the built-in MCP server is started by name.
+    // `muster` on `PATH` may change how the built-in MCP server is started:
+    // plan again, although here the command in the files is kept.
     converge(&env);
+    let saved = fs::metadata(&cache).unwrap().modified().unwrap();
     symlink(env!("CARGO_BIN_EXE_muster"), bin.join("muster")).unwrap();
-    assert_ne!(changes(&env), 0);
+    assert_eq!(changes(&env), 0);
+    assert_ne!(fs::metadata(&cache).unwrap().modified().unwrap(), saved);
 }
 
 /// Runs `edit` after `command` planned and before it saves the cache.
