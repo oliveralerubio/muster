@@ -231,8 +231,6 @@ function diagnostics(data) {
 
 function table(headers, rows, empty, cls, widths) {
   if (!rows.length) return empty instanceof Node ? empty : el("p", { class: "empty" }, empty || "Nothing to show.");
-  const isActions = (cell) => cell instanceof Node
-    && (cell.tagName === "BUTTON" || (cell.getAttribute("class") || "").includes("actions"));
   const label = headers.filter(Boolean).join(", ");
   // Column widths travel as wN classes on the header cells (the panel's CSP
   // blocks inline styles, so inline style attributes and <col> width styles are silently dropped),
@@ -246,8 +244,50 @@ function table(headers, rows, empty, cls, widths) {
         const attrs = fixed ? { scope: "col", class: "w" + widths[i] } : { scope: "col" };
         return el("th", attrs, h || el("span", { class: "sr-only" }, "Actions"));
       }))),
-      el("tbody", {}, rows.map((row) => el("tr", {}, row.map((cell) =>
-        el("td", isActions(cell) ? { class: "cell-actions" } : {}, cell)))))));
+      el("tbody", {}, rows.map(tableRow))));
+}
+
+function tableRow(cells) {
+  const isActions = (cell) => cell instanceof Node
+    && (cell.tagName === "BUTTON" || (cell.getAttribute("class") || "").includes("actions"));
+  return el("tr", {}, cells.map((cell) =>
+    el("td", isActions(cell) ? { class: "cell-actions" } : {}, cell)));
+}
+
+// History lists only grow, so the view asks for their newest rows and adds
+// older ones on request: as many again as it already shows, up to a limit.
+const HISTORY_PAGE = 50;
+const HISTORY_PAGE_MAX = 500;
+
+// One history list (`generations` or `events`), newest first. While the server
+// holds older rows, a line under the table says how many of the total are shown.
+function historyTable(list, result, headers, row, empty) {
+  const rowsOf = (page) => (page[list] || []).slice().reverse().map(row);
+  const first = rowsOf(result);
+  const wrap = table(headers, first, empty);
+  let cursor = (result.older || {})[list];
+  if (!cursor) return wrap;
+  let shown = first.length;
+  const note = el("span", { class: "muted", role: "status", tabindex: "-1" });
+  const describe = () => note.replaceChildren(cursor
+    ? `Showing the newest ${shown.toLocaleString()} of ${result.total[list].toLocaleString()} ${list}.`
+    : `Showing all ${shown.toLocaleString()} ${list}.`);
+  const more = button(`Show older ${list}`, async () => {
+    const data = await api(`history?limit=${Math.min(shown, HISTORY_PAGE_MAX)}&before=${encodeURIComponent(cursor)}`);
+    if (!data.ok) return toast(failMessage(data));
+    const rows = rowsOf(data.result);
+    wrap.querySelector("tbody").append(...rows.map(tableRow));
+    shown += rows.length;
+    cursor = data.result.older[list];
+    describe();
+    syncScrollRegions();
+    if (!cursor) {
+      more.hidden = true;
+      note.focus({ preventScroll: true });
+    }
+  });
+  describe();
+  return [wrap, el("div", { class: "actions table-more" }, note, more)];
 }
 
 // Diff rendering shared by the plan preview and every edit preview.
@@ -1725,21 +1765,20 @@ const views = {
   },
 
   async history(token) {
-    const data = await api("history");
+    const data = await api("history?limit=" + HISTORY_PAGE);
     if (token !== undefined && token !== navToken) return;
     const r = data.result || {};
-    const generations = (r.generations || []).slice().reverse();
     const commits = r.commits || [];
     render("History & generations", [],
       el("h2", {}, "Generations"),
-      table(["#", "Created", "Kind", "Files", ""], generations.map((g) => [
-        g.number, timeCell(g.created_at), g.rollback_of ? `${g.kind} of ${g.rollback_of}` : g.kind, (g.files || []).length,
+      historyTable("generations", r, ["#", "Created", "Kind", "Files", ""], (g) => [
+        g.number, timeCell(g.created_at), g.rollback_of ? `${g.kind} of ${g.rollback_of}` : g.kind, g.file_count,
         button("Roll back", () => act(`Restore generation ${g.number}?`, "rollback", { generation: g.number })),
-      ]), "No generations yet."),
+      ], "No generations yet."),
       el("h2", {}, "Events"),
       el("p", { class: "section-desc" }, "Local audit trail of sensitive actions on this machine. The actor is what the local process recorded, not a cryptographically verified identity."),
-      table(["When", "Action", "Subject", "Actor"], (r.events || []).slice().reverse().map((e) => [timeCell(e.at), e.action, e.subject,
-        e.actor ? el("code", { class: "data" }, e.actor) : el("span", { class: "muted" }, "unknown")]), "No events recorded."),
+      historyTable("events", r, ["When", "Action", "Subject", "Actor"], (e) => [timeCell(e.at), e.action, e.subject,
+        e.actor ? el("code", { class: "data" }, e.actor) : el("span", { class: "muted" }, "unknown")], "No events recorded."),
       el("h2", {}, "Config repository commits (unverified Git metadata)"),
       el("p", { class: "section-desc" }, "Git commit authors and Muster-Actor trailers are unverified Git metadata for audit visibility only. Cryptographically verified fleet authority lives in fleet.state.json (`muster trust show`)."),
       table(["Commit", "When", "Summary", "Claimed actor (trailer)", "Git author (unverified)"], commits.map((c) => [
