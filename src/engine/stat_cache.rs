@@ -149,9 +149,11 @@ mod native {
             self.mode & 0o170_000 == 0o120_000
         }
 
-        /// Whether both are a regular file with the same mode.
-        fn same_kind(&self, other: &Self) -> bool {
-            self.exists && self.mode & 0o170_000 == 0o100_000 && self.mode == other.mode
+        /// Whether both are a regular file with the same mode, which keeps other
+        /// users out: a sync has to close any other one after every save.
+        fn same_private_file(&self, other: &Self) -> bool {
+            let private = self.mode & 0o170_077 == 0o100_000;
+            self.exists && private && self.mode == other.mode
         }
     }
 
@@ -510,7 +512,7 @@ mod native {
             };
             if cur != entry.stamp {
                 // Saved by its agent: only Muster's keys in it have to hold.
-                return cur.same_kind(&entry.stamp)
+                return cur.same_private_file(&entry.stamp)
                     && agent_files
                         .iter()
                         .any(|file| file.is_for(&entry.path) && file.hold());

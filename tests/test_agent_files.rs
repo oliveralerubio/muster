@@ -299,6 +299,38 @@ fn a_file_its_agent_saved_readable_by_others_is_closed_by_the_next_sync() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
+/// A plan may save its answer while only the mode is open, as nothing in the
+/// file changed. That must not cover the next save.
+#[test]
+fn a_save_to_a_file_others_can_read_is_never_covered_by_the_cache() {
+    let env = settled(&["one"], "");
+    let open = || std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(claude(&env), open()).unwrap();
+    age(&env.path());
+    plan(&env);
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(claude(&env)).unwrap()).unwrap();
+    // Compact and without a final newline: the agent's own layout.
+    save(&claude(&env), &state.to_string());
+    assert_eq!(
+        std::fs::metadata(claude(&env))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    for command in [&["plan"][..], &["status"], &["--yes", "sync"]] {
+        assert!(plans(&env, command), "{command:?} used the cache");
+    }
+    sync(&env);
+    let mode = std::fs::metadata(claude(&env))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 /// A plan with work left must not vouch for a file version it found wrong.
 #[test]
 fn a_plan_that_found_an_edited_key_never_vouches_for_it() {
