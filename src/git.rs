@@ -1139,7 +1139,7 @@ fn check(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
 /// instead of blocking this machine for good.
 fn check_network(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
     #[cfg(feature = "native")]
-    let limits = silence_limits(dir);
+    let limits = silence_limits(dir, args);
     #[cfg(not(feature = "native"))]
     let limits = [];
     succeeded(args, run_with(dir, args, &limits)?)
@@ -1148,7 +1148,8 @@ fn check_network(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
 /// Plain `ssh` plus the limits the user's ssh config leaves unset (`ssh -G`
 /// reads it without connecting). They measure silence, not duration: a slow
 /// link that still answers is never cut. A jump host's own handshake counts as
-/// connecting, so it gets longer. git appends the arguments.
+/// connecting, so it gets longer. An explicit `ServerAliveInterval 0` reads
+/// like the default there and gets the limit too. git appends the arguments.
 #[cfg(feature = "native")]
 const SSH_WITH_LIMITS: &str = r#"muster_ssh() {
   set_=$(ssh -G "$@" </dev/null 2>/dev/null | tr '\n' ';')
@@ -1165,18 +1166,15 @@ const SSH_WITH_LIMITS: &str = r#"muster_ssh() {
 /// Environment that makes git give up on a remote that stays silent for about
 /// a minute. Whatever the user configured for ssh or http is left alone.
 #[cfg(feature = "native")]
-fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
-    let keys = r"^(core\.sshcommand|ssh\.variant|http\.(.*\.)?lowspeed(limit|time))$";
+fn silence_limits(dir: &Path, args: &[&str]) -> Vec<(&'static str, &'static str)> {
+    let keys = r"^(core\.sshcommand|ssh\.variant)$";
     let configured = match run(dir, &["config", "--name-only", "--get-regexp", keys]) {
         // Exit code 1: none of them is set.
-        Ok(out) if matches!(out.status.code(), Some(0 | 1)) => {
-            String::from_utf8_lossy(&out.stdout).into_owned()
-        }
-        _ => return Vec::new(),
+        Ok(out) => out.status.code() != Some(1),
+        Err(_) => return Vec::new(),
     };
     let set = |key: &str| std::env::var_os(key).is_some();
-    let own_http = configured.lines().any(|key| key.starts_with("http."));
-    let own_ssh = configured.lines().any(|key| !key.starts_with("http."))
+    let own_ssh = configured
         || set("GIT_SSH")
         || set("GIT_SSH_VARIANT")
         // Plain `ssh` is what git runs by default.
@@ -1188,7 +1186,8 @@ fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
             ("GIT_SSH_VARIANT", "ssh"),
         ]);
     }
-    if !(own_http || set("GIT_HTTP_LOW_SPEED_LIMIT") || set("GIT_HTTP_LOW_SPEED_TIME")) {
+    let own_http = set("GIT_HTTP_LOW_SPEED_LIMIT") || set("GIT_HTTP_LOW_SPEED_TIME");
+    if !own_http && http_limits_unset(dir, args) {
         // One byte per second: a server that is still working sends keepalives.
         limits.extend([
             ("GIT_HTTP_LOW_SPEED_LIMIT", "1"),
@@ -1196,6 +1195,34 @@ fn silence_limits(dir: &Path) -> Vec<(&'static str, &'static str)> {
         ]);
     }
     limits
+}
+
+/// Whether `args` talks to http(s) servers for which the user set no limit of
+/// their own. `http.<url>.lowSpeedTime` counts only for the servers it names.
+#[cfg(feature = "native")]
+fn http_limits_unset(dir: &Path, args: &[&str]) -> bool {
+    // Both apply the user's `url.<base>.insteadOf` and connect to nobody.
+    let urls = if args.contains(&"push") {
+        run(dir, &["remote", "get-url", "--push", "--all", REMOTE])
+    } else {
+        let remote = args.iter().skip_while(|arg| **arg != "--").nth(1);
+        run(
+            dir,
+            &["ls-remote", "--get-url", "--", remote.unwrap_or(&REMOTE)],
+        )
+    };
+    let Some(urls) = urls.ok().filter(|out| out.status.success()) else {
+        return false;
+    };
+    String::from_utf8_lossy(&urls.stdout).lines().all(|url| {
+        url.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("http"))
+            && run(dir, &["config", "--get-urlmatch", "http", url]).is_ok_and(|out| {
+                matches!(out.status.code(), Some(0 | 1))
+                    && !String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|setting| setting.starts_with("http.lowspeed"))
+            })
+    })
 }
 
 fn succeeded(args: &[&str], out: Output) -> Result<(), MusterError> {
