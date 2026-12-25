@@ -908,6 +908,9 @@ pub fn canonical_link_v1(
 pub const GIT_BUNDLE_MEDIA_TYPE: &str = "application/x-git-bundle";
 /// The only ref a sync bundle may carry.
 pub const SYNC_REF: &str = "refs/heads/main";
+/// `details.reason` of a 422 `invalid_history`: the service does not hold the
+/// commits an incremental bundle builds on; send the complete history.
+pub const REASON_MISSING_PREREQUISITES: &str = "missing_prerequisites";
 
 /// `POST /sync` 200.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

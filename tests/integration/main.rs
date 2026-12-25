@@ -30,6 +30,8 @@ mod test_cli_base;
 mod test_cli_ux;
 #[path = "../test_cloud_api_surface.rs"]
 mod test_cloud_api_surface;
+#[path = "../test_cloud_push.rs"]
+mod test_cloud_push;
 #[path = "../test_cloud_rate_limit.rs"]
 mod test_cloud_rate_limit;
 #[path = "../test_cloud_reader.rs"]

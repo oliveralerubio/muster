@@ -302,7 +302,7 @@ pub fn pending_operation(dir: &Path) -> Result<Option<PendingOperation>, MusterE
 /// common one for shared files. Git prints the path followed by one newline;
 /// the bytes before it are the path exactly, even with newlines or non-UTF-8
 /// bytes in it. A relative path is relative to `dir`.
-fn git_path(dir: &Path, name: &str) -> Result<PathBuf, MusterError> {
+pub(crate) fn git_path(dir: &Path, name: &str) -> Result<PathBuf, MusterError> {
     let out = run(dir, &["rev-parse", "--git-path", name])?;
     if !out.status.success() {
         return Err(MusterError::Operational(format!(
