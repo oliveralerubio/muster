@@ -699,10 +699,17 @@ fn mcp(
             }
             let mut server = server.clone();
             if is_builtin {
-                server = super::builtin_mcp_server(
+                let on_disk = raw_adapter_files
+                    .get(adapter.id)
+                    .map(|files| files.iter().cloned().collect())
+                    .unwrap_or_default();
+                let command = super::kept_builtin_mcp_command(
+                    adapter,
+                    &on_disk,
                     server.command.as_deref().expect("built-in MCP command"),
-                    adapter.id,
+                    scoped,
                 );
+                server = super::builtin_mcp_server(&command, adapter.id);
             }
             let mcp = BTreeMap::from([(name.clone(), server)]);
             let desired = empty.desired_with_mcp(&config_dir, &mcp);
@@ -785,6 +792,44 @@ fn mcp(
         });
     }
     Ok(items)
+}
+
+/// Whether the adapter's files in `current` already hold the built-in MCP
+/// server started with `command`: writing it again would change nothing.
+pub(super) fn starts_builtin_mcp(
+    adapter: &Adapter,
+    current: &Current,
+    command: &str,
+    project: bool,
+) -> bool {
+    // Most files never name the path, and rendering them costs a parse.
+    if !current.values().any(|text| text.contains(command)) {
+        return false;
+    }
+    let empty = Empty::new();
+    let mcp = BTreeMap::from([(
+        super::BUILTIN_MCP_NAME.to_owned(),
+        super::builtin_mcp_server(command, adapter.id),
+    )]);
+    let config_dir = Path::new("");
+    let render = |desired: &Desired| adapter.render_scoped(desired, current, project, None);
+    let (Ok(with), Ok(without)) = (
+        render(&empty.desired_with_mcp(config_dir, &mcp)),
+        render(&empty.desired(config_dir, None)),
+    ) else {
+        return false;
+    };
+    // Compared as rendered, so that only the formatting may differ on disk.
+    !with.files.is_empty()
+        && with.files.iter().all(|file| {
+            without
+                .files
+                .iter()
+                .find(|base| base.file.path == file.file.path)
+                .map(|base| &base.contents)
+                .or_else(|| current.get(file.file.path))
+                == Some(&file.contents)
+        })
 }
 
 /// Subagents of the layer that declares `[agents.subagents]`: parsed from

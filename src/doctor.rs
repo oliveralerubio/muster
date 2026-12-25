@@ -1446,19 +1446,15 @@ fn check_permissions(ctx: &Context, repairs: &mut Vec<Repair>) -> Check {
             )),
         );
     }
-    // Opening the store creates `state_dir`; a machine without one has no
-    // requests to report.
-    let store = crate::platform::is_dir(&ctx.state_dir)
-        .then(|| crate::secret_leases::Store::open(&ctx.state_dir));
-    match store {
-        Some(Ok(store)) if !store.data.requests.is_empty() => diags.push(
+    // A machine without `state_dir` has no requests to report.
+    let leases =
+        crate::platform::is_dir(&ctx.state_dir).then(|| crate::secret_leases::list(&ctx.state_dir));
+    match leases {
+        Some(Ok(data)) if !data.requests.is_empty() => diags.push(
             Diagnostic::new(
                 Severity::Info,
                 "secret_requests_pending",
-                format!(
-                    "{} secret requests await approval",
-                    store.data.requests.len()
-                ),
+                format!("{} secret requests await approval", data.requests.len()),
             )
             .with_suggestion("muster secret requests"),
         ),
