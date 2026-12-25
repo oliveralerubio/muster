@@ -933,7 +933,7 @@ fn harness_tools_match_cli_and_reject_hidden_arguments() {
     let tools = response["result"]["tools"].as_array().unwrap();
     for (name, visible) in [
         ("effective", vec!["agent"]),
-        ("why", vec!["text", "agent", "regex"]),
+        ("why", vec!["text", "agent", "regex", "limit"]),
         ("usage", vec!["since", "agent"]),
     ] {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
@@ -941,7 +941,11 @@ fn harness_tools_match_cli_and_reject_hidden_arguments() {
         let properties = schema["properties"].as_object().unwrap();
         assert_eq!(properties.len(), visible.len(), "{tool}");
         for key in visible {
-            let expected = if key == "regex" { "boolean" } else { "string" };
+            let expected = match key {
+                "regex" => "boolean",
+                "limit" => "integer",
+                _ => "string",
+            };
             assert_eq!(properties[key]["type"], expected, "{tool}");
         }
         assert_eq!(schema["additionalProperties"], false);

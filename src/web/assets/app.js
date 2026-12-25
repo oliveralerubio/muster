@@ -201,7 +201,8 @@ async function busy(node, run, gate) {
     if (wasFocused) {
       const lost = document.activeElement === document.body || !document.activeElement;
       if (lost && node.isConnected && !node.disabled && typeof node.focus === "function") {
-        node.focus();
+        // Without scrolling: rows added above the button must stay in sight.
+        node.focus({ preventScroll: true });
       } else if (lost && !node.isConnected) {
         const main = $("#main");
         if (main) main.focus();
@@ -800,6 +801,54 @@ function machineIdentity(m, current) {
       el("span", { class: "board-name" }, m.name),
       current ? el("span", { class: "badge info" }, "this machine") : null),
     el("code", { class: "data muted" }, sub));
+}
+
+// A common word can match tens of thousands of lines, so Find context draws the
+// first ones and adds the rest on request: as many again as it already shows,
+// up to a limit.
+const WHY_PAGE = 100;
+const WHY_PAGE_MAX = 500;
+
+// The matches of one search. While there are more than it shows, a line under
+// the table says how many of the total are shown. `search` repeats the search
+// with another limit.
+function whyMatches(data, search) {
+  const matchesOf = (page) => (page.result || {}).matches || [];
+  const draw = (list) => table(["File", "Line", "Layer", "Agents", "Excerpt"], list.map((m) => [
+    el("code", {}, m.file || ""), String(m.line || ""), m.layer || m.kind || "",
+    (m.agents || []).join(", "), el("code", {}, m.excerpt || "")]),
+  data.ok ? "No matches." : "");
+  let shown = matchesOf(data);
+  let total = (data.result || {}).total || 0;
+  const wrap = draw(shown);
+  if (total <= shown.length) return wrap;
+  const note = el("span", { class: "muted", role: "status", tabindex: "-1" });
+  const describe = () => note.replaceChildren(total > shown.length
+    ? `Showing the first ${shown.length.toLocaleString()} of ${total.toLocaleString()} matches.`
+    : `Showing all ${shown.length.toLocaleString()} matches.`);
+  const more = button("Show more matches", async () => {
+    const page = await search(shown.length + Math.min(shown.length, WHY_PAGE_MAX));
+    if (!page.ok) return toast(failMessage(page));
+    const before = shown;
+    shown = matchesOf(page);
+    total = page.result.total;
+    // Only the new rows are added, so the page does not move. When a file
+    // changed in between, the rows on screen are out of date: draw them all.
+    if (JSON.stringify(shown.slice(0, before.length)) === JSON.stringify(before)) {
+      if (shown.length > before.length) wrap.querySelector("tbody").append(...draw(shown.slice(before.length)).querySelector("tbody").children);
+    } else {
+      wrap.replaceChildren(...draw(shown).children);
+    }
+    describe();
+    if (page.cli) showCli(page.cli);
+    syncScrollRegions();
+    if (total <= shown.length) {
+      more.hidden = true;
+      note.focus({ preventScroll: true });
+    }
+  });
+  describe();
+  return [wrap, el("div", { class: "actions table-more" }, note, more)];
 }
 
 const views = {
@@ -1791,16 +1840,17 @@ const views = {
       if (!text) return;
       const params = new URLSearchParams({ text });
       if (regex.checked) params.set("regex", "true");
-      const data = await api("why?" + params.toString());
+      const search = (limit) => {
+        params.set("limit", String(limit));
+        return api("why?" + params.toString());
+      };
+      const data = await search(WHY_PAGE);
       showCli(data.cli || `muster why ${text}`);
-      const matches = ((data.result || {}).matches) || [];
       results.replaceChildren(...[
         data.ok ? null : el("p", { class: "form-error", role: "alert" }, failMessage(data)),
-        table(["File", "Line", "Layer", "Agents", "Excerpt"], matches.map((m) => [
-          el("code", {}, m.file || ""), String(m.line || ""), m.layer || m.kind || "",
-          (m.agents || []).join(", "), el("code", {}, m.excerpt || "")]),
-        data.ok ? "No matches." : ""),
-      ].filter(Boolean));
+        whyMatches(data, search),
+      ].flat().filter(Boolean));
+      syncScrollRegions();
     };
     query.addEventListener("keydown", (event) => { if (event.key === "Enter") run(); });
     if (token !== undefined && token !== navToken) return;

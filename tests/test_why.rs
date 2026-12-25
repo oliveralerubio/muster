@@ -72,6 +72,59 @@ fn rejects_overlong_patterns() {
     env.run(&["why", &long]).assert().failure();
 }
 
+#[test]
+fn a_limit_bounds_the_answer_and_still_counts_every_match() {
+    let env = MusterEnv::new();
+    let cfg = env.config_dir();
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("muster.toml"),
+        "version = 1\n[agents]\nenabled = ['claude']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg.join("AGENTS.md"),
+        "run the deploy step\nother\n".repeat(3000),
+    )
+    .unwrap();
+    std::fs::write(cfg.join("AGENTS.claude.md"), "deploy last\n").unwrap();
+    let why = |extra: &[&str]| {
+        let args = [&["--format", "json", "why", "deploy"], extra].concat();
+        let (output, result) = env.run_json(&args);
+        assert!(output.status.success());
+        (output.stdout.len(), result.result().clone())
+    };
+    let (_, full) = why(&[]);
+    assert!(
+        full.get("total").is_none(),
+        "the default answer is the same"
+    );
+    let all = full["matches"].as_array().unwrap();
+    assert_eq!(all.len(), 3001);
+
+    let (bytes, first) = why(&["--limit", "10"]);
+    assert!(bytes < 10_000, "{bytes} bytes for 10 matches");
+    assert_eq!(first["total"], 3001);
+    assert_eq!(first["matches"].as_array().unwrap()[..], all[..10]);
+    let (_, whole) = why(&["--limit", "5000"]);
+    assert_eq!(whole["total"], 3001);
+    assert_eq!(whole["matches"], full["matches"]);
+
+    let text = |extra: &[&str]| {
+        let args = [&["why", "deploy", "--format", "text"], extra].concat();
+        String::from_utf8(env.run(&args).output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(text(&["--limit", "10"]).lines().count(), 11);
+    assert!(text(&["--limit", "10"])
+        .ends_with("\n2991 more matches hidden; run it without --limit to list them all.\n"));
+    assert_eq!(text(&["--limit", "5000"]), text(&[]));
+
+    for bad in ["0", "-1"] {
+        let limit = format!("--limit={bad}");
+        env.run(&["why", "deploy", &limit]).assert().code(2);
+    }
+}
+
 /// The machine's effective agents (team -> group -> member -> machine), not
 /// the raw team list, are what a project without its own `enabled` searches.
 #[test]
