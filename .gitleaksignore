@@ -5,3 +5,6 @@ b0fd3dd3f14b2b1467fdc49e117e56c1a65117bc:tests/test_agent_import.rs:curl-auth-us
 b0fd3dd3f14b2b1467fdc49e117e56c1a65117bc:src/importers/agents.rs:curl-auth-user:1053
 # Fake idempotency key in a test fixture; the line now carries `gitleaks:allow`.
 fda0cde729bad219d0f470f54d6f58bb0dfbea0a:tests/test_cloud_push.rs:generic-api-key:345
+# Sample values in test fixtures, seen only by a scan of the whole history.
+9ffc974106a3118475d0c24890e565af68ad2238:src/rotation/tests.rs:generic-api-key:5
+7b7a21ae74f22c4a86b0cd536ad5da7df1632516:tests/test_agent_import.rs:generic-api-key:1007
