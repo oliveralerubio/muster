@@ -590,6 +590,7 @@ pub(crate) fn transport(
     };
     let committed = git::commit_if_configured(&ctx.config_dir, "chore(muster): sync")?;
     let mut pulled = Value::Null;
+    let mut served = None;
     if do_pull {
         ctx.progress("Pulling config repo…");
         let previous = git::head_commit_opt(&ctx.config_dir);
@@ -597,7 +598,8 @@ pub(crate) fn transport(
         // machine's own scaffold (documented first join) or a fleet accepted
         // from elsewhere (antirollback boundary).
         let own_scaffold_pin = crate::trust::pin_covers_own_scaffold(ctx);
-        let pull_result = git::pull(&ctx.config_dir)?;
+        let (pull_result, seen) = git::pull_served(&ctx.config_dir)?;
+        served = seen;
         // Refuse (and undo) a pull that rolls the fleet back, forges its vault or
         // changes its governance without a valid signature from an authorized signer.
         let joined = matches!(pull_result, Pulled::Joined { .. });
@@ -630,7 +632,8 @@ pub(crate) fn transport(
     } else {
         Vec::new()
     };
-    if do_push && !(do_pull && git::nothing_to_push(&ctx.config_dir)) {
+    let up_to_date = served.is_some_and(|served| git::nothing_to_push(&ctx.config_dir, &served));
+    if do_push && !up_to_date {
         ctx.progress("Pushing config repo…");
         if do_pull {
             push_after_pull(ctx)?;

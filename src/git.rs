@@ -466,34 +466,99 @@ pub fn push(dir: &Path) -> Result<(), MusterError> {
     check(dir, &["push", "--quiet", "-u", REMOTE, &refspec])
 }
 
-/// Whether a [`push`] right after a [`pull`] in the same run would change
-/// nothing: that fetch saw exactly this commit as the remote's copy of the
+/// What one fetch of this process saw. It comes from that fetch's own output:
+/// `FETCH_HEAD` and the refs can be rewritten by any other git meanwhile.
+pub(crate) struct Served {
+    /// [`remote_settings`] from before the fetch.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    settings: String,
+    /// `<commit> <branch>` for each branch.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    branches: Vec<String>,
+}
+
+/// `git fetch origin`. `None` when git is too old (before 2.41) to say what
+/// the remote served; it then refuses the option before connecting.
+fn fetch(dir: &Path) -> Result<Option<Served>, MusterError> {
+    #[cfg(feature = "native")]
+    {
+        let settings = remote_settings(dir)?;
+        let args = ["fetch", "--porcelain", "--verbose", REMOTE];
+        let out = run(dir, &args)?;
+        if out.status.code() != Some(USAGE_ERROR) {
+            let branches = served_branches(&out.stdout, &format!("refs/remotes/{REMOTE}/"));
+            succeeded(&args, out)?;
+            return Ok(Some(Served { settings, branches }));
+        }
+    }
+    check(dir, &["fetch", "--quiet", REMOTE])?;
+    Ok(None)
+}
+
+/// Exit code of git for an option it does not know.
+#[cfg(feature = "native")]
+const USAGE_ERROR: i32 = 129;
+
+/// The branches in the output of `git fetch --porcelain --verbose`, one
+/// `<flag> <old commit> <new commit> <local ref>` per line.
+#[cfg(feature = "native")]
+fn served_branches(porcelain: &[u8], prefix: &str) -> Vec<String> {
+    String::from_utf8_lossy(porcelain)
+        .lines()
+        // `-` was pruned and `!` refused.
+        .filter(|line| !line.starts_with(['-', '!']))
+        .filter_map(|line| {
+            let mut fields = line.get(2..)?.splitn(3, ' ').skip(1);
+            let commit = fields.next()?;
+            let branch = fields.next()?.strip_prefix(prefix)?;
+            Some(format!("{commit} {branch}"))
+        })
+        .collect()
+}
+
+/// The settings that decide what `origin` is and what a push sends there, as
+/// `<key>\n<value>` entries ending in a NUL.
+#[cfg(feature = "native")]
+fn remote_settings(dir: &Path) -> Result<String, MusterError> {
+    let keys = r"^(remote\.origin\.|url\.|push\.followtags$)";
+    let out = run(dir, &["config", "-z", "--get-regexp", keys])?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether a [`push`] after the [`pull_served`] that returned `served` would
+/// change nothing: the remote had exactly this commit as its copy of the
 /// branch, the upstream is already set, and pushes go where it fetched from.
 /// When in doubt, `false`: git then decides as always.
 #[cfg(feature = "native")]
-pub fn nothing_to_push(dir: &Path) -> bool {
-    check_nothing_to_push(dir).unwrap_or(false)
+pub(crate) fn nothing_to_push(dir: &Path, served: &Served) -> bool {
+    check_nothing_to_push(dir, served).unwrap_or(false)
 }
 
 /// The in-memory git has no connections to save.
 #[cfg(not(feature = "native"))]
-pub fn nothing_to_push(_: &Path) -> bool {
+pub(crate) fn nothing_to_push(_: &Path, _: &Served) -> bool {
     false
 }
 
 #[cfg(feature = "native")]
-fn check_nothing_to_push(dir: &Path) -> Result<bool, MusterError> {
+fn check_nothing_to_push(dir: &Path, served: &Served) -> Result<bool, MusterError> {
     let branch = current_branch(dir)?;
     let head = head_commit(dir)?;
-    // What the last fetch was served, one `<commit>\t[not-for-merge]\t<what>`
-    // per line. The tracking ref alone would hide a branch the remote lost.
-    let fetched =
-        crate::platform::fs::read_to_string(git_path(dir, "FETCH_HEAD")?).unwrap_or_default();
-    let what = format!("branch '{branch}' of ");
-    let served = fetched.lines().any(|line| {
-        let mut fields = line.splitn(3, '\t');
-        fields.next() == Some(&head) && fields.nth(1).is_some_and(|w| w.starts_with(&what))
-    });
+    let mut urls = 0;
+    let mut refspecs = Vec::new();
+    for entry in served.settings.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        match key {
+            "remote.origin.url" => urls += 1,
+            "remote.origin.fetch" => refspecs.push(value),
+            // They send a push somewhere else, or more than this branch.
+            "remote.origin.pushurl" | "remote.origin.mirror" | "push.followtags" => {
+                return Ok(false)
+            }
+            _ if key.ends_with(".pushinsteadof") => return Ok(false),
+            _ => {}
+        }
+    }
     let tracking = format!("refs/remotes/{REMOTE}/{branch}");
     let refs = run(
         dir,
@@ -509,14 +574,11 @@ fn check_nothing_to_push(dir: &Path) -> Result<bool, MusterError> {
         format!("{head} {tracking}").as_str(),
         format!("{head} ").as_str(),
     ]);
-    // Settings that send a push somewhere else, or more than this branch.
-    let elsewhere = r"^(remote\.origin\.(pushurl|mirror)|push\.followtags|url\..*\.pushinsteadof)$";
-    let settings = run(dir, &["config", "--name-only", "--get-regexp", elsewhere])?;
-    let urls = run(dir, &["config", "--get-all", "remote.origin.url"])?;
-    Ok(served
-        && published
-        && settings.status.code() == Some(1)
-        && String::from_utf8_lossy(&urls.stdout).lines().count() == 1)
+    Ok(published
+        && served.branches.contains(&format!("{head} {branch}"))
+        && urls == 1
+        && refspecs == ["+refs/heads/*:refs/remotes/origin/*"]
+        && remote_settings(dir)? == served.settings)
 }
 
 /// Whether `error` is a [`push`] git refused because the remote gained commits
@@ -532,9 +594,19 @@ pub fn push_was_behind(error: &MusterError) -> bool {
 /// an unborn repository aligns its HEAD with the remote's branch; a repository
 /// with its own history is refused by name instead of silently looking empty.
 pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
+    pull_served(dir).map(|(pulled, _)| pulled)
+}
+
+/// [`pull`], and what its fetch saw when git can tell.
+pub(crate) fn pull_served(dir: &Path) -> Result<(Pulled, Option<Served>), MusterError> {
     require_remote(dir)?;
     ensure_no_pending_operation(dir)?;
-    check(dir, &["fetch", "--quiet", REMOTE])?;
+    let served = fetch(dir)?;
+    integrate(dir).map(|pulled| (pulled, served))
+}
+
+/// The local half of a [`pull`]: brings the fetched branch into this one.
+fn integrate(dir: &Path) -> Result<Pulled, MusterError> {
     let branch = current_branch(dir)?;
     let upstream = format!("{REMOTE}/{branch}");
     let upstream_ref = format!("refs/remotes/{upstream}");
@@ -576,7 +648,7 @@ pub fn pull(dir: &Path) -> Result<Pulled, MusterError> {
                 dir,
                 &["symbolic-ref", "HEAD", &format!("refs/heads/{aligned}")],
             )?;
-            return pull(dir);
+            return integrate(dir);
         }
         return Err(MusterError::Operational(format!(
             "the remote serves {served} but this repository is on {branch} with its own \
@@ -1177,7 +1249,10 @@ fn run(dir: &Path, args: &[&str]) -> Result<Output, MusterError> {
 }
 
 fn check(dir: &Path, args: &[&str]) -> Result<(), MusterError> {
-    let out = run(dir, args)?;
+    succeeded(args, run(dir, args)?)
+}
+
+fn succeeded(args: &[&str], out: Output) -> Result<(), MusterError> {
     if out.status.success() {
         Ok(())
     } else {
