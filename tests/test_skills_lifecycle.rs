@@ -1371,6 +1371,126 @@ fn sync_downloads_eight_skill_sources_at_once_on_one_cpu() {
     );
 }
 
+/// Upstream with branch `v1` (pdf 1.0.0) and tag `v2` (pdf 2.0.0).
+fn two_versions_upstream() -> Upstream {
+    let up = Upstream::new();
+    git(up.path(), &["branch", "v1"]);
+    up.write("skills/pdf/SKILL.md", PDF_V2);
+    up.write("skills/xlsx/SKILL.md", &format!("{XLSX}Version 2.\n"));
+    up.commit("two");
+    git(up.path(), &["tag", "v2"]);
+    up
+}
+
+#[test]
+fn two_refs_of_one_repository_are_checked_and_updated_apart() {
+    let up = two_versions_upstream();
+    let env = initialized();
+    for (source, git_ref, name) in [("old", "v1", "pdf"), ("new", "v2", "xlsx")] {
+        ok(
+            &env,
+            &[
+                "skill",
+                "add",
+                "--url",
+                &up.url(),
+                "--ref",
+                git_ref,
+                "--path",
+                "skills",
+                "--include",
+                name,
+                "--source-name",
+                source,
+            ],
+        );
+    }
+    let result = ok(&env, &["skill", "check"]);
+    for name in ["pdf", "xlsx"] {
+        assert_eq!(skill(&result, name)["status"], "up_to_date", "{result}");
+    }
+    let before = read(&env.config_dir().join("skills.lock"));
+    ok(&env, &["skill", "update", "--all", "--yes"]);
+    assert_eq!(read(&env.config_dir().join("skills.lock")), before);
+    assert_eq!(read(&skills_dir(&env).join("pdf/SKILL.md")), PDF_V1);
+}
+
+/// `v1` cannot be fetched in parallel and is fetched later, after `v2`: each
+/// one must still get its own commit and files.
+#[test]
+fn a_late_fetch_of_one_ref_leaves_the_files_of_another_alone() {
+    use muster::errors::MusterError;
+    use muster::manifest::{Manifest, SkillRemote};
+    use muster::skills::lifecycle::{read_upstream, Sources};
+    use muster::skills::upstream::{Checkout, GitFetcher, UpstreamFetcher};
+
+    struct FirstRefLate(GitFetcher, std::thread::ThreadId);
+    impl UpstreamFetcher for FirstRefLate {
+        fn fetch(&self, remote: &SkillRemote) -> Result<Checkout, MusterError> {
+            if remote.name == "old" && std::thread::current().id() != self.1 {
+                return Err(MusterError::Unavailable("cannot run git".into()));
+            }
+            self.0.fetch(remote)
+        }
+    }
+
+    let up = two_versions_upstream();
+    let cache = tempfile::TempDir::new().unwrap();
+    let source = |name: &str, git_ref: &str| {
+        format!(
+            "[[agents.skills.remote]]\nname = \"{name}\"\nurl = \"{}\"\nref = \"{git_ref}\"\npath = \"skills\"\n",
+            up.url()
+        )
+    };
+    let manifest = format!(
+        "version = 1\n[agents.skills]\nsource = \"skills\"\n{}{}",
+        source("old", "v1"),
+        source("new", "v2")
+    );
+    let manifest = Manifest::parse(&manifest, "muster.toml").expect("parse manifest");
+    let git_fetcher = GitFetcher {
+        cache_dir: cache.path().join("skill-sources"),
+    };
+    let fetcher = FirstRefLate(git_fetcher, std::thread::current().id());
+    let mut sources = Sources::new(&manifest, &fetcher);
+    sources.prefetch_parallel(&["old", "new"], &fetcher);
+    let old = sources.checkout("old").expect("fetched late");
+    let new = sources.checkout("new").expect("fetched in parallel");
+    for ((remote, checkout), git_ref, text) in [(old, "v1", PDF_V1), (new, "v2", PDF_V2)] {
+        assert_eq!(checkout.commit, git(up.path(), &["rev-parse", git_ref]));
+        let pdf = read_upstream(&checkout, &remote, "pdf").unwrap().unwrap();
+        assert_eq!(pdf.files["SKILL.md"], text, "{git_ref}");
+    }
+}
+
+#[test]
+fn any_kind_of_ref_works_for_a_new_checkout_and_for_an_update() {
+    let up = two_versions_upstream();
+    let commit = |rev: &str| git(up.path(), &["rev-parse", rev]);
+    let first = commit("v1");
+    let cache = tempfile::TempDir::new().unwrap();
+    for (i, (git_ref, text)) in [
+        (Some(first.as_str()), PDF_V1),
+        (Some("v1"), PDF_V1),
+        (Some("heads/v1"), PDF_V1),
+        (Some("refs/heads/v1"), PDF_V1),
+        (Some("v2"), PDF_V2),
+        (Some("refs/tags/v2"), PDF_V2),
+        (Some("HEAD"), PDF_V2),
+        (None, PDF_V2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dest = cache.path().join(i.to_string());
+        for _ in 0..2 {
+            let got = muster::git::shallow_fetch(&up.url(), git_ref, &dest).unwrap();
+            assert_eq!(got, commit(git_ref.unwrap_or("HEAD")), "{git_ref:?}");
+            assert_eq!(read(&dest.join("skills/pdf/SKILL.md")), text, "{git_ref:?}");
+        }
+    }
+}
+
 #[test]
 fn editing_an_own_skill_repins_it_but_subscribed_skills_are_not_pinned() {
     let up = engineering_upstream();

@@ -9,7 +9,8 @@
 # alpine:3.20) it also runs the binary inside each image with Docker, both
 # `--version` and `--format json schema`. On Linux it also fails when the
 # binary needs a dynamic loader while a container image was given, because
-# those builds must be static.
+# those builds must be static, and when such a build runs on musl's slow
+# allocator or, on arm64, does not support 64K pages.
 set -euo pipefail
 
 die() {
@@ -67,9 +68,35 @@ check_exit() {
     printf 'ok   - %s: exit 0\n' "$label"
 }
 
+# check_allocator: a static build uses jemalloc, which describes itself on
+# stderr when asked. The build machine has 4K pages, so an arm64 binary that
+# aborts on 16K and 64K kernels would pass every other check here.
+check_allocator() {
+    local page
+    _RJEM_MALLOC_CONF=stats_print:true "$bin" --version >/dev/null 2>"$work/err" ||
+        die "allocator: exit $? (stderr: $(cat "$work/err"))"
+    page="$(sed -n 's/^Page size: \([0-9]*\)$/\1/p' "$work/err")"
+    [ -n "$page" ] || die "allocator: the static build does not use jemalloc"
+    case "$(uname -m)" in
+        aarch64 | arm64)
+            [ "$page" -eq 65536 ] ||
+                die "allocator: built for $page-byte pages, so it cannot start on arm64 kernels with 64K pages"
+            ;;
+    esac
+    printf 'ok   - allocator: jemalloc, pages up to %s bytes\n' "$page"
+
+    # A server that keeps freed memory would hold 200 MB per agent session.
+    HOME="$work" _RJEM_MALLOC_CONF=stats_print:true "$bin" mcp </dev/null >/dev/null 2>"$work/err" ||
+        die "mcp: exit $? (stderr: $(cat "$work/err"))"
+    grep -q 'arenas.dirty_decay_ms: 0)' "$work/err" ||
+        die "allocator: muster mcp does not give freed memory back at once"
+    printf 'ok   - allocator: muster mcp gives freed memory back\n'
+}
+
 check_version "native --version" "$bin" --version
 
 if [ "$#" -gt 0 ]; then
+    check_allocator
     if command -v readelf >/dev/null 2>&1; then
         if readelf -l "$bin" | grep -q 'Requesting program interpreter'; then
             die "the binary is dynamically linked (it requests a program interpreter)"
