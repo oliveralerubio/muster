@@ -58,14 +58,69 @@ const SCP_ENV: &str = "MUSTER_SCP";
 /// Where a missing `muster` is installed on the remote (relative to `$HOME`).
 const REMOTE_BIN_REL: &str = ".local/bin/muster";
 const REMOTE_BIN_SHELL: &str = "\"$HOME/.local/bin/muster\"";
+/// How long a machine may stay silent before ssh gives up on it. Neither one
+/// limits how long a command runs: sshd answers the keepalives, not the command.
+const CONNECT_TIMEOUT: &str = "ConnectTimeout=10";
+/// Behind a jump host or proxy command, ssh counts the proxy's own handshake
+/// (many round trips) as part of connecting, so a slow link needs longer.
+const PROXY_CONNECT_TIMEOUT: &str = "ConnectTimeout=60";
+/// With ssh's default `ServerAliveCountMax` of 3, ssh drops a link 60 s after the
+/// last answer: three unanswered keepalives and one more interval.
+const KEEPALIVE: &str = "ServerAliveInterval=15";
+/// Exit code of `ssh` when the connection itself failed.
+const SSH_FAILED: i32 = 255;
+
+/// The limits to add for a host, given the `ssh -G` output for it: only those
+/// the user's own ssh config leaves unset.
+fn silence_limits(settings: &str) -> Vec<&'static str> {
+    let has = |line: &str| settings.lines().any(|l| l.trim_end() == line);
+    let mut limits = Vec::new();
+    if has("connecttimeout none") {
+        let proxied = settings
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .any(|(key, value)| matches!(key, "proxyjump" | "proxycommand") && value != "none");
+        limits.push(if proxied {
+            PROXY_CONNECT_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        });
+    }
+    if has("serveraliveinterval 0") {
+        limits.push(KEEPALIVE);
+    }
+    limits
+}
 
 /// One remote machine reachable with `ssh`. Every ssh/scp call goes through
 /// [`Remote::ssh`] and [`Remote::scp`].
 struct Remote<'a> {
     host: &'a str,
+    /// `-o` values that every ssh/scp call to this host gets.
+    options: Vec<&'static str>,
 }
 
-impl Remote<'_> {
+impl<'a> Remote<'a> {
+    /// Asks `ssh -G` (local, no connection) which limits the user already set.
+    /// If it fails, no limit is added: ssh then behaves as configured.
+    fn new(host: &'a str) -> Self {
+        let mut options = vec!["BatchMode=yes"];
+        let settings = std::process::Command::new(Self::program(SSH_ENV, "ssh"))
+            .args(["-G", "--", host])
+            .stdin(std::process::Stdio::null())
+            .output();
+        if let Ok(out) = settings {
+            if out.status.success() {
+                options.extend(silence_limits(&String::from_utf8_lossy(&out.stdout)));
+            }
+        }
+        Self { host, options }
+    }
+
+    fn option_args(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.options.iter().flat_map(|option| ["-o", *option])
+    }
+
     fn program(var: &str, default: &str) -> std::ffi::OsString {
         crate::platform::env::var_os(var)
             .filter(|v| !v.is_empty())
@@ -75,7 +130,8 @@ impl Remote<'_> {
     /// Run `command` (a shell line, already quoted) on the host. Never prompts.
     fn ssh(&self, command: &str) -> Result<std::process::Output, MusterError> {
         std::process::Command::new(Self::program(SSH_ENV, "ssh"))
-            .args(["-o", "BatchMode=yes", "--"])
+            .args(self.option_args())
+            .arg("--")
             .arg(self.host)
             .arg(command)
             .stdin(std::process::Stdio::null())
@@ -86,7 +142,9 @@ impl Remote<'_> {
     /// Copy `local` to `dest` (relative to the remote home).
     fn scp(&self, local: &std::path::Path, dest: &str) -> Result<(), MusterError> {
         let out = std::process::Command::new(Self::program(SCP_ENV, "scp"))
-            .args(["-q", "-o", "BatchMode=yes", "--"])
+            .arg("-q")
+            .args(self.option_args())
+            .arg("--")
             .arg(local)
             .arg(format!("{}:{dest}", self.host))
             .stdin(std::process::Stdio::null())
@@ -102,7 +160,7 @@ impl Remote<'_> {
     fn failure(&self, what: &str, out: &std::process::Output) -> MusterError {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let tail = stderr.trim().lines().last().unwrap_or("no details");
-        let hint = if out.status.code() == Some(255) {
+        let hint = if out.status.code() == Some(SSH_FAILED) {
             " (check that `ssh <host>` works without a password prompt)"
         } else {
             ""
@@ -124,7 +182,7 @@ impl Remote<'_> {
     fn muster(&self, what: &str, command: &str) -> Result<(i32, Value), MusterError> {
         let out = self.ssh(command)?;
         let code = out.status.code().unwrap_or(-1);
-        if code == 255 {
+        if code == SSH_FAILED {
             return Err(self.failure(what, &out));
         }
         match serde_json::from_slice::<Value>(&out.stdout) {
@@ -281,7 +339,7 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         ));
     }
 
-    let remote = Remote { host };
+    let remote = Remote::new(host);
     let mut steps: Vec<String> = Vec::new();
 
     // b. platform and default name.
@@ -313,7 +371,7 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     let bin = if found.status.success() && found_path.starts_with('/') {
         steps.push(format!("muster already installed on {host}"));
         let mut diags = Vec::new();
-        let update = update_remote_if_older(&remote, &name, &mut diags);
+        let update = update_remote_if_older(&remote, &name, &mut diags).unwrap_or_default();
         if let Some((from, to)) = &update.updated {
             steps.push(format!("updated muster on {host} from {from} to {to}"));
         }
@@ -322,7 +380,7 @@ fn add(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         }
         shell_quote(&found_path)
     } else {
-        if found.status.code() == Some(255) {
+        if found.status.code() == Some(SSH_FAILED) {
             return Err(remote.failure("looking for muster", &found));
         }
         let local = machine::platform();
@@ -1006,29 +1064,32 @@ fn remote_self_update(
 /// Before syncing a remote machine, bring its `muster` up to at least this
 /// one: a config written by a newer version can use fields an older one
 /// rejects. Unknown or unreadable versions are left alone (the sync reports
-/// a missing binary itself).
+/// a missing binary itself). An error means ssh could not connect, so trying
+/// again right away would only wait for the same silence twice.
 fn update_remote_if_older(
     remote: &Remote<'_>,
     name: &str,
     diags: &mut Vec<crate::output::Diagnostic>,
-) -> RemoteUpdate {
+) -> Result<RemoteUpdate, MusterError> {
     let local = env!("CARGO_PKG_VERSION");
-    let probe = remote.run(
-        "reading the muster version",
-        &remote_muster_shell("--version"),
-    );
-    let Some(installed) = probe.as_deref().ok().and_then(parse_muster_version) else {
-        return RemoteUpdate::default();
+    let probe = remote.ssh(&remote_muster_shell("--version"))?;
+    if probe.status.code() == Some(SSH_FAILED) {
+        return Err(remote.failure(&format!("syncing '{name}'"), &probe));
+    }
+    let stdout = String::from_utf8_lossy(&probe.stdout);
+    let installed = parse_muster_version(&stdout).filter(|_| probe.status.success());
+    let Some(installed) = installed else {
+        return Ok(RemoteUpdate::default());
     };
     if !crate::installer::is_newer(local, installed) {
-        return RemoteUpdate::default();
+        return Ok(RemoteUpdate::default());
     }
-    remote_self_update(
+    Ok(remote_self_update(
         remote,
         name,
         &format!("{installed} is older than {local} on this machine"),
         diags,
-    )
+    ))
 }
 
 /// Whether a failed remote sync is the config being too new for its binary.
@@ -1045,11 +1106,13 @@ type RemoteSyncOutcome = Result<(bool, Value, Vec<crate::output::Diagnostic>), M
 /// concurrently across targets; diagnostics are collected and replayed in
 /// deterministic target order by the caller).
 fn sync_one_remote_detached(yes: bool, name: &str, host: &str, strict: bool) -> RemoteSyncOutcome {
-    let remote = Remote { host };
+    let remote = Remote::new(host);
     let cmd = remote_sync_shell(yes);
     let mut diags = Vec::new();
-    let mut update = update_remote_if_older(&remote, name, &mut diags);
-    let mut synced = remote.muster(&format!("syncing '{name}'"), &cmd);
+    let (mut update, mut synced) = match update_remote_if_older(&remote, name, &mut diags) {
+        Ok(update) => (update, remote.muster(&format!("syncing '{name}'"), &cmd)),
+        Err(unreachable) => (RemoteUpdate::default(), Err(unreachable)),
+    };
     // An older binary whose version this machine could not compare (a source
     // build, an unusual version string) still fails on newer config fields:
     // update once and retry.
@@ -1385,6 +1448,28 @@ fn format_sync_text(result: &Value) -> String {
 #[cfg(test)]
 mod remote_version_tests {
     use super::*;
+
+    #[test]
+    fn only_limits_the_user_left_unset_are_added() {
+        let unset = "user me\nserveralivecountmax 3\nserveraliveinterval 0\nconnecttimeout none\n";
+        assert_eq!(silence_limits(unset), [CONNECT_TIMEOUT, KEEPALIVE]);
+        let own_connect = "serveraliveinterval 0\nconnecttimeout 60\n";
+        assert_eq!(silence_limits(own_connect), [KEEPALIVE]);
+        let own_alive = "serveraliveinterval 300\nconnecttimeout none\n";
+        assert_eq!(silence_limits(own_alive), [CONNECT_TIMEOUT]);
+        // `ConnectTimeout 0` is the user asking ssh to wait.
+        assert!(silence_limits("serveraliveinterval 5\nconnecttimeout 0\n").is_empty());
+        assert!(silence_limits("not an ssh -G reply").is_empty());
+        for (proxy, limit) in [
+            ("proxyjump relay", PROXY_CONNECT_TIMEOUT),
+            ("proxycommand nc %h %p", PROXY_CONNECT_TIMEOUT),
+            ("proxycommand none", CONNECT_TIMEOUT),
+            ("proxyusefdpass no", CONNECT_TIMEOUT),
+        ] {
+            let settings = format!("connecttimeout none\n{proxy}\n");
+            assert_eq!(silence_limits(&settings), [limit], "{proxy}");
+        }
+    }
 
     #[test]
     fn parses_only_muster_version_lines() {
