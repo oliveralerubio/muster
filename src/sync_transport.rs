@@ -1382,6 +1382,16 @@ fn revision_conflict(status: u16, body: &str) -> Option<protocol::ConflictDetail
     serde_json::from_value(error.error.details).ok()
 }
 
+/// Whether Cloud refused a bundle because it does not hold the commits the
+/// bundle builds on, recognized by the structured error only.
+fn missing_prerequisites(status: u16, body: &str) -> bool {
+    status == 422
+        && serde_json::from_str::<protocol::ApiError>(body).is_ok_and(|e| {
+            e.error.code == protocol::error_codes::INVALID_HISTORY
+                && e.error.details["reason"] == protocol::REASON_MISSING_PREREQUISITES
+        })
+}
+
 /// Outcome of a Cloud publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushOutcome {
@@ -1498,6 +1508,137 @@ fn supersede_held(ctx: &mut Context, link: &CloudLink, old: &HeldRecord, revisio
     }
 }
 
+/// Writes the exact bundle of a new publication and the intent that makes it
+/// persistent, under a fresh idempotency key. With `incremental` the bundle
+/// holds only the commits after `base` when `base` is an ancestor of
+/// `revision`; otherwise it holds the complete history.
+fn prepare_publication(
+    config_dir: &Path,
+    dir: &Path,
+    link: &CloudLink,
+    base: String,
+    revision: String,
+    incremental: bool,
+) -> Result<Intent, MusterError> {
+    let bundle = dir.join("push-intent.bundle");
+    // A private temporary bare repository gives the bundle the canonical
+    // main ref without changing the user's branches or refs. It borrows the
+    // user's objects instead of copying the history.
+    let temp = dir.join(format!("bundle-repo-{}", random_hex()?));
+    std::fs::create_dir(&temp).map_err(|_| failure("cannot prepare Cloud bundle"))?;
+    let result: Result<(), MusterError> = (|| {
+        git(&temp, &["init", "--bare", "--quiet"])?;
+        let objects = crate::git::git_path(config_dir, "objects")?
+            .canonicalize()
+            .map_err(|_| failure("cannot prepare Cloud bundle"))?;
+        let objects = objects
+            .to_str()
+            .ok_or_else(|| failure("invalid repository path"))?;
+        std::fs::create_dir_all(temp.join("objects/info"))
+            .and_then(|()| {
+                std::fs::write(temp.join("objects/info/alternates"), format!("{objects}\n"))
+            })
+            .map_err(|_| failure("cannot prepare Cloud bundle"))?;
+        git(&temp, &["update-ref", protocol::SYNC_REF, &revision])?;
+        let bundle_path = bundle
+            .to_str()
+            .ok_or_else(|| failure("invalid Cloud state path"))?;
+        let mut args = vec!["bundle", "create", bundle_path, protocol::SYNC_REF];
+        let exclude = format!("^{base}");
+        if incremental
+            && is_canonical_object_id(&base)
+            && git_bool(&temp, &["merge-base", "--is-ancestor", &base, &revision])
+        {
+            args.push(&exclude);
+        }
+        git(&temp, &args)
+    })();
+    let _ = std::fs::remove_dir_all(&temp);
+    result?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| failure("cannot secure Cloud publication"))?;
+    }
+    let intent = Intent {
+        workspace: link.workspace.clone(),
+        device: link.device.clone(),
+        base,
+        revision,
+        key: uuid()?,
+    };
+    let bytes =
+        serde_json::to_vec(&intent).map_err(|_| failure("cannot encode Cloud publication"))?;
+    crate::vault::write_atomic(&dir.join("push-intent.json"), &bytes)
+        .map_err(|_| failure("cannot save Cloud publication"))?;
+    Ok(intent)
+}
+
+/// Sends the pending publication: the bytes of `bundle` under the key of
+/// `intent`.
+fn send_publication(
+    ctx: &Context,
+    link: &CloudLink,
+    intent: &Intent,
+    bundle: &Path,
+) -> Result<ureq::http::Response<ureq::Body>, MusterError> {
+    let body =
+        std::fs::read(bundle).map_err(|_| failure("cannot read pending Cloud publication"))?;
+    let path = format!("/v1/workspaces/{}/sync", link.workspace);
+    let hash = protocol::body_sha256_hex(&body);
+    let signer = crate::signing::Signer::load(&ctx.state_dir)?
+        .ok_or_else(|| failure("machine signing key missing"))?;
+    let agent: ureq::Agent = ureq::config::Config::builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .into();
+    // The publication carries its idempotency key, so repeating it is safe
+    // (the same key and bytes); each attempt is signed afresh. A limit that
+    // outlasts the retry leaves the intent in place for the next run.
+    crate::cloud_client::send_with_rate_limit(true, || {
+        let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+        let nonce = random_hex()?;
+        let signed = protocol::SignedRequestV1 {
+            method: "POST",
+            path_and_query: &path,
+            workspace_id: &link.workspace,
+            device_id: &link.device,
+            body_sha256_hex: &hash,
+            base_revision: &intent.base,
+            idempotency_key: &intent.key,
+            timestamp: &timestamp,
+            nonce: &nonce,
+        };
+        let signature = format!(
+            "v1={}",
+            signer.sign(&protocol::canonical_request_v1(&signed))
+        );
+        agent
+            .post(format!("{}{path}", link.endpoint))
+            .header("Authorization", format!("Bearer {}", link.token()))
+            .header(protocol::HEADER_DEVICE_ID, &link.device)
+            .header(protocol::HEADER_TIMESTAMP, &timestamp)
+            .header(protocol::HEADER_NONCE, &nonce)
+            .header(protocol::HEADER_CONTENT_SHA256, &hash)
+            .header(protocol::HEADER_BASE_REVISION, &intent.base)
+            .header(protocol::HEADER_IDEMPOTENCY_KEY, &intent.key)
+            .header(protocol::HEADER_SIGNATURE, &signature)
+            .header("Content-Type", protocol::GIT_BUNDLE_MEDIA_TYPE)
+            .send(body.as_slice())
+            .map_err(|_| failure("Cloud publication failed; retry muster sync --push"))
+    })
+}
+
+/// The error body of an answer that is neither accepted (`200`) nor held
+/// (`202`).
+fn refusal_body(response: &mut ureq::http::Response<ureq::Body>) -> Option<String> {
+    (!matches!(response.status().as_u16(), 200 | 202))
+        .then(|| response.body_mut().read_to_string().unwrap_or_default())
+}
+
 /// Publish a persistent exact bundle; a retry uses the same key and bytes.
 /// The same commit already held as an open proposal is never sent again.
 pub fn push(ctx: &mut Context, link: &CloudLink) -> Result<PushOutcome, MusterError> {
@@ -1508,7 +1649,7 @@ pub fn push(ctx: &mut Context, link: &CloudLink) -> Result<PushOutcome, MusterEr
     let held_path = dir.join("held.json");
     let mut previous_held = load_held(link, &held_path);
     let current = crate::git::head_commit(&ctx.config_dir)?;
-    let intent: Intent = match std::fs::read(&meta) {
+    let mut intent: Intent = match std::fs::read(&meta) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|_| failure("invalid pending Cloud publication"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1563,104 +1704,29 @@ pub fn push(ctx: &mut Context, link: &CloudLink) -> Result<PushOutcome, MusterEr
                     });
                 }
             }
-            // A private temporary bare repository gives the bundle the canonical
-            // main ref without changing the user's branches or refs.
-            let temp = dir.join(format!("bundle-repo-{}", random_hex()?));
-            std::fs::create_dir(&temp).map_err(|_| failure("cannot prepare Cloud bundle"))?;
-            let result: Result<(), MusterError> = (|| {
-                git(&temp, &["init", "--bare", "--quiet"])?;
-                let source = ctx
-                    .config_dir
-                    .to_str()
-                    .ok_or_else(|| failure("invalid repository path"))?;
-                git(
-                    &temp,
-                    &[
-                        "fetch",
-                        "--quiet",
-                        source,
-                        &format!("{current}:refs/heads/main"),
-                    ],
-                )?;
-                let bundle_path = bundle
-                    .to_str()
-                    .ok_or_else(|| failure("invalid Cloud state path"))?;
-                git(&temp, &["bundle", "create", bundle_path, "refs/heads/main"])?;
-                Ok(())
-            })();
-            let _ = std::fs::remove_dir_all(&temp);
-            result?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&bundle, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|_| failure("cannot secure Cloud publication"))?;
-            }
-            let intent = Intent {
-                workspace: link.workspace.clone(),
-                device: link.device.clone(),
-                base,
-                revision: current,
-                key: uuid()?,
-            };
-            let bytes = serde_json::to_vec(&intent)
-                .map_err(|_| failure("cannot encode Cloud publication"))?;
-            crate::vault::write_atomic(&meta, &bytes)
-                .map_err(|_| failure("cannot save Cloud publication"))?;
-            intent
+            prepare_publication(&ctx.config_dir, &dir, link, base, current, true)?
         }
         Err(_) => return Err(failure("cannot read pending Cloud publication")),
     };
     if intent.workspace != link.workspace || intent.device != link.device {
         return Err(failure("pending publication belongs to another Cloud link"));
     }
-    let body =
-        std::fs::read(&bundle).map_err(|_| failure("cannot read pending Cloud publication"))?;
-    let path = format!("/v1/workspaces/{}/sync", link.workspace);
-    let hash = protocol::body_sha256_hex(&body);
-    let signer = crate::signing::Signer::load(&ctx.state_dir)?
-        .ok_or_else(|| failure("machine signing key missing"))?;
-    let agent: ureq::Agent = ureq::config::Config::builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .build()
-        .into();
-    // The publication carries its idempotency key, so repeating it is safe
-    // (the same key and bytes); each attempt is signed afresh. A limit that
-    // outlasts the retry leaves the intent in place for the next run.
-    let mut response = crate::cloud_client::send_with_rate_limit(true, || {
-        let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
-        let nonce = random_hex()?;
-        let signed = protocol::SignedRequestV1 {
-            method: "POST",
-            path_and_query: &path,
-            workspace_id: &link.workspace,
-            device_id: &link.device,
-            body_sha256_hex: &hash,
-            base_revision: &intent.base,
-            idempotency_key: &intent.key,
-            timestamp: &timestamp,
-            nonce: &nonce,
-        };
-        let signature = format!(
-            "v1={}",
-            signer.sign(&protocol::canonical_request_v1(&signed))
-        );
-        agent
-            .post(format!("{}{path}", link.endpoint))
-            .header("Authorization", format!("Bearer {}", link.token()))
-            .header(protocol::HEADER_DEVICE_ID, &link.device)
-            .header(protocol::HEADER_TIMESTAMP, &timestamp)
-            .header(protocol::HEADER_NONCE, &nonce)
-            .header(protocol::HEADER_CONTENT_SHA256, &hash)
-            .header(protocol::HEADER_BASE_REVISION, &intent.base)
-            .header(protocol::HEADER_IDEMPOTENCY_KEY, &intent.key)
-            .header(protocol::HEADER_SIGNATURE, &signature)
-            .header("Content-Type", protocol::GIT_BUNDLE_MEDIA_TYPE)
-            .send(body.as_slice())
-            .map_err(|_| failure("Cloud publication failed; retry muster sync --push"))
-    })?;
+    let mut response = send_publication(ctx, link, &intent, &bundle)?;
+    let mut refusal = refusal_body(&mut response);
+    if refusal
+        .as_deref()
+        .is_some_and(|body| missing_prerequisites(response.status().as_u16(), body))
+    {
+        // Cloud no longer holds the base the bundle builds on: send the same
+        // publication once more with its complete history. New bytes need a
+        // new key, so the refused intent is dropped before its bundle is
+        // replaced.
+        std::fs::remove_file(&meta).map_err(|_| failure("cannot replace Cloud publication"))?;
+        let Intent { base, revision, .. } = intent;
+        intent = prepare_publication(&ctx.config_dir, &dir, link, base, revision, false)?;
+        response = send_publication(ctx, link, &intent, &bundle)?;
+        refusal = refusal_body(&mut response);
+    }
     let status = response.status().as_u16();
     if status == 202 {
         // Held as a proposal: Cloud did not move its head, so the
@@ -1712,11 +1778,10 @@ pub fn push(ctx: &mut Context, link: &CloudLink) -> Result<PushOutcome, MusterEr
             kind: held.kind,
         });
     }
-    if status != 200 {
+    if let Some(detail) = refusal {
         // Surface the server's own error body: the refusal reason (conflict,
         // authorization, quota) is information the operator needs; the local
         // history is preserved either way.
-        let detail = response.body_mut().read_to_string().unwrap_or_default();
         let detail = detail.trim();
         // A definitive client-side refusal (4xx) invalidates the pending
         // publication: its base revision and bytes describe a state the
