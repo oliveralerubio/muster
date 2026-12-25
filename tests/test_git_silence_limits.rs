@@ -143,6 +143,9 @@ fn network_commands_and_only_those_get_an_http_limit() {
     );
     let limits = |env: &[(&str, &str)]| {
         std::fs::write(&log, "").unwrap();
+        // Something to publish, so that every sync also pushes.
+        let note = machine.env.config_dir().join("note");
+        std::fs::write(note, format!("{env:?}{:?}", std::time::Instant::now())).unwrap();
         let own = machine.env.bin.join("own-ssh");
         let mut env = env.to_vec();
         env.push(("GIT_SSH_COMMAND", own.to_str().unwrap()));
