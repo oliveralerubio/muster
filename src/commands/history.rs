@@ -28,7 +28,7 @@ pub const SPEC: CommandSpec = CommandSpec {
         ParamSpec {
             name: "before",
             about: "Return only the items older than this cursor, taken from `older` in the \
-                    previous page (needs --format json and --limit)",
+                    previous page (needs --limit and JSON output)",
             kind: ParamKind::String,
             required: false,
             positional: false,
