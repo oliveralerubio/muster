@@ -543,6 +543,13 @@ struct Call {
     secret: Option<SecretValue>,
 }
 
+impl Call {
+    /// `status?quick=true`: the status without the plan of the agents' files.
+    fn is_quick_status(&self) -> bool {
+        self.route.path == "status" && self.params == [("quick".to_owned(), Value::Bool(true))]
+    }
+}
+
 impl Work {
     /// Whether it only reads: a GET.
     fn is_read(&self) -> bool {
@@ -568,6 +575,8 @@ struct Queue {
 struct QueueState {
     jobs: VecDeque<Job>,
     running: bool,
+    /// The running command is not a plain read.
+    changing: bool,
     stopped: bool,
 }
 
@@ -585,6 +594,14 @@ impl Queue {
     fn idle(&self) -> bool {
         let state = self.lock();
         !state.running && state.jobs.is_empty()
+    }
+
+    /// Something runs, and neither it nor anything that waits is a change. Like
+    /// [`Queue::idle`], on the loop this holds until the loop adds work, except
+    /// that the running read may end.
+    fn only_reads(&self) -> bool {
+        let state = self.lock();
+        state.running && !state.changing && state.jobs.iter().all(|j| j.work.is_read())
     }
 
     /// Add `job` at the end, or give it back: a read when too many wait.
@@ -618,6 +635,7 @@ impl Queue {
             }
             if let Some(job) = state.jobs.pop_front() {
                 state.running = true;
+                state.changing = !job.work.is_read();
                 self.changed.notify_all();
                 return Some(job);
             }
@@ -804,6 +822,14 @@ impl Ui {
         if !post && QUICK.contains(&name) {
             return self.api.call(call, !self.queue.idle()).into();
         }
+        // The dashboard's first paint. The guard verifies the fleet state for
+        // it, so it is answered here only next to other reads and only when it
+        // verifies; in any other case it waits its turn.
+        if call.is_quick_status() && self.queue.only_reads() {
+            if let Some(reply) = self.api.verified_beside(&call) {
+                return reply.into();
+            }
+        }
         Answer::Queued(Work::Command(call))
     }
 }
@@ -845,10 +871,7 @@ impl Api {
         beside: bool,
     ) -> Reply {
         let cli = cli_hint.map_or_else(|| cli_line(spec, params, flags), str::to_owned);
-        let mut typed = Params::default();
-        for (k, v) in params {
-            typed.set(k.clone(), v.clone());
-        }
+        let mut typed = typed(params);
         if let Some(secret) = secret {
             typed.set_secret(secret);
         }
@@ -874,6 +897,19 @@ impl Api {
             http_status(code)
         };
         reply(&envelope, &cli, status)
+    }
+
+    /// The answer of a read the guard verifies, next to a running read; `None`
+    /// when it has to wait its turn (see `dispatch::execute_verified_beside`).
+    fn verified_beside(&self, call: &Call) -> Option<Reply> {
+        let spec = registry::find(call.route.command).expect("routes map to registered commands");
+        let (envelope, _) =
+            crate::dispatch::execute_verified_beside(spec, self.globals(), &typed(&call.params))?;
+        Some(reply(
+            &envelope,
+            &cli_line(spec, &call.params, call.flags),
+            200,
+        ))
     }
 
     fn failure(&self, spec: &CommandSpec, cli: &str, err: MusterError) -> Reply {
@@ -1300,6 +1336,14 @@ fn take_secret_input(
     Ok(Some(value))
 }
 
+fn typed(params: &[(String, Value)]) -> Params {
+    let mut typed = Params::default();
+    for (k, v) in params {
+        typed.set(k.clone(), v.clone());
+    }
+    typed
+}
+
 fn as_bool(value: &Value, key: &str) -> Result<bool, MusterError> {
     match value {
         Value::Bool(b) => Ok(*b),
@@ -1664,6 +1708,24 @@ mod tests {
         let _running = queue.next().unwrap();
         queue.stop();
         assert!(queue.next().is_none());
+    }
+
+    #[test]
+    fn only_reads_is_false_while_a_change_runs_or_waits() {
+        let queue = Queue::default();
+        assert!(!queue.only_reads(), "nothing runs");
+        queue.push(job("doctor", false));
+        queue.push(job("sync", true));
+        queue.next().unwrap();
+        assert!(!queue.only_reads(), "a change waits");
+        queue.next().unwrap();
+        assert!(!queue.only_reads(), "a change runs");
+        queue.push(job("plan", false));
+        assert!(!queue.only_reads());
+        queue.next().unwrap();
+        assert!(queue.only_reads());
+        queue.push(job("status", false));
+        assert!(queue.only_reads());
     }
 
     /// Why `execute_beside` may leave the guard out: apart from its crash

@@ -432,6 +432,71 @@ fn ui_quick_reads_answer_the_same_beside_a_running_command() {
     }
 }
 
+/// The dashboard's first request is answered next to a running read, but only
+/// when the signed fleet state verifies there. In any other case it waits its
+/// turn and gets what the full guard says.
+#[test]
+fn ui_quick_status_beside_a_read_is_verified_or_waits() {
+    let status = "/api/status?quick=true";
+    // (case, answered beside, what the answer holds)
+    for (case, answered, holds) in [
+        ("signed", true, "HTTP/1.1 200"),
+        ("a change waits", false, "HTTP/1.1 200"),
+        ("unsigned edit", false, "governance_mismatch"),
+        ("no pin", false, "HTTP/1.1 200"),
+    ] {
+        let env = support::MusterEnv::new();
+        env.run(&["--yes", "init"]).assert().success();
+        let state = env.path().join(".local/state/muster");
+        let (started, gate) = hanging_secret_manager(&env);
+        let mut ui = Ui::start(&env);
+        let cookie = ui.session();
+        let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
+        wait_for(&started);
+        let mut change = None;
+        match case {
+            "a change waits" => {
+                let set = r#"{"name":"queued","toml":"","confirm":true}"#;
+                change = Some(send(&ui, &cookie, "POST", "/api/profile/set", set));
+                // Long enough for the loop to take the change in first.
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            "unsigned edit" => {
+                let path = env.config_dir().join("muster.toml");
+                let mut text = std::fs::read_to_string(&path).unwrap();
+                text += "\n[secrets.\"native://app/key\"]\nallow = [\"claude\"]\n";
+                std::fs::write(&path, text).unwrap();
+            }
+            "no pin" => std::fs::remove_file(state.join("trust.json")).unwrap(),
+            _ => {}
+        }
+
+        // A running command may hold this lock: the loop must not wait for it.
+        let leases = std::fs::File::create(state.join("secret-leases.lock")).unwrap();
+        leases.lock().unwrap();
+        let quick = send(&ui, &cookie, "GET", status, "");
+        let limit = Duration::from_millis(if answered { 60_000 } else { 700 });
+        quick.set_read_timeout(Some(limit)).unwrap();
+        assert_eq!(quick.peek(&mut [0]).is_ok(), answered, "{case}");
+
+        drop(leases);
+        std::fs::write(&gate, "").unwrap();
+        quick.set_read_timeout(None).unwrap();
+        let reply = receive(quick);
+        assert!(reply.contains(holds), "{case}: {reply}");
+        for other in [Some(slow), change].into_iter().flatten() {
+            receive(other);
+        }
+        if answered {
+            let (_, _, body) = ui.request("GET", status, Some(&cookie), None);
+            assert!(
+                reply.ends_with(&body),
+                "the same answer as behind the guard"
+            );
+        }
+    }
+}
+
 #[test]
 fn ui_secret_reveal_requires_confirmation_and_is_recorded() {
     let env = support::MusterEnv::new();

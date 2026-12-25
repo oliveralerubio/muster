@@ -188,6 +188,25 @@ pub(crate) fn execute_beside(
     finish(spec, result, diagnostics, failed)
 }
 
+/// [`execute_beside`] for a read that the guard verifies: the answer when the
+/// signed state verifies and the command succeeds, else `None`. A failure next
+/// to a running command proves nothing, so it is never reported: the caller
+/// runs the command in its turn, behind the full guard.
+#[cfg(feature = "native")]
+pub(crate) fn execute_verified_beside(
+    spec: &'static CommandSpec,
+    globals: Globals,
+    params: &Params,
+) -> Option<(Envelope, i32)> {
+    let mut ctx = Context::new(globals).ok()?;
+    ctx.is_tty = false;
+    if !crate::trust::guard_beside(&mut ctx, spec.name).ok()? {
+        return None;
+    }
+    let value = (spec.handler)(&mut ctx, params).ok()?;
+    (!ctx.failed()).then(|| finish(spec, Ok(value), ctx.take_diagnostics(), false))
+}
+
 /// The envelope and exit code of a command that ended.
 fn finish(
     spec: &CommandSpec,

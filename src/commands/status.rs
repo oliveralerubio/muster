@@ -97,19 +97,18 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
     };
     // Local, per-use approval requests an agent created on this machine: the
     // human approving them is here, so status is where they surface.
-    let pending_secret_approvals: Vec<Value> = crate::secret_leases::Store::open(&ctx.state_dir)?
-        .data
-        .requests
-        .iter()
-        .map(|r| {
-            json!({
-                "id": r.id,
-                "reference": r.reference,
-                "agent": r.agent,
-                "requested_at": r.requested_at,
+    let pending_secret_approvals: Vec<Value> =
+        crate::secret_leases::Store::requests(&ctx.state_dir)?
+            .iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "reference": r.reference,
+                    "agent": r.agent,
+                    "requested_at": r.requested_at,
+                })
             })
-        })
-        .collect();
+            .collect();
     let mut result = json!({
         "sync": sync,
         "self_update": crate::commands::self_update::last(&ctx.state_dir),

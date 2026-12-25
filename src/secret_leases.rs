@@ -100,6 +100,15 @@ impl Store {
         }
         Ok(store)
     }
+    /// The requests waiting for an answer, read without the lock: `save`
+    /// replaces the file in one step, so a reader sees it whole.
+    pub(crate) fn requests(state: &Path) -> Result<Vec<Request>, MusterError> {
+        match crate::platform::fs::read(state.join(FILE)) {
+            Ok(bytes) => Ok(serde_json::from_slice::<Data>(&bytes).map_err(io)?.requests),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(io(e)),
+        }
+    }
     pub fn save(&self) -> Result<(), MusterError> {
         let tmp = self.path.with_extension(format!("{}.tmp", id()));
         let result = (|| {

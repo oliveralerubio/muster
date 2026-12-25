@@ -59,6 +59,28 @@ pub(crate) const SECURITY_CONSUMING: &[&str] = &[
     "import.bws",
 ];
 
+/// [`guard`] for a read that runs while another command of this process does:
+/// the same verification of the signed state against the pin, and nothing
+/// else. It recovers, pins and migrates nothing, because a journal found now
+/// can be the live one of that command. `false` when only the full guard can
+/// answer: no pin yet (first use is a decision), or a revocation or Cloud pull
+/// that is staged or was interrupted. The journal of an unsigned change needs
+/// no such check: it only matters when the content does not verify, and that
+/// is an error here.
+#[cfg(feature = "native")]
+pub(crate) fn guard_beside(ctx: &mut Context, command: &str) -> Result<bool, MusterError> {
+    if TrustAnchor::load(&ctx.state_dir)?.is_none()
+        || crate::revocation_tx::pending(&ctx.state_dir)
+        || crate::sync_transport::pull_interrupted(&ctx.state_dir)
+    {
+        return Ok(false);
+    }
+    // What keeps `guard` from writing anything.
+    ctx.dry_run = true;
+    guard(ctx, command, false)?;
+    Ok(true)
+}
+
 /// Pre-flight for a registry command: verify the fleet state when the config
 /// repo has one (a pin or a `fleet.state.json`), and migrate a legacy repo
 /// when a mutating command runs on an enrolled machine.
