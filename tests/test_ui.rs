@@ -8,8 +8,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 /// tiny_http switches to chunked transfer encoding for bodies over 32 KiB.
-fn decode_chunked(raw: &str) -> String {
-    let mut rest = raw.as_bytes();
+/// Works on bytes: a chunk may end in the middle of a character.
+fn decode_chunked(raw: &[u8]) -> Vec<u8> {
+    let mut rest = raw;
     let mut body = Vec::new();
     loop {
         let line_end = rest
@@ -26,7 +27,7 @@ fn decode_chunked(raw: &str) -> String {
         body.extend_from_slice(&rest[..size]);
         rest = &rest[size + 2..];
     }
-    String::from_utf8(body).expect("UTF-8 body")
+    body
 }
 
 struct Ui {
@@ -130,11 +131,16 @@ impl Ui {
             .unwrap();
         }
         write!(stream, "\r\n{body}").unwrap();
-        let mut response = String::new();
+        let mut response = Vec::new();
         stream
-            .read_to_string(&mut response)
+            .read_to_end(&mut response)
             .expect("read HTTP response");
-        let (head, content) = response.split_once("\r\n\r\n").expect("HTTP headers");
+        let end = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP headers");
+        let head = std::str::from_utf8(&response[..end]).expect("UTF-8 headers");
+        let content = &response[end + 4..];
         let status = head
             .lines()
             .next()
@@ -152,8 +158,9 @@ impl Ui {
         let content = if chunked {
             decode_chunked(content)
         } else {
-            content.to_string()
+            content.to_vec()
         };
+        let content = String::from_utf8(content).expect("UTF-8 body");
         (status, head.to_string(), content)
     }
 
