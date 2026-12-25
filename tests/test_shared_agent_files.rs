@@ -103,6 +103,29 @@ fn a_sync_with_nothing_to_change_never_rewrites_an_agents_file() {
     }
 }
 
+/// These files can hold credentials: adopting one closes it to other users,
+/// even when its contents are already right.
+#[cfg(unix)]
+#[test]
+fn an_adopted_file_becomes_private_without_being_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = MusterEnv::new();
+    manifest(&env, r#""claude""#, &["one"]);
+    let settings = env.path().join(".claude/settings.json");
+    save(&settings, r#"{"theme":"dark"}"#);
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&settings, open).unwrap();
+    let before = inode(&settings);
+    sync(&env);
+    let mode = std::fs::metadata(&settings).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(inode(&settings), before);
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        r#"{"theme":"dark"}"#
+    );
+}
+
 /// The cache of converged runs distrusts files changed just now.
 fn age(dir: &Path) {
     let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -122,9 +145,12 @@ fn age(dir: &Path) {
 #[test]
 fn a_plan_never_leaves_its_drift_warning_behind_for_later_runs() {
     let env = MusterEnv::new();
-    manifest(&env, r#""claude""#, &["one"]);
+    manifest(&env, r#""cursor""#, &["one"]);
     sync(&env);
-    claude_saves(&env, "numStartups", json!(1));
+    let path = env.path().join(".cursor/mcp.json");
+    let mut state = read_json(&path);
+    state["mine"] = json!(1);
+    save(&path, &state.to_string());
     age(&env.path());
     let drift = |args: &[&str]| {
         let (_, out) = env.run_json(args);

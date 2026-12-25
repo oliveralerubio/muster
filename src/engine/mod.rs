@@ -1085,8 +1085,11 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let cacheable_inputs = options.target == Target::Global
         && options.agent.is_none()
         && !has_agent_pins
-        // Only a sync records what changed: until then every run reports it.
-        && !entries.values().any(|entry| entry.drift)
+        // Drift with nothing to write stays until a sync records it: until then
+        // every run must report it, and none after that.
+        && !entries
+            .values()
+            .any(|entry| entry.drift && entry.action() == Action::Unchanged)
         && secrets
             .keys()
             .all(|k| k.starts_with("native://") || k.starts_with("existing:"))
@@ -2136,6 +2139,17 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
             if record != base_state.files.get(path.as_ref()) {
+                if entry.private {
+                    if let Err(err) = make_private(&entry.path, confine) {
+                        for agent in &entry.agents {
+                            failed.insert(agent);
+                            ctx.diag(adapter_failure(agent, agent, &err.to_string()));
+                            plan.agents.insert(agent, Some(err.to_string()));
+                        }
+                        restore_record(&mut next, &base_state, entry);
+                        continue;
+                    }
+                }
                 let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
                 change.ready()?;
                 change.complete()?;
@@ -3536,6 +3550,23 @@ fn check_symlinks(path: &Path, confine: Option<&Path>) -> Result<(), MusterError
                 current.display(),
                 path.display()
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Take away other users' access to a file whose contents stay as they are. A
+/// user's symlink is left alone, like the file it points to; doctor reports it.
+fn make_private(path: &Path, confine: Option<&Path>) -> Result<(), MusterError> {
+    check_symlinks(path, confine)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = crate::platform::fs::symlink_metadata(path).map_err(|e| io_error(path, e))?;
+        let mode = meta.permissions().mode();
+        if meta.is_file() && mode & 0o077 != 0 {
+            let private = crate::platform::fs::Permissions::from_mode(mode & 0o700);
+            crate::platform::fs::set_permissions(path, private).map_err(|e| io_error(path, e))?;
         }
     }
     Ok(())
