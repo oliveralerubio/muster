@@ -1610,8 +1610,11 @@ fn run_with_secrets(ctx: &mut Context, params: &Params) -> Result<Value, MusterE
 
     let mut providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
     let mut resolved: BTreeMap<String, SecretValue> = BTreeMap::new();
-    for reference in &unique_refs {
-        let secret = providers.resolve_ref(reference)?;
+    // Everything was authorized above. A failure ends the results, so the
+    // references before it are audited and no value is used.
+    let secrets = providers.resolve_many(&unique_refs, true);
+    for (reference, secret) in unique_refs.iter().zip(secrets) {
+        let secret = secret?;
         if let Some(actor) = &actor {
             crate::audit::record_with_actor(
                 &ctx.state_dir,
@@ -1720,8 +1723,10 @@ pub(crate) fn exec_with_secrets(ctx: &mut Context, params: &Params) -> Result<i3
 
     let mut providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
     let mut resolved = BTreeMap::new();
-    for reference in references {
-        let secret = providers.resolve_ref(reference)?;
+    let wanted: Vec<_> = references.iter().map(|&r| r.clone()).collect();
+    let secrets = providers.resolve_many(&wanted, true);
+    for (reference, secret) in references.into_iter().zip(secrets) {
+        let secret = secret?;
         if let Some(agent) = &actor {
             crate::audit::record_with_actor(&ctx.state_dir, EXEC.name, reference.as_str(), agent)?;
         }
