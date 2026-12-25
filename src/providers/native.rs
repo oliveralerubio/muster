@@ -84,8 +84,13 @@ impl Native {
             let identity = self.identity.as_ref().expect("just loaded");
             let values = match vault.decrypt_group(group, identity) {
                 Ok(values) => Ok(values),
-                Err(MusterError::Security(message)) => Err(message),
-                Err(other) => return Err(other),
+                Err(e) if !crate::vault::is_not_a_recipient(&e) => {
+                    return Err(match e {
+                        MusterError::Security(message) => unreadable(reference, &message),
+                        other => other,
+                    })
+                }
+                Err(_) => Err(crate::vault::NOT_A_RECIPIENT.to_owned()),
             };
             self.groups
                 .insert(group.to_owned(), Group { names, values });
@@ -99,6 +104,14 @@ fn path(reference: &SecretRef) -> (&str, &str) {
         unreachable!("SecretRef::parse guarantees native://<group>/<name>");
     };
     (group, name)
+}
+
+fn unreadable(reference: &SecretRef, message: &str) -> MusterError {
+    ProviderError::new(
+        ProviderErrorKind::Unauthorized,
+        format!("native vault: cannot read {reference}: {message}"),
+    )
+    .into()
 }
 
 fn not_found(reference: &SecretRef) -> MusterError {
@@ -157,11 +170,7 @@ impl Provider for Native {
         }
         match &group.values {
             Ok(values) => values.get(name),
-            Err(message) => Err(ProviderError::new(
-                ProviderErrorKind::Unauthorized,
-                format!("native vault: cannot read {reference}: {message}"),
-            )
-            .into()),
+            Err(message) => Err(unreadable(reference, message)),
         }
     }
 
@@ -230,6 +239,24 @@ mod tests {
         let before = DECRYPTIONS.get();
         run();
         DECRYPTIONS.get() - before
+    }
+
+    /// Only a refusal is remembered. A file that was damaged when it was read,
+    /// for example in the middle of a pull, is read again for the next secret.
+    #[test]
+    fn a_damaged_group_is_read_again_for_the_next_secret() {
+        let machine = Machine::new();
+        machine.add("app", "a", "one");
+        machine.add("app", "b", "two");
+        let file = machine.dir.path().join("vault/app.age");
+        let whole = std::fs::read(&file).unwrap();
+        let mut providers = machine.providers();
+        std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+        let (code, _, text) = error(&mut providers, "native://app/a");
+        assert_eq!(code, "provider_unauthorized", "{text}");
+        assert!(text.contains("cannot read native://app/a"), "{text}");
+        std::fs::write(&file, &whole).unwrap();
+        assert_eq!(value(&mut providers, "native://app/b"), "two");
     }
 
     #[test]
