@@ -2,8 +2,12 @@
 //!
 //! - `generation.json`: metadata, ownership records per managed file, the
 //!   hooks/MCP servers approved per target, and the backups list.
-//! - `files/<i>`: exact bytes of every managed file after generation `n`.
 //! - `backup/<i>`: bytes a file had right before generation `n` overwrote it.
+//!
+//! The exact bytes of every managed file after a generation live once in
+//! `<state>/generation-blobs/<sha256>`. Generations written by Muster 0.2.16 or
+//! older name them `files/<i>`: their own copies until `share` replaces them
+//! with hard links. Never write to either in place.
 //!
 //! Everything is 0600 in 0700 directories: snapshots may hold resolved
 //! secrets. A generation is written under `<n>.partial-<pid>` and renamed to
@@ -21,6 +25,8 @@ use crate::adapters::FileFormat;
 use crate::errors::MusterError;
 
 pub(super) mod recovery;
+#[cfg(all(feature = "native", unix))]
+pub(super) mod share;
 
 const DIR: &str = "generations";
 const BLOBS: &str = "generation-blobs";
@@ -282,12 +288,7 @@ pub fn numbers(state_dir: &Path) -> Result<Vec<u64>, MusterError> {
 pub fn summaries(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
     let mut out = Vec::new();
     for n in numbers(state_dir)? {
-        let meta_path = root(state_dir).join(n.to_string()).join(META);
-        let text =
-            crate::platform::fs::read_to_string(&meta_path).map_err(|e| io_error(&meta_path, e))?;
-        let disk: DiskGeneration = serde_json::from_str(&text).map_err(|e| {
-            MusterError::Operational(format!("{}: corrupt generation: {e}", meta_path.display()))
-        })?;
+        let disk = metadata(state_dir, n)?;
         out.push(serde_json::json!({
             "number": disk.number,
             "created_at": disk.created_at,
@@ -297,6 +298,42 @@ pub fn summaries(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
         }));
     }
     Ok(out)
+}
+
+/// The newest `limit` generations numbered below `before`, ascending; how many
+/// older ones there are; and, if any, the `before` that continues with them.
+/// Opens only the generations it returns, and gives their `file_count` instead
+/// of every path.
+pub fn page(
+    state_dir: &Path,
+    limit: usize,
+    before: Option<u64>,
+) -> Result<(Vec<Value>, usize, Option<u64>), MusterError> {
+    let mut numbers = numbers(state_dir)?;
+    numbers.retain(|n| before.is_none_or(|before| *n < before));
+    let older = numbers.len().saturating_sub(limit);
+    let mut out = Vec::new();
+    for n in &numbers[older..] {
+        let disk = metadata(state_dir, *n)?;
+        out.push(serde_json::json!({
+            "number": disk.number,
+            "created_at": disk.created_at,
+            "kind": disk.kind,
+            "rollback_of": disk.rollback_of,
+            "file_count": disk.files.len(),
+        }));
+    }
+    let next = numbers.get(older).copied().filter(|_| older > 0);
+    Ok((out, older, next))
+}
+
+fn metadata(state_dir: &Path, n: u64) -> Result<DiskGeneration, MusterError> {
+    let meta_path = root(state_dir).join(n.to_string()).join(META);
+    let text =
+        crate::platform::fs::read_to_string(&meta_path).map_err(|e| io_error(&meta_path, e))?;
+    serde_json::from_str(&text).map_err(|e| {
+        MusterError::Operational(format!("{}: corrupt generation: {e}", meta_path.display()))
+    })
 }
 
 /// The most recent generation and its state (eager snapshot load).

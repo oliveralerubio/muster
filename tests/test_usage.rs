@@ -690,3 +690,73 @@ fn codex_function_call_skill_reads_are_counted_without_arguments() {
     assert_eq!(result.result()["items"][1]["uses"], 1);
     assert_eq!(result.result()["items"][1]["agents"]["codex"]["uses"], 1);
 }
+
+/// Files share one read buffer: the rest of a file given up at bytes that are
+/// not UTF-8 must not be read as the start of the next one.
+#[test]
+fn lines_after_invalid_utf8_are_not_counted_in_the_next_file() {
+    let env = MusterEnv::new();
+    let event = "{\"type\":\"assistant\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"sessionId\":\"s\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Skill\",\"input\":{\"skill\":\"review\"}}]}}\n";
+    let meta = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"s\"}}\n";
+    let call = "{\"type\":\"event_msg\",\"timestamp\":\"2099-01-01T00:00:00Z\",\"payload\":{\"type\":\"mcp_tool_call_end\",\"invocation\":{\"server\":\"docs\"}}}\n";
+    for (dir, rest) in [
+        (".claude/projects/p", event.to_owned()),
+        (".codex/sessions", format!("{meta}{call}")),
+    ] {
+        let dir = env.path().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.jsonl", "b.jsonl"] {
+            std::fs::write(dir.join(name), [b"\xff\n", rest.as_bytes()].concat()).unwrap();
+        }
+    }
+    let (output, result) = env.run_json(&["--format", "json", "usage"]);
+    assert!(output.status.success());
+    assert_eq!(result.result()["items"], serde_json::json!([]));
+    for source in [0, 1] {
+        assert_eq!(
+            result.result()["sources"][source]["skipped"]["unreadable"],
+            2
+        );
+    }
+}
+
+/// Escapes in keys and values are the one case where a line's text cannot be
+/// borrowed: `\u0073essionId` is `sessionId`. The second run answers from the
+/// cache.
+#[test]
+fn escaped_keys_and_values_count_like_plain_ones() {
+    let env = MusterEnv::new();
+    let claude = r#"{"type":"assistant","timestamp":"2099-01-01T00:00:00Z","sessionId":"one","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"review"}},{"type":"tool_use","name":"mcp__docs__search","input":{}},{"type":"tool_use","name":"Agent","input":{"subagent_type":"reviewer"}}]}}"#;
+    let claude_escaped = r#"{"\u0074ype":"\u0061ssistant","\u0074imestamp":"2099-01-01T00:00:0\u0030Z","\u0073essionId":"\u006fne","\u006dessage":{"\u0063ontent":[{"\u0074ype":"tool\u005fuse","\u006eame":"\u0053kill","\u0069nput":{"\u0073kill":"re\u0076iew"}},{"type":"tool_use","name":"mcp__\u0064ocs__search","input":{}},{"type":"tool_use","name":"Agent","input":{"\u0073ubagent_type":"re\u0076iewer"}}]}}"#;
+    let meta = r#"{"type":"session_meta","payload":{"id":"two"}}"#;
+    let meta_escaped = r#"{"\u0074ype":"session\u005fmeta","\u0070ayload":{"\u0069d":"\u0074wo"}}"#;
+    let call = r#"{"type":"event_msg","timestamp":"2099-01-01T00:00:00Z","payload":{"type":"mcp_tool_call_end","invocation":{"server":"docs"}}}"#;
+    let call_escaped = r#"{"\u0074ype":"event\u005fmsg","timestamp":"2099-01-01T00:00:0\u0030Z","payload":{"\u0074ype":"mcp_tool\u005fcall_end","\u0069nvocation":{"\u0073erver":"\u0064ocs"}}}"#;
+    for (path, lines) in [
+        (".claude/projects/p/a.jsonl", [claude, claude_escaped]),
+        (".codex/sessions/a.jsonl", [meta, call]),
+        (".codex/sessions/b.jsonl", [meta_escaped, call_escaped]),
+    ] {
+        let path = env.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+    for run in ["read", "cached"] {
+        let (output, result) = env.run_json(&["--format", "json", "usage"]);
+        assert!(output.status.success());
+        let items: Vec<_> = result.result()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["name"].as_str().unwrap(), i["uses"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(items.len(), 3, "{run}: {items:?}");
+        for expected in [("docs", 4), ("review", 2), ("reviewer", 2)] {
+            assert!(items.contains(&expected), "{run}: {items:?}");
+        }
+        for item in result.result()["items"].as_array().unwrap() {
+            let sessions = if item["name"] == "docs" { 2 } else { 1 };
+            assert_eq!(item["sessions"], sessions, "{run}: {item}");
+        }
+    }
+}
