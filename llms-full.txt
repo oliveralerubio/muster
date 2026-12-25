@@ -560,7 +560,10 @@ List generations (see `muster rollback`), local events, and config repo commits.
 
 Changes state: no.
 
-Parameters: none.
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--limit` | `int` | no | Newest items to show of each list (default: 10 as text, everything as JSON). Limited JSON adds `total` and `older`, and gives each generation's `file_count` instead of `files` |
+| `--before` | `string` | no | Return only the items older than this cursor, taken from `older` in the previous page (needs --format json and --limit) |
 
 ## `hub`
 

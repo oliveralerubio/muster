@@ -13,6 +13,8 @@ generations and audit events, and roll back configuration to any earlier generat
 
 Open the panel, tab **History**: The "Generations" table shows past generations (`#`, `Created`, `Kind`,
 `Files`) with a "Roll back" button per row. The "Events" table lists timestamped sensitive actions.
+Both show the newest 50 rows. When there are more, a line under the table says how many of the total are
+shown, next to a "Show older generations" or "Show older events" button.
 
 ## Driving it with muster-harness
 
@@ -36,4 +38,6 @@ Observable end state: `GET /api/history` contains the newly created rollback gen
 
 - Rollback requires explicit `confirm: true` on the API (or `--yes` on the CLI).
 - Rollback preserves adopted files and does not downgrade binaries. It creates a new forward generation (it does not erase history).
+- `GET /api/history` returns everything, like `muster history --format json`. The panel asks for
+  `history?limit=50` and follows the `older` cursors with `&before=<cursor>`.
 - Secret values are never stored in history records or generation manifests.

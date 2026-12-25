@@ -282,12 +282,7 @@ pub fn numbers(state_dir: &Path) -> Result<Vec<u64>, MusterError> {
 pub fn summaries(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
     let mut out = Vec::new();
     for n in numbers(state_dir)? {
-        let meta_path = root(state_dir).join(n.to_string()).join(META);
-        let text =
-            crate::platform::fs::read_to_string(&meta_path).map_err(|e| io_error(&meta_path, e))?;
-        let disk: DiskGeneration = serde_json::from_str(&text).map_err(|e| {
-            MusterError::Operational(format!("{}: corrupt generation: {e}", meta_path.display()))
-        })?;
+        let disk = metadata(state_dir, n)?;
         out.push(serde_json::json!({
             "number": disk.number,
             "created_at": disk.created_at,
@@ -297,6 +292,42 @@ pub fn summaries(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
         }));
     }
     Ok(out)
+}
+
+/// The newest `limit` generations numbered below `before`, ascending; how many
+/// older ones there are; and, if any, the `before` that continues with them.
+/// Opens only the generations it returns, and gives their `file_count` instead
+/// of every path.
+pub fn page(
+    state_dir: &Path,
+    limit: usize,
+    before: Option<u64>,
+) -> Result<(Vec<Value>, usize, Option<u64>), MusterError> {
+    let mut numbers = numbers(state_dir)?;
+    numbers.retain(|n| before.is_none_or(|before| *n < before));
+    let older = numbers.len().saturating_sub(limit);
+    let mut out = Vec::new();
+    for n in &numbers[older..] {
+        let disk = metadata(state_dir, *n)?;
+        out.push(serde_json::json!({
+            "number": disk.number,
+            "created_at": disk.created_at,
+            "kind": disk.kind,
+            "rollback_of": disk.rollback_of,
+            "file_count": disk.files.len(),
+        }));
+    }
+    let next = numbers.get(older).copied().filter(|_| older > 0);
+    Ok((out, older, next))
+}
+
+fn metadata(state_dir: &Path, n: u64) -> Result<DiskGeneration, MusterError> {
+    let meta_path = root(state_dir).join(n.to_string()).join(META);
+    let text =
+        crate::platform::fs::read_to_string(&meta_path).map_err(|e| io_error(&meta_path, e))?;
+    serde_json::from_str(&text).map_err(|e| {
+        MusterError::Operational(format!("{}: corrupt generation: {e}", meta_path.display()))
+    })
 }
 
 /// The most recent generation and its state (eager snapshot load).
