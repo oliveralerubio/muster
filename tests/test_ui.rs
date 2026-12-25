@@ -464,9 +464,51 @@ fn ui_pipelined_requests_wait_without_holding_up_the_panel() {
     assert_eq!(codes(piped), [200, 200, 404, 401, 100, 200, 200, 200]);
 }
 
-/// A page that moved on gives up the reads of its earlier view loads: the ones
-/// that wait, wherever they stand on their connection, and the ones that only
-/// arrive now. Never a change.
+/// Changes run in the order they came, also when one is sent behind a slow
+/// command on its own connection and the next on another.
+#[test]
+fn ui_changes_keep_their_order_across_connections() {
+    // With `Expect`, the panel cannot read the body before its turn.
+    for expect in ["", "Expect: 100-continue\r\n"] {
+        let env = support::MusterEnv::new();
+        env.run(&["--yes", "init"]).assert().success();
+        env.run(&["--yes", "profile", "set", "p", "--toml", ""])
+            .assert()
+            .success();
+        let (started, gate) = hanging_secret_manager(&env);
+        let mut ui = Ui::start(&env);
+        let cookie = ui.session();
+        let signed = format!("Cookie: {cookie}\r\nContent-Type: application/json\r\n");
+
+        let mut first = TcpStream::connect(&ui.address).unwrap();
+        let slow = request_text(&ui, &signed, "GET", "/api/secret/check", "");
+        first.write_all(slow.as_bytes()).unwrap();
+        wait_for(&started);
+        let set = r#"{"name":"p","toml":"","confirm":true}"#;
+        let last = format!("{signed}{expect}Connection: close\r\n");
+        let set = request_text(&ui, &last, "POST", "/api/profile/set", set);
+        first.write_all(set.as_bytes()).unwrap();
+        // Two sockets are read in no fixed order: let the first one arrive.
+        std::thread::sleep(Duration::from_millis(300));
+        let rm = r#"{"name":"p","confirm":true}"#;
+        let second = send(&ui, &cookie, "POST", "/api/profile/rm", rm);
+        std::thread::sleep(Duration::from_millis(300));
+
+        std::fs::write(&gate, "").unwrap();
+        let replies = codes(first);
+        assert_eq!(replies.last(), Some(&200), "{replies:?}");
+        let second = receive(second);
+        assert!(second.starts_with("HTTP/1.1 200"), "{second}");
+        let (_, _, profiles) = ui.request("GET", "/api/profiles", Some(&cookie), None);
+        let profiles: Value = serde_json::from_str(&profiles).unwrap();
+        let left = profiles["result"]["profiles"].as_array().unwrap();
+        assert!(left.iter().all(|p| p["name"] != "p"), "set overtook rm");
+    }
+}
+
+/// A page that moved on gives up the reads of its earlier view loads, the ones
+/// that wait and the ones that only arrive now. Never a change, nor a read whose
+/// reply would have to wait for another one of its connection.
 #[test]
 fn ui_a_page_that_moves_on_gives_up_its_reads_only() {
     let env = support::MusterEnv::new();
@@ -533,7 +575,11 @@ fn ui_a_page_that_moves_on_gives_up_its_reads_only() {
     std::fs::write(&gate, "").unwrap();
     assert!(receive(slow).starts_with("HTTP/1.1 200"));
     assert_eq!(codes(change), [200], "a change is never given up");
-    assert_eq!(codes(piped), [200, 409]);
+    assert_eq!(
+        codes(piped),
+        [200, 200],
+        "behind a wanted one it still runs"
+    );
 }
 
 /// Ctrl-D ends the panel once the running command has answered, whatever else

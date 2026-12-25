@@ -22,11 +22,11 @@
 //! - Two threads answer. The loop checks every request, reads its body and
 //!   answers what is quick and only reads (assets, sign-in and `QUICK`).
 //!   Everything else runs on one worker, one command at a time and in the order
-//!   it came (`Queue`), so a slow command never holds up a quick read. The loop
-//!   takes up a request only when it can answer it without waiting for the
-//!   worker (`Queue::receive`).
+//!   it came (`Queue`), so a slow command never holds up a quick read. A request
+//!   sent behind an unanswered one of its own connection goes to the worker too,
+//!   whatever it is: the loop never waits for another reply.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -344,11 +344,11 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
         api: Arc::clone(&api),
         queue: Arc::clone(&queue),
     };
-    start("commands", &server, &queue, move |server, queue| {
-        queue.work(server, &api);
+    start("commands", &server, &queue, move |_, queue| {
+        queue.work(&api);
     })?;
     start("requests", &server, &queue, move |server, queue| {
-        while let Some(request) = queue.receive(server) {
+        while let (Ok(request), false) = (server.recv(), queue.stopped()) {
             ui.handle(request);
         }
     })?;
@@ -535,23 +535,24 @@ impl Reply {
     }
 }
 
-/// What a checked request gets: its reply, or a turn on the worker.
-enum Answer {
-    Now(Reply),
-    Queued(Work),
-}
-
-impl From<Reply> for Answer {
-    fn from(reply: Reply) -> Self {
-        Self::Now(reply)
-    }
-}
-
-/// A command for the worker, its input already checked.
+/// What a checked request asks for.
 enum Work {
+    /// Nothing more: the reply is known.
+    Reply(Reply),
+    Onboarding,
+    Attempt(Map<String, Value>),
     Command(Call),
     Reveal(Map<String, Value>),
     Connect(Map<String, Value>),
+    /// A POST to this route whose body the loop could not read: the client waits
+    /// for `100 Continue`, which cannot leave before the earlier replies.
+    Unread(String),
+}
+
+impl From<Reply> for Work {
+    fn from(reply: Reply) -> Self {
+        Self::Reply(reply)
+    }
 }
 
 struct Call {
@@ -562,23 +563,34 @@ struct Call {
 }
 
 impl Work {
-    /// The call, when it only reads: a GET.
-    fn read(&self) -> Option<&Call> {
+    /// Whether the loop may answer it while a command runs.
+    fn is_quick(&self) -> bool {
         match self {
-            Self::Command(call) if !call.route.post => Some(call),
-            _ => None,
+            Self::Reply(_) | Self::Onboarding | Self::Attempt(_) => true,
+            Self::Command(call) => !call.route.post && QUICK.contains(&call.route.path),
+            Self::Reveal(_) | Self::Connect(_) | Self::Unread(_) => false,
         }
     }
 
+    /// Whether it is a command that only reads: a GET.
+    fn is_read(&self) -> bool {
+        matches!(self, Self::Command(call) if !call.route.post)
+    }
+
     /// Whether one run answers both: the same GET with the same parameters.
-    fn same_read(&self, other: &Self) -> bool {
-        matches!((self.read(), other.read()), (Some(a), Some(b))
-            if a.route.path == b.route.path && a.params == b.params && a.flags == b.flags)
+    fn is_same_read(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Command(a), Self::Command(b))
+            if self.is_read() && other.is_read()
+                && a.route.path == b.route.path && a.params == b.params && a.flags == b.flags)
+    }
+
+    /// Whether it may change something: a POST.
+    fn is_change(&self) -> bool {
+        !self.is_quick() && !self.is_read()
     }
 }
 
-/// One run of a command and the requests it answers. Only a GET ever answers
-/// more than one.
+/// What to run and the requests it answers. Only a GET answers more than one.
 struct Job {
     work: Work,
     askers: Vec<Asker>,
@@ -590,9 +602,15 @@ struct Asker {
     cookie: Option<String>,
 }
 
+impl Asker {
+    fn client(&self) -> Client {
+        client(&self.request)
+    }
+}
+
 impl Job {
-    fn clients(&self) -> impl Iterator<Item = Client> + '_ {
-        self.askers.iter().map(|a| client(&a.request))
+    fn is_from(&self, client: Client) -> bool {
+        self.askers.iter().any(|a| a.client() == client)
     }
 }
 
@@ -618,14 +636,9 @@ struct QueueState {
     running: bool,
     /// Whose reply the worker computes or writes now.
     answering: Vec<Client>,
-    /// Requests sent behind one that is not answered yet (pipelining). The loop
-    /// takes each up once it can answer without waiting.
-    parked: VecDeque<Request>,
     /// The open pages and the newest view load each has asked for, the page that
     /// asked last at the end.
     pages: VecDeque<(String, u64)>,
-    /// Times the worker woke the loop to look at `parked`.
-    wakes: usize,
     stopped: bool,
     /// Threads of the panel that ended, and whether one panicked.
     ended: usize,
@@ -635,8 +648,22 @@ struct QueueState {
 impl QueueState {
     /// Whether an earlier request of `client` waits for the worker's answer.
     fn owes(&self, client: Client) -> bool {
-        self.answering.contains(&client)
-            || self.jobs.iter().any(|j| j.clients().any(|c| c == client))
+        self.answering.contains(&client) || self.jobs.iter().any(|j| j.is_from(client))
+    }
+
+    /// Which job is next: the oldest, except that a quick one goes first, as on
+    /// the loop, once every earlier request of its connection is answered. So
+    /// no change ever overtakes another.
+    fn turn(&self) -> usize {
+        let mut seen = HashSet::new();
+        let free = |job: &Job| {
+            let mut first = true;
+            for asker in &job.askers {
+                first &= seen.insert(asker.client());
+            }
+            first && job.work.is_quick()
+        };
+        self.jobs.iter().position(free).unwrap_or(0)
     }
 }
 
@@ -649,61 +676,56 @@ impl Queue {
         self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The next request the loop can answer at once: every earlier one of its
-    /// connection has its reply. `None` when the panel ends.
-    fn receive(&self, server: &tiny_http::Server) -> Option<Request> {
-        loop {
-            let mut state = self.lock();
-            if state.stopped {
-                return None;
-            }
-            let free = (state.parked.iter()).position(|r| !state.owes(client(r)));
-            if let Some(request) = free.and_then(|i| state.parked.remove(i)) {
-                return Some(request);
-            }
-            drop(state);
-            let received = server.recv();
-            let mut state = self.lock();
-            match received {
-                Ok(request) => state.parked.push_back(request),
-                Err(_) if state.wakes > 0 => state.wakes -= 1,
-                Err(_) => return None,
-            }
-        }
+    /// Whether an earlier request of `client` is not answered yet. Only the loop
+    /// adds work, so on the loop a `false` stays true until it does.
+    fn owes(&self, client: Client) -> bool {
+        self.lock().owes(client)
     }
 
-    /// Nothing runs and nothing waits. Only the loop adds work, so on the loop
-    /// this stays true until it does.
+    /// Nothing runs and nothing waits; stays true like [`Queue::owes`].
     fn idle(&self) -> bool {
         let state = self.lock();
-        !state.running && state.jobs.is_empty()
+        state.answering.is_empty() && state.jobs.is_empty()
     }
 
-    /// Add `work` at the end, or give the request back: a read when too many wait.
+    fn stopped(&self) -> bool {
+        self.lock().stopped
+    }
+
+    /// Give a request its place, in the order of arrival, or give it back when
+    /// the loop can answer it now. When too many wait, a read is refused and a
+    /// change makes the loop wait.
+    ///
     /// A GET that already waits is not run twice, unless a change waits behind
-    /// it: the answer must show that change.
-    fn push(&self, work: Work, asker: Asker) -> Option<Asker> {
-        let read = work.read().is_some();
+    /// it: the answer must show that change. Nor when a request of the same
+    /// connection waits behind it, which has to be answered first.
+    fn push(&self, mut work: Work, asker: Asker) -> Option<(Work, Asker)> {
         let mut state = self.lock();
-        let waiting = |state: &QueueState| -> usize {
-            let same_kind = state
-                .jobs
-                .iter()
-                .filter(|j| j.work.read().is_some() == read);
-            same_kind.map(|j| j.askers.len()).sum()
+        let at_once =
+            |state: &QueueState, work: &Work| work.is_quick() && !state.owes(asker.client());
+        let waiting = |state: &QueueState, kind: fn(&Work) -> bool| -> usize {
+            let jobs = state.jobs.iter().filter(|j| kind(&j.work));
+            jobs.map(|j| j.askers.len()).sum()
         };
-        while !state.stopped && waiting(&state) >= MAX_WAITING {
-            if read {
-                return Some(asker);
+        if work.is_change() {
+            while !state.stopped && waiting(&state, Work::is_change) >= MAX_WAITING {
+                state = self.wait(state);
             }
-            state = self.wait(state);
+        } else if work.is_read()
+            && !at_once(&state, &work)
+            && waiting(&state, Work::is_read) >= MAX_WAITING
+        {
+            work = Reply::error(503, "too many requests are waiting; try again").into();
+        }
+        if at_once(&state, &work) {
+            return Some((work, asker));
         }
         let same_run = state
             .jobs
             .iter_mut()
             .rev()
-            .take_while(|job| job.work.read().is_some())
-            .find(|job| job.work.same_read(&work));
+            .take_while(|job| !job.work.is_change() && !job.is_from(asker.client()))
+            .find(|job| job.work.is_same_read(&work));
         match same_run {
             Some(job) => job.askers.push(asker),
             None => state.jobs.push_back(Job {
@@ -717,9 +739,10 @@ impl Queue {
 
     /// `page` asks for its view load `number`. Whether it has gone past that load
     /// already: nobody would see the answer. Otherwise the reads it still waits
-    /// for from earlier loads are given up. Never a change.
+    /// for from earlier loads are given up, except one behind another request of
+    /// its connection: its reply would have to wait. Never a change.
     fn gone_past(&self, page: &str, number: u64) -> bool {
-        let mut gone: Vec<Vec<Asker>> = Vec::new();
+        let mut gone: Vec<Asker> = Vec::new();
         let mut state = self.lock();
         let known = state.pages.iter().position(|(p, _)| p == page);
         let newest = known
@@ -732,18 +755,22 @@ impl Queue {
         if number < newest {
             return true;
         }
-        for job in state.jobs.iter_mut().filter(|j| j.work.read().is_some()) {
-            let (old, kept) = std::mem::take(&mut job.askers)
-                .into_iter()
-                .partition(|a| view_load(&a.request).is_some_and(|(p, n)| p == page && n < number));
-            job.askers = kept;
-            gone.push(old);
+        let mut owed: HashSet<Client> = state.answering.iter().copied().collect();
+        for job in &mut state.jobs {
+            let read = job.work.is_read();
+            for asker in std::mem::take(&mut job.askers) {
+                let old = view_load(&asker.request).is_some_and(|(p, n)| p == page && n < number);
+                if owed.insert(asker.client()) && read && old {
+                    gone.push(asker);
+                } else {
+                    job.askers.push(asker);
+                }
+            }
         }
         state.jobs.retain(|job| !job.askers.is_empty());
         drop(state);
         self.changed.notify_all();
-        // Each is the first unanswered one of its connection: this never waits.
-        for asker in gone.into_iter().flatten() {
+        for asker in gone {
             respond(asker.request, &given_up(), asker.cookie.as_deref());
         }
         false
@@ -756,9 +783,10 @@ impl Queue {
             if state.stopped {
                 return None;
             }
-            if let Some(job) = state.jobs.pop_front() {
-                state.running = true;
-                state.answering = job.clients().collect();
+            let turn = state.turn();
+            if let Some(job) = state.jobs.remove(turn) {
+                state.running = !matches!(job.work, Work::Unread(_));
+                state.answering = job.askers.iter().map(Asker::client).collect();
                 self.changed.notify_all();
                 return Some(job);
             }
@@ -767,20 +795,26 @@ impl Queue {
     }
 
     /// Run the jobs one after another until [`Queue::stop`].
-    fn work(&self, server: &tiny_http::Server, api: &Api) {
-        while let Some(job) = self.next() {
-            let reply = api.run(job.work);
+    fn work(&self, api: &Api) {
+        while let Some(mut job) = self.next() {
+            if let (Work::Unread(name), [asker]) = (&job.work, &mut job.askers[..]) {
+                // A client may never send its body: nothing runs meanwhile, and
+                // the end of the panel does not wait for it.
+                job.work = api.post(name, &mut asker.request);
+                let mut state = self.lock();
+                state.running = !state.stopped;
+                if state.stopped {
+                    std::mem::forget(job);
+                    return;
+                }
+            }
+            let reply = api.run(job.work, false);
             self.lock().running = false;
             self.changed.notify_all();
             for asker in job.askers {
                 respond(asker.request, &reply, asker.cookie.as_deref());
             }
-            let mut state = self.lock();
-            let answered = std::mem::take(&mut state.answering);
-            if (state.parked.iter()).any(|r| answered.contains(&client(r))) {
-                state.wakes += 1;
-                server.unblock();
-            }
+            self.lock().answering.clear();
         }
     }
 
@@ -853,20 +887,15 @@ fn respond(request: Request, reply: &Reply, cookie: Option<&str>) {
 
 impl Ui {
     fn handle(&mut self, mut request: Request) {
-        let (answer, cookie) = self.answer(&mut request);
-        match answer {
-            Answer::Now(reply) => respond(request, &reply, cookie.as_deref()),
-            Answer::Queued(work) => {
-                if let Some(asker) = self.queue.push(work, Asker { request, cookie }) {
-                    let busy = Reply::error(503, "too many requests are waiting; try again");
-                    respond(asker.request, &busy, asker.cookie.as_deref());
-                }
-            }
+        let (work, cookie) = self.answer(&mut request);
+        if let Some((work, asker)) = self.queue.push(work, Asker { request, cookie }) {
+            let reply = self.api.run(work, !self.queue.idle());
+            respond(asker.request, &reply, asker.cookie.as_deref());
         }
     }
 
-    /// The answer, and the session cookie to set when this request signed in.
-    fn answer(&mut self, request: &mut Request) -> (Answer, Option<String>) {
+    /// What to do, and the session cookie to set when this request signed in.
+    fn answer(&mut self, request: &mut Request) -> (Work, Option<String>) {
         let refuse = |status, message: &str| (Reply::error(status, message).into(), None);
         if !self.host_allowed(request) {
             return refuse(403, "unexpected Host header");
@@ -903,7 +932,7 @@ impl Ui {
         method: &Method,
         path: &str,
         query: &[(String, String)],
-    ) -> Answer {
+    ) -> Work {
         let reply = match (method, path) {
             (Method::Get, "/") | (Method::Get, "/index.html") => {
                 Reply::new(200, "text/html; charset=utf-8", INDEX_HTML)
@@ -919,19 +948,18 @@ impl Ui {
                             .filter(|(k, _)| k != "token")
                             .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
                             .collect();
-                        return self.api(&name, false, body);
+                        return self.api.work(&name, false, body);
                     }
-                    Method::Post => match read_json(
-                        request,
-                        if name == "skills/file" {
-                            MAX_FILE_BODY
+                    Method::Post => {
+                        let expects = |h: &Header| h.field.equiv("Expect");
+                        return if request.headers().iter().any(expects)
+                            && self.queue.owes(client(request))
+                        {
+                            Work::Unread(name)
                         } else {
-                            MAX_BODY
-                        },
-                    ) {
-                        Ok(body) => return self.api(&name, true, body),
-                        Err(reply) => reply,
-                    },
+                            self.api.post(&name, request)
+                        };
+                    }
                     _ => Reply::error(405, "method not allowed"),
                 }
             }
@@ -939,24 +967,38 @@ impl Ui {
         };
         reply.into()
     }
+}
 
-    fn api(&self, name: &str, post: bool, body: Map<String, Value>) -> Answer {
+impl Api {
+    /// Read the body of a POST to `name` and find out what it asks for.
+    fn post(&self, name: &str, request: &mut Request) -> Work {
+        let max = if name == "skills/file" {
+            MAX_FILE_BODY
+        } else {
+            MAX_BODY
+        };
+        match read_json(request, max) {
+            Ok(body) => self.work(name, true, body),
+            Err(reply) => reply.into(),
+        }
+    }
+
+    fn work(&self, name: &str, post: bool, body: Map<String, Value>) -> Work {
         if name == "onboarding" {
             return if !post {
-                self.api.onboarding()
+                Work::Onboarding
             } else {
-                Reply::error(405, "wrong method for /api/onboarding")
-            }
-            .into();
+                Reply::error(405, "wrong method for /api/onboarding").into()
+            };
         }
         if name == "secret/reveal" && post {
-            return Answer::Queued(Work::Reveal(body));
+            return Work::Reveal(body);
         }
         if name == "connection/connect" && post {
-            return Answer::Queued(Work::Connect(body));
+            return Work::Connect(body);
         }
         if name == "connection/attempt" && !post {
-            return self.api.attempt(&body).into();
+            return Work::Attempt(body);
         }
         let Some(route) = ROUTES.iter().find(|r| r.path == name && r.post == post) else {
             let other = ROUTES.iter().any(|r| r.path == name);
@@ -977,36 +1019,34 @@ impl Ui {
             Ok(parsed) => parsed,
             Err(e) => {
                 let cli = cli_line(spec, &[], Flags::default());
-                return self.api.failure(spec, &cli, e).into();
+                return self.failure(spec, &cli, e).into();
             }
         };
         if secret.is_some() {
             // The footer shows the CLI equivalent, which reads the value on stdin.
             params.push(("value-stdin".into(), Value::Bool(true)));
         }
-        let call = Call {
+        Work::Command(Call {
             route,
             params,
             flags,
             secret,
-        };
-        if !post && QUICK.contains(&name) {
-            return self.api.call(call, !self.queue.idle()).into();
-        }
-        Answer::Queued(Work::Command(call))
+        })
     }
-}
 
-impl Api {
-    fn run(&self, work: Work) -> Reply {
+    /// `beside`: the worker may be running another command meanwhile.
+    fn run(&self, work: Work, beside: bool) -> Reply {
         match work {
-            Work::Command(call) => self.call(call, false),
+            Work::Reply(reply) => reply,
+            Work::Onboarding => self.onboarding(),
+            Work::Attempt(body) => self.attempt(&body),
+            Work::Command(call) => self.call(call, beside),
             Work::Reveal(body) => self.reveal(body),
             Work::Connect(body) => self.connect(body),
+            Work::Unread(_) => Reply::error(400, "unreadable body"),
         }
     }
 
-    /// `beside`: the worker is running another command meanwhile.
     fn call(&self, call: Call, beside: bool) -> Reply {
         let spec = registry::find(call.route.command).expect("routes map to registered commands");
         let hint = call.route.cli_hint;
@@ -1786,18 +1826,18 @@ fn scrub_remote_url(raw: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Queue `route` from the connection on `port`; whether it was taken.
-    fn push(queue: &Queue, route: &str, post: bool, port: u16, load: &str) -> bool {
+    /// Queue `route` from the connection on `port`; what the loop answers now.
+    fn push(queue: &Queue, route: &str, post: bool, port: u16, load: &str) -> Option<Work> {
         let route = ROUTES
             .iter()
             .find(|r| r.path == route && r.post == post)
             .unwrap();
-        let call = Call {
+        let work = Work::Command(Call {
             route,
             params: Vec::new(),
             flags: Flags::default(),
             secret: None,
-        };
+        });
         let request = tiny_http::TestRequest::new()
             .with_remote_addr(([127, 0, 0, 1], port).into())
             .with_header(header(LOAD_HEADER, load))
@@ -1806,16 +1846,17 @@ mod tests {
             request,
             cookie: None,
         };
-        queue.push(Work::Command(call), asker).is_none()
+        queue.push(work, asker).map(|(work, _)| work)
     }
 
-    /// The next run: its route and how many requests it answers.
+    /// The next run: its route (or "reply") and how many requests it answers.
     fn run(queue: &Queue) -> (&'static str, usize) {
         let job = queue.next().unwrap();
-        let Work::Command(call) = &job.work else {
-            unreachable!()
+        let route = match &job.work {
+            Work::Command(call) => call.route.path,
+            _ => "reply",
         };
-        (call.route.path, job.askers.len())
+        (route, job.askers.len())
     }
 
     fn drain(queue: &Queue) -> Vec<(&'static str, usize)> {
@@ -1829,7 +1870,6 @@ mod tests {
     #[test]
     fn waiting_reads_share_a_run_but_never_across_a_change() {
         let queue = Queue::default();
-        assert!(queue.idle());
         push(&queue, "status", false, 1, "");
         push(&queue, "plan", false, 2, "");
         push(&queue, "status", false, 3, "");
@@ -1851,7 +1891,6 @@ mod tests {
                 ("plan", 2),
             ]
         );
-        assert!(!queue.idle(), "the last one still runs");
     }
 
     #[test]
@@ -1864,6 +1903,16 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_run_never_answers_a_connection_out_of_order() {
+        let queue = Queue::default();
+        push(&queue, "status", false, 1, "");
+        push(&queue, "plan", false, 2, "");
+        // Connection 2 gets its plan first, so this one runs after it.
+        push(&queue, "status", false, 2, "");
+        assert_eq!(drain(&queue), [("status", 1), ("plan", 1), ("status", 1)]);
+    }
+
+    #[test]
     fn a_page_that_moves_on_drops_only_the_reads_it_left() {
         let queue = Queue::default();
         push(&queue, "doctor", false, 1, "a/1");
@@ -1871,11 +1920,19 @@ mod tests {
         push(&queue, "status", false, 3, "b/1");
         push(&queue, "sync", true, 4, "a/1");
         push(&queue, "skills", false, 5, "");
+        // Behind another request of its connection: it cannot be answered now.
+        push(&queue, "effective", false, 5, "a/1");
         push(&queue, "plan", false, 6, "a/2");
         assert!(!queue.gone_past("a", 2));
         assert_eq!(
             drain(&queue),
-            [("status", 1), ("sync", 1), ("skills", 1), ("plan", 1)]
+            [
+                ("status", 1),
+                ("sync", 1),
+                ("skills", 1),
+                ("effective", 1),
+                ("plan", 1),
+            ]
         );
     }
 
@@ -1895,23 +1952,65 @@ mod tests {
     }
 
     #[test]
+    fn commands_run_in_the_order_they_came() {
+        let queue = Queue::default();
+        assert!(queue.idle());
+        // Connection 1 sends several at once: its later change keeps its place.
+        let sent = [
+            ("status", false, 1),
+            ("profile/set", true, 1),
+            ("status", false, 2),
+            ("profile/rm", true, 3),
+        ];
+        for (route, post, port) in sent {
+            assert!(push(&queue, route, post, port, "").is_none());
+        }
+        for (route, _, _) in sent {
+            assert_eq!(run(&queue).0, route);
+        }
+        assert!(!queue.idle(), "the last one still runs");
+    }
+
+    #[test]
+    fn a_quick_read_waits_only_for_its_own_connection() {
+        let queue = Queue::default();
+        assert!(push(&queue, "machines", false, 1, "").is_some(), "at once");
+        assert!(push(&queue, "status", false, 1, "").is_none());
+        assert!(push(&queue, "sync", true, 2, "").is_none());
+        assert!(push(&queue, "machines", false, 1, "").is_none());
+        assert!(push(&queue, "sync", true, 1, "").is_none());
+        assert!(push(&queue, "agents", false, 1, "").is_none());
+        assert!(push(&queue, "machines", false, 3, "").is_some(), "at once");
+        let mut runs = Vec::new();
+        for _ in 0..5 {
+            runs.push(run(&queue).0);
+        }
+        assert_eq!(runs, ["status", "machines", "sync", "sync", "agents"]);
+    }
+
+    #[test]
     fn past_the_limit_a_read_is_refused_and_a_change_waits() {
         let queue = Queue::default();
-        let limit = u16::try_from(MAX_WAITING).unwrap();
-        for port in 0..limit {
-            assert!(push(&queue, "status", false, port, ""));
+        for _ in 0..MAX_WAITING {
+            assert!(push(&queue, "status", false, 1, "").is_none());
         }
-        assert!(!push(&queue, "status", false, limit, ""));
-        for port in 0..limit {
-            assert!(push(&queue, "sync", true, port, ""));
+        let refused = push(&queue, "plan", false, 2, "").unwrap();
+        assert!(matches!(refused, Work::Reply(reply) if reply.status == 503));
+        // Behind its own connection the refusal waits for its turn too.
+        assert!(push(&queue, "plan", false, 1, "").is_none());
+        for _ in 0..MAX_WAITING {
+            assert!(push(&queue, "sync", true, 3, "").is_none());
         }
         std::thread::scope(|scope| {
-            let last = scope.spawn(|| push(&queue, "rollback", true, limit, ""));
-            assert_eq!(run(&queue), ("status", MAX_WAITING));
+            let last = scope.spawn(|| push(&queue, "rollback", true, 4, "").is_none());
             for _ in 0..MAX_WAITING {
-                assert_eq!(run(&queue), ("sync", 1));
+                assert_eq!(run(&queue).0, "status");
             }
-            assert_eq!(run(&queue), ("rollback", 1));
+            assert_eq!(run(&queue), ("reply", 1));
+            for _ in 0..MAX_WAITING {
+                assert_eq!(run(&queue).0, "sync");
+            }
+            assert_eq!(run(&queue).0, "rollback");
             assert!(last.join().unwrap());
         });
     }
@@ -1921,7 +2020,7 @@ mod tests {
         let queue = Queue::default();
         push(&queue, "status", false, 1, "");
         push(&queue, "sync", true, 2, "");
-        run(&queue);
+        let _running = queue.next().unwrap();
         queue.stop();
         assert!(queue.next().is_none());
     }
