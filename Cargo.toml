@@ -52,6 +52,10 @@ ureq = { version = "3.5", optional = true, default-features = false, features = 
 snow = { version = "0.9", optional = true }
 
 # The static Linux binary only: jemalloc instead of musl's slow allocator.
+# Already in the tree; here for `O_NONBLOCK`.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
 muster-alloc = { path = "crates/muster-alloc" }
 

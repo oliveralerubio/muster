@@ -1487,6 +1487,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "insta",
+ "libc",
  "muster-alloc",
  "predicates",
  "proptest",
