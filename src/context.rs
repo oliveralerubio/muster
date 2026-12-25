@@ -72,6 +72,9 @@ pub struct Context {
     /// the next apply needs no confirmation when everything it would ask
     /// about is exactly that code. Taken by the first `sync` apply.
     pub vouched: Option<crate::engine::ApprovalDigests>,
+    /// The cached answer the last apply left true, for `sync` to save.
+    #[cfg(feature = "native")]
+    pub(crate) repeated: Option<crate::engine::repeat::Repeated>,
     diagnostics: Vec<Diagnostic>,
     failed: bool,
 }
@@ -99,6 +102,8 @@ impl Context {
             recovery_signer: None,
             expect_signer: None,
             vouched: None,
+            #[cfg(feature = "native")]
+            repeated: None,
             sync_cloud_pull: false,
             read_only: false,
             expect_state: None,
@@ -282,6 +287,8 @@ mod tests {
             recovery_signer: None,
             expect_signer: None,
             vouched: None,
+            #[cfg(feature = "native")]
+            repeated: None,
             sync_cloud_pull: false,
             read_only: false,
             expect_state: None,

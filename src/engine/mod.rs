@@ -21,6 +21,8 @@ pub mod effective;
 pub mod layer;
 pub(crate) mod ownership;
 mod pinned;
+#[cfg(feature = "native")]
+pub(crate) mod repeat;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
 
@@ -144,6 +146,8 @@ pub struct Plan {
     declared_sources: Vec<PathBuf>,
     /// When a global plan of every agent started.
     started: Option<stat_cache::Started>,
+    #[cfg(feature = "native")]
+    manifest: Manifest,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
     /// Diagnostic index on `ctx` when `plan()` finished.
@@ -307,7 +311,7 @@ pub fn try_converged_fast_path(
 pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let diag_start = ctx.diagnostics().len();
     let started = (options.target == Target::Global && options.agent.is_none())
-        .then(stat_cache::Started::now);
+        .then(|| stat_cache::Started::now(ctx));
     let manifest = Manifest::load(&ctx.config_dir)?;
     let layers = match &options.target {
         Target::Global => layer::global_layers(
@@ -1108,6 +1112,8 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         cacheable_inputs,
         declared_sources,
         started,
+        #[cfg(feature = "native")]
+        manifest,
         diag_start,
         diag_end,
     })
@@ -2067,6 +2073,10 @@ pub(crate) fn share_generation_files(ctx: &Context) {
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
 pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
+    #[cfg(feature = "native")]
+    {
+        ctx.repeated = None;
+    }
     if ctx.dry_run {
         let out = plan.to_json(true, false, plan.base_generation());
         plan.maybe_save_stat_cache(ctx, &out, false);
@@ -2292,7 +2302,22 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
     }
     ctx.progress(&format!("Applied generation {generation}"));
-    Ok(plan.to_json(false, true, Some(generation)))
+    let out = plan.to_json(false, true, Some(generation));
+    #[cfg(feature = "native")]
+    if failed.is_empty() {
+        ctx.repeated = plan.repeated(ctx, generation);
+    }
+    Ok(out)
+}
+
+/// Saves the answer the last [`apply`] left true (see [`repeat`]).
+#[cfg(feature = "native")]
+pub(crate) fn save_repeated(ctx: &mut Context) {
+    let repeated = ctx.repeated.take();
+    interrupt_sync("before-cache-save");
+    if let Some(repeated) = repeated.filter(|_| !ctx.failed()) {
+        repeated.save(ctx);
+    }
 }
 
 /// Record `path`'s current contents when Muster manages it.

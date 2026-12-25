@@ -19,8 +19,11 @@
 //!   them changed or went away after the plan started.
 //! - Uses a Git-style racy-clean guard: 50ms separation on nanosecond
 //!   filesystems and 1-second separation on coarse-second filesystems.
+//! - Files that recent and known all the same (written by the sync that kept the
+//!   cache, see [`super::repeat`], or changed right before the plan) are
+//!   checked by digest.
 //! - Contains zero secret values (only redacted JSON plan output, diagnostics,
-//!   and path stat tuples).
+//!   path stat tuples and digests).
 
 #[cfg(not(feature = "native"))]
 use std::path::PathBuf;
@@ -50,7 +53,7 @@ pub(crate) struct Started;
 
 #[cfg(not(feature = "native"))]
 impl Started {
-    pub(crate) fn now() -> Self {
+    pub(crate) fn now(_ctx: &Context) -> Self {
         Self
     }
 }
@@ -72,11 +75,13 @@ pub(crate) fn save(
 
 #[cfg(feature = "native")]
 mod native {
+    use std::collections::HashMap;
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::Value;
+    use sha2::{Digest, Sha256};
 
     use crate::context::Context;
     use crate::errors::MusterError;
@@ -86,8 +91,9 @@ mod native {
     use crate::engine::{store, Roots};
 
     /// Format version. `02` added the Muster binary to the watched paths and
-    /// `03` the inputs from `PATH`, so older caches are dropped once.
-    const MAGIC: &[u8; 8] = b"MSTRSC03";
+    /// `03` the inputs from `PATH`, `04` the digests, so older caches are
+    /// dropped once.
+    const MAGIC: &[u8; 8] = b"MSTRSC04";
     const CACHE_FILE: &str = "converged-cache.bin";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,19 +148,61 @@ mod native {
     pub(crate) struct Started {
         ms: i64,
         environment: String,
+        /// Files changed around or after that moment whose contents are known.
+        known: HashMap<PathBuf, (FileStamp, Sha)>,
+        /// What the config repo's folder holds.
+        names: Sha,
     }
 
     impl Started {
-        pub(crate) fn now() -> Self {
-            Self {
+        pub(crate) fn now(ctx: &Context) -> Self {
+            let mut started = Self {
                 ms: now_unix_ms(),
                 environment: environment(),
+                known: HashMap::new(),
+                names: digest(&ctx.config_dir),
+            };
+            // A pull right before this plan leaves sources this recent.
+            for path in source_paths(ctx).unwrap_or_default() {
+                if started.unchanged(&path).is_none() {
+                    if let Some(stamp) = FileStamp::read(&path) {
+                        let sha256 = digest(&path);
+                        started.known.insert(path, (stamp, sha256));
+                    }
+                }
             }
+            started
+        }
+
+        /// Muster just wrote `text` to `path`: whether that is what it holds.
+        pub(crate) fn wrote(&mut self, path: &Path, text: &str) -> bool {
+            let sha256 = Sha256::digest(text).into();
+            match FileStamp::read(path) {
+                Some(stamp) if !stamp.is_symlink() && digest(path) == sha256 => {
+                    self.known.insert(path.to_path_buf(), (stamp, sha256));
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// Muster replaced a file in `config_dir`: whether that added or
+        /// removed nothing else.
+        pub(crate) fn kept_names(&mut self, config_dir: &Path) -> bool {
+            let stamp = FileStamp::read(config_dir);
+            let same = digest(config_dir) == self.names;
+            let known = stamp.map(|stamp| (stamp, self.names));
+            self.known
+                .extend(known.map(|known| (config_dir.to_path_buf(), known)));
+            same
         }
 
         /// Current stamp of `path`, unless it changed since then. The ctime
         /// tells: no program can set it back.
         fn unchanged(&self, path: &Path) -> Option<FileStamp> {
+            if let Some((stamp, _)) = self.known.get(path) {
+                return Some(stamp.clone());
+            }
             #[cfg(unix)]
             if let Ok(meta) = std::fs::symlink_metadata(path) {
                 use std::os::unix::fs::MetadataExt;
@@ -165,6 +213,27 @@ mod native {
                 }
             }
             FileStamp::read(path)
+        }
+    }
+
+    type Sha = [u8; 32];
+
+    /// SHA-256 of a file's bytes or of a folder's entry names; all zeros when
+    /// it is neither or cannot be read.
+    fn digest(path: &Path) -> Sha {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            let mut names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+            names.sort();
+            let mut hasher = Sha256::new();
+            for name in names {
+                hasher.update(name.as_encoded_bytes());
+                hasher.update([0]);
+            }
+            return hasher.finalize().into();
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Sha256::digest(bytes).into(),
+            Err(_) => Sha::default(),
         }
     }
 
@@ -258,6 +327,13 @@ mod native {
             self.take(len)
         }
 
+        fn digests(&mut self) -> Option<HashMap<&'a Path, &'a [u8]>> {
+            let count = self.u32()?;
+            (0..count)
+                .map(|_| Some((Path::new(self.str()?), self.take(32)?)))
+                .collect()
+        }
+
         fn str(&mut self) -> Option<&'a str> {
             std::str::from_utf8(self.bytes()?).ok()
         }
@@ -319,6 +395,22 @@ mod native {
     }
 
     pub(crate) fn try_load(ctx: &Context, dry_run: bool) -> Option<FastHit> {
+        let latest_gen = store::numbers(&ctx.state_dir).ok()?.last().copied()?;
+        load(ctx, dry_run, latest_gen, None)
+    }
+
+    /// The answer stored for generation `base`, whatever changed since, for a
+    /// plan that `started` with the same agents and `PATH`.
+    pub(crate) fn last_answer(ctx: &Context, base: u64, started: &Started) -> Option<FastHit> {
+        load(ctx, false, base, Some(started))
+    }
+
+    fn load(
+        ctx: &Context,
+        dry_run: bool,
+        latest_gen: u64,
+        unchecked: Option<&Started>,
+    ) -> Option<FastHit> {
         let raw = std::fs::read(cache_path(&ctx.state_dir)).ok()?;
         let mut r = Reader::new(&raw);
         if r.take(8)? != MAGIC {
@@ -332,7 +424,6 @@ mod native {
         let xdg_str = r.str()?;
         let environment_str = r.str()?;
 
-        let latest_gen = store::numbers(&ctx.state_dir).ok()?.last().copied()?;
         if latest_gen != generation {
             return None;
         }
@@ -344,7 +435,7 @@ mod native {
         if ctx.config_dir.to_str()? != cfg_str
             || roots.home.to_str()? != home_str
             || roots.xdg_config.to_str()? != xdg_str
-            || environment() != environment_str
+            || unchecked.map_or_else(environment, |s| s.environment.clone()) != environment_str
         {
             return None;
         }
@@ -352,7 +443,12 @@ mod native {
         let plan_bytes = r.bytes()?;
         let plan_diags_bytes = r.bytes()?;
         let apply_diags_bytes = r.bytes()?;
-        let count = r.u32()? as usize;
+        let digests = r.digests()?;
+        let count = if unchecked.is_some() {
+            0
+        } else {
+            r.u32()? as usize
+        };
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let path = PathBuf::from(r.str()?);
@@ -387,6 +483,9 @@ mod native {
             };
             if cur != entry.stamp {
                 return false;
+            }
+            if let Some(sha256) = digests.get(entry.path.as_path()) {
+                return digest(&entry.path)[..] == **sha256;
             }
             if cur.exists {
                 if cur.mtime_nsec == 0 {
@@ -442,6 +541,42 @@ mod native {
         })
     }
 
+    /// What a global plan reads at fixed places; `None` when that cannot be
+    /// told (see [`collect_tree_paths`]).
+    fn source_paths(ctx: &Context) -> Option<Vec<PathBuf>> {
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(256);
+        paths.push(ctx.config_dir.clone());
+        paths.push(ctx.config_dir.join(crate::manifest::FILE_NAME));
+        paths.push(ctx.config_dir.join(crate::skills::lock::FILE_NAME));
+        paths.push(ctx.config_dir.join("AGENTS.md"));
+        paths.push(ctx.config_dir.join("muster.lock"));
+        paths.push(ctx.config_dir.join("fleet.state.json"));
+        for adapter in crate::adapters::ADAPTERS {
+            paths.push(ctx.config_dir.join(format!("AGENTS.{}.md", adapter.id)));
+        }
+        paths.push(ctx.state_dir.join("machine"));
+        paths.push(ctx.state_dir.join("codex-hook-trust.json"));
+        paths.push(ctx.state_dir.join("adapter-definitions.json"));
+        paths.push(ctx.state_dir.join("adapter-definitions-status.json"));
+        paths.push(ctx.state_dir.join(store::PREAPPROVED));
+        paths.push(ctx.state_dir.join(store::PREAPPROVED_CARRIED));
+        for sub in [
+            "skills",
+            "skill-overlays",
+            "subagents",
+            "files",
+            "vault",
+            "layers",
+        ] {
+            if !collect_tree_paths(&ctx.config_dir.join(sub), &mut paths) {
+                return None;
+            }
+        }
+        // A new Muster binary may render the same inputs differently.
+        paths.extend(std::env::current_exe());
+        Some(paths)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save(
         ctx: &Context,
@@ -469,42 +604,10 @@ mod native {
             return Ok(());
         };
 
-        let mut paths: Vec<PathBuf> = Vec::with_capacity(target_paths.len() + 256);
-        paths.push(ctx.config_dir.clone());
-        paths.push(ctx.config_dir.join(crate::manifest::FILE_NAME));
-        paths.push(ctx.config_dir.join(crate::skills::lock::FILE_NAME));
-        paths.push(ctx.config_dir.join("AGENTS.md"));
-        paths.push(ctx.config_dir.join("muster.lock"));
-        paths.push(ctx.config_dir.join("fleet.state.json"));
-        for adapter in crate::adapters::ADAPTERS {
-            paths.push(ctx.config_dir.join(format!("AGENTS.{}.md", adapter.id)));
-        }
-        paths.push(ctx.state_dir.join("machine"));
-        paths.push(ctx.state_dir.join("codex-hook-trust.json"));
-        paths.push(ctx.state_dir.join("adapter-definitions.json"));
-        paths.push(ctx.state_dir.join("adapter-definitions-status.json"));
-        paths.push(ctx.state_dir.join(store::PREAPPROVED));
-        paths.push(ctx.state_dir.join(store::PREAPPROVED_CARRIED));
-        paths.push(
-            ctx.state_dir
-                .join("generations")
-                .join(generation.to_string())
-                .join("generation.json"),
-        );
-        for sub in [
-            "skills",
-            "skill-overlays",
-            "subagents",
-            "files",
-            "vault",
-            "layers",
-        ] {
-            if !collect_tree_paths(&ctx.config_dir.join(sub), &mut paths) {
-                return Ok(());
-            }
-        }
-        // A new Muster binary may render the same inputs differently.
-        paths.push(PathBuf::from(&exe));
+        let Some(mut paths) = source_paths(ctx) else {
+            return Ok(());
+        };
+        paths.push(store::metadata_path(&ctx.state_dir, generation));
         for path in extra_watched {
             if ctx.config_dir.starts_with(path) {
                 paths.push(path.clone());
@@ -597,6 +700,14 @@ mod native {
         put_bytes(&mut buf, &plan_bytes);
         put_bytes(&mut buf, &plan_diags_bytes);
         put_bytes(&mut buf, &apply_diags_bytes);
+        put_u32(&mut buf, started.known.len() as u32);
+        for (path, (_, sha256)) in &started.known {
+            let Some(path) = path.to_str() else {
+                return Ok(());
+            };
+            put_bytes(&mut buf, path.as_bytes());
+            buf.extend_from_slice(sha256);
+        }
 
         let mut valid_count = 0u32;
         for (p, st) in paths.iter().zip(stamps.iter()) {
@@ -678,7 +789,7 @@ mod native {
         if r.bytes().is_none() || r.bytes().is_none() {
             return false;
         }
-        let Some(count) = r.u32() else {
+        let (Some(digests), Some(count)) = (r.digests(), r.u32()) else {
             return false;
         };
         #[derive(serde::Deserialize)]
@@ -734,6 +845,13 @@ mod native {
             if cur != expected {
                 return false;
             }
+            if let Some(sha256) = digests.get(Path::new(path_str)) {
+                if digest(Path::new(path_str))[..] != **sha256 {
+                    return false;
+                }
+                checked += 1;
+                continue;
+            }
             if cur.exists {
                 if cur.mtime_nsec == 0 {
                     if cur.mtime_sec >= cache_written_ms / 1000 {
@@ -753,7 +871,7 @@ mod native {
 }
 
 #[cfg(feature = "native")]
-pub(crate) use native::{is_skills_clean, save, try_load, Started};
+pub(crate) use native::{is_skills_clean, last_answer, save, try_load, Started};
 
 #[cfg(not(feature = "native"))]
 pub(crate) fn is_skills_clean(_ctx: &crate::context::Context) -> bool {
