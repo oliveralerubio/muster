@@ -1226,9 +1226,8 @@ fn left_behind(
                     .map(|key| key[..key.len() - 1].to_vec()),
             );
     }
-    let version = adapters::definitions::installed_version(adapter)
-        .map(adapters::definitions::format_version)
-        .unwrap_or_else(|| "as installed".into());
+    // Asked for on the first key to report: reading it launches the agent.
+    let mut installed: Option<String> = None;
     let mut diagnostics = Vec::new();
     for (old, (format, parents, new)) in candidates {
         let Some(text) = read_optional(&old)? else {
@@ -1240,6 +1239,11 @@ fn left_behind(
             if keys.is_empty() {
                 continue;
             }
+            let version = installed.get_or_insert_with(|| {
+                adapters::definitions::installed_version(adapter)
+                    .map(adapters::definitions::format_version)
+                    .unwrap_or_else(|| "as installed".into())
+            });
             let instead = new
                 .as_ref()
                 .map(|new| format!(" (it reads {})", new.display()))
