@@ -1946,7 +1946,7 @@ fn a_git_that_dies_while_reading_the_history_never_shortens_it() {
     let trust = state_dir(&env).join("trust.json");
     let log = env.path().join("git.log");
     let run = |then: &str, more: &str| {
-        let script = format!("if [ \"$3 $4\" = 'cat-file --batch' ]; then\n{then}\nfi{more}");
+        let script = format!("if [ \"$3\" = cat-file ]; then\n{then}\nfi{more}");
         wrap_git(&env, &script);
         std::fs::write(&trust, &pins[1]).unwrap();
         std::fs::write(&log, "").unwrap();
@@ -1962,8 +1962,8 @@ fn a_git_that_dies_while_reading_the_history_never_shortens_it() {
         "\"$real\" \"$@\"; exit 1",
         "\"$real\" \"$@\" | head -c 1500; exit 0",
         "\"$real\" \"$@\"; echo more; exit 0",
-        "cat > /dev/null; echo '0123 blob 5000'; echo cut; exit 0",
-        "cat > /dev/null; echo '0123 blob nonsense'; exit 0",
+        "read -r _ c; cat > /dev/null; echo \"0123 blob 5000 $c\"; echo cut; exit 0",
+        "read -r _ c; cat > /dev/null; echo \"0123 blob nonsense $c\"; exit 0",
         "kill -9 $$",
     ] {
         run(then, "");
@@ -1982,6 +1982,26 @@ fn a_git_that_dies_while_reading_the_history_never_shortens_it() {
         );
         assert_eq!(std::fs::read(&trust).unwrap(), pins[1], "{then}");
     }
+}
+
+/// A system with no thread to give (here none has room for its stack) reads
+/// the history file by file instead of crashing.
+#[test]
+fn a_history_is_read_without_a_thread_to_spare() {
+    let (env, pins) = long_history(4);
+    let trust = state_dir(&env).join("trust.json");
+    wrap_git(&env, "");
+    std::fs::write(&trust, &pins[1]).unwrap();
+    let out = env
+        .run(&["secret", "get", "native://team/s0"])
+        .env("RUST_MIN_STACK", (1_u64 << 60).to_string())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(&std::fs::read(&trust).unwrap(), pins.last().unwrap());
+    let log = std::fs::read_to_string(env.path().join("git.log")).unwrap();
+    assert!(log.contains(" show "), "{log}");
 }
 
 /// The state of epoch 4 is damaged or altered inside git's object store: a

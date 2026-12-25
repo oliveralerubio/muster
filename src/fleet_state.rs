@@ -4732,40 +4732,6 @@ mod tests {
         head: FleetState,
         manifest: Manifest,
         pins: Vec<TrustAnchor>,
-        steps: Vec<Step>,
-    }
-
-    impl RandomFleet {
-        /// Every signed state with the governance it signed, wherever in the
-        /// history each of the two files is: all that could ever be proved.
-        fn provable(&self, min: u64) -> History {
-            let mut states: BTreeMap<String, FleetState> = BTreeMap::new();
-            let mut manifests = BTreeMap::new();
-            for step in &self.steps {
-                let state = step.state.as_ref().map(|t| serde_json::from_str(t));
-                if let Some(Ok(state)) = state {
-                    let state: FleetState = state;
-                    let seen = states.entry(state.payload_hash().unwrap());
-                    let cosignatures = state.cosignatures.clone();
-                    seen.or_insert(state).cosignatures.extend(cosignatures);
-                }
-                let manifest = step.manifest.as_ref().map(|t| Manifest::parse(t, ""));
-                if let Some(Ok(manifest)) = manifest {
-                    manifests.insert(governance_digest(&manifest).unwrap(), manifest);
-                }
-            }
-            let head = (self.head.clone(), self.manifest.clone());
-            let mut history = History::from([(self.head.payload.epoch, head)]);
-            let mut want = self.head.payload.prev.clone();
-            while let Some(state) = want.and_then(|hash| states.remove(&hash)) {
-                want = state.payload.prev.clone();
-                let manifest = manifests.get(&state.payload.governance);
-                if let (Some(manifest), true) = (manifest, state.payload.epoch >= min) {
-                    history.insert(state.payload.epoch, (state, manifest.clone()));
-                }
-            }
-            history
-        }
     }
 
     /// A fleet of two admins (one or two approvals required) whose history
@@ -4916,7 +4882,6 @@ mod tests {
             head: head.unwrap(),
             manifest,
             pins,
-            steps,
         }
     }
 
@@ -4941,7 +4906,7 @@ mod tests {
             .iter()
             .zip(commits)
             .map(|(file, commit)| match file {
-                Some(f) => format!("0123 blob {}\n{f}\n", f.len()).into_bytes(),
+                Some(f) => format!("0123 blob {} {commit}\n{f}\n", f.len()).into_bytes(),
                 None => format!("{commit}:{path} missing\n").into_bytes(),
             })
             .collect();
@@ -4951,7 +4916,7 @@ mod tests {
             2 => replies[a] = replies[b].clone(),
             3 => drop(replies.remove(a)),
             4 => replies[a] = format!("{}:{path} missing\n", commits[a]).into_bytes(),
-            5 => replies[a] = b"0123 blob 2\n{}\n".to_vec(),
+            5 => replies[a] = format!("0123 blob 2 {}\n{{}}\n", commits[a]).into_bytes(),
             _ => {}
         }
         let mut bytes = replies.concat();
@@ -4962,15 +4927,12 @@ mod tests {
             8 => bytes = b"nonsense".to_vec(),
             _ => {}
         }
-        let requests: Vec<String> = commits.iter().map(|c| format!("{c}:{path}")).collect();
-        crate::git::read_batch(&mut &bytes[..], &requests, visit)
+        crate::git::read_batch(&mut &bytes[..], commits, path, visit)
     }
 
     /// Over random histories, and with git answering the batch right or wrong
     /// in any way, what the quick walk accepts is what the full one accepts,
-    /// with the same pin to save. Only a git that answers one request with
-    /// the file of another can prove more: a state whose own `muster.toml`
-    /// was committed elsewhere in the history.
+    /// with the same pin to save.
     #[test]
     fn the_quick_walk_accepts_only_what_the_full_one_does() {
         let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
@@ -4987,8 +4949,6 @@ mod tests {
             for pin in &fleet.pins[..fleet.pins.len() - 2] {
                 let full = |min| history_chain(dir, min, head, manifest);
                 let full = verify_chain_in(full, dir, pin, head, manifest);
-                let provable = |min| Ok(fleet.provable(min));
-                let provable = verify_chain_in(provable, dir, pin, head, manifest);
                 for fault in [0, 1 + dice.roll(8), 1 + dice.roll(8)] {
                     let seed = 1 + dice.roll(1 << 30) as u64;
                     let read =
@@ -5000,18 +4960,12 @@ mod tests {
                             broken_batch(&answers, asked, visit, fault, Dice(seed))
                         };
                     let quick = accepted_chain(dir, pin, head, manifest, &read);
-                    let accepted = |chain: &Result<Chain, MusterError>| {
-                        let chain = chain.as_ref().ok()?;
-                        (chain.outcome == Transition::Accepted).then(|| chain.prior.hash.clone())
-                    };
-                    if let Some(quick) = &quick {
-                        let swapped = (1..=3).contains(&fault);
-                        let limit = if swapped { &provable } else { &full };
-                        let what = format!("case {case}, pin {}, fault {fault}", pin.epoch);
-                        assert_eq!(Some(&quick.prior.hash), accepted(limit).as_ref(), "{what}");
-                    }
                     let kind = match (&quick, &full) {
-                        (Some(_), _) => 0,
+                        (Some(quick), Ok(full)) if full.outcome == Transition::Accepted => {
+                            assert_eq!(quick.prior.hash, full.prior.hash);
+                            0
+                        }
+                        (Some(_), _) => panic!("case {case}, pin {}, fault {fault}", pin.epoch),
                         (None, Ok(full)) if full.outcome == Transition::Accepted => 1,
                         (None, Ok(_)) => 2,
                         (None, Err(_)) => 3,
