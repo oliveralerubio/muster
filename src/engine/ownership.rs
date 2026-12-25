@@ -185,7 +185,8 @@ pub fn same_config(format: FileFormat, a: &str, b: &str) -> bool {
 /// The change from `before` to `after` made in `now`, a later version of the
 /// same file: `stale` keys go, and every key in `owned` is as `after` has it.
 /// The rest of `now` stays. `None` when that does not describe the whole
-/// change, or it has no place in `now`.
+/// change, or it has no place in `now`, or `now` differs in a table that a plan
+/// may replace whole: only MCP servers are surely written one by one.
 pub fn rebase(
     format: FileFormat,
     before: &str,
@@ -208,21 +209,35 @@ pub fn rebase(
     if settings(format, &change(before)?)? != planned {
         return None;
     }
+    const ONE_BY_ONE: [&str; 3] = ["mcpServers", "mcp", "mcp_servers"];
+    let (was, is) = (parse(format, before)?, parse(format, now)?);
+    let wanted = after.map_or(Some(Value::Null), |text| parse(format, text))?;
+    let empty = wanted.as_object().into_iter().flatten();
+    let empty = empty.filter(|(_, value)| value.as_object().is_some_and(|t| t.is_empty()));
+    let inside = owned.iter().filter(|key| key.len() > 1).map(|key| &key[0]);
+    let mut tables = inside.chain(empty.map(|(name, _)| name));
+    if tables.any(|t| !ONE_BY_ONE.contains(&t.as_str()) && was.get(t) != is.get(t)) {
+        return None;
+    }
     change(now)
 }
 
 /// What `text` says, without the empty tables at its top level: a table whose
 /// last entry was removed says nothing.
 fn settings(format: FileFormat, text: &str) -> Option<Value> {
-    let mut value = match format {
-        FileFormat::Json => serde_json::from_str::<Value>(text).ok()?,
-        FileFormat::Toml => serde_json::to_value(text.parse::<toml::Table>().ok()?).ok()?,
-        FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => return None,
-    };
+    let mut value = parse(format, text)?;
     value
         .as_object_mut()?
         .retain(|_, value| value.as_object().is_none_or(|table| !table.is_empty()));
     Some(value)
+}
+
+fn parse(format: FileFormat, text: &str) -> Option<Value> {
+    match format {
+        FileFormat::Json => serde_json::from_str(text).ok(),
+        FileFormat::Toml => serde_json::to_value(text.parse::<toml::Table>().ok()?).ok(),
+        FileFormat::Yaml | FileFormat::Markdown | FileFormat::Text => None,
+    }
 }
 
 /// `to` with the entries at `keys` exactly as `from` has them. `None` when a
@@ -467,18 +482,18 @@ mod tests {
     /// each of them and to its own settings meanwhile.
     #[test]
     fn rebase_takes_every_owned_key_from_the_plan_and_the_rest_from_the_agent() {
-        let owned = keys(&[&["model"], &["servers", "one"], &["servers", "two"]]);
-        let stale = keys(&[&["servers", "old"]]);
+        let owned = keys(&[&["model"], &["mcp", "one"], &["mcp", "two"]]);
+        let stale = keys(&[&["mcp", "old"]]);
         let render = |format, value: &Value| match format {
             FileFormat::Toml => toml::to_string(value).unwrap(),
             _ => value.to_string(),
         };
         let entry = |command: &str| serde_json::json!({ "command": command });
         let before = serde_json::json!({
-            "model": "m", "count": 1, "servers": {"one": entry("one"), "old": entry("old")},
+            "model": "m", "count": 1, "mcp": {"one": entry("one"), "old": entry("old")},
         });
         let after = serde_json::json!({
-            "model": "m", "count": 1, "servers": {"one": entry("one"), "two": entry("two")},
+            "model": "m", "count": 1, "mcp": {"one": entry("one"), "two": entry("two")},
         });
         let states = [
             None,
@@ -490,11 +505,11 @@ mod tests {
                 for two in &states {
                     for old in &states {
                         let mut now = serde_json::json!({
-                            "model": "agent", "count": 2, "new": [1, 2], "servers": {"mine": entry("mine")},
+                            "model": "agent", "count": 2, "new": [1, 2], "mcp": {"mine": entry("mine")},
                         });
                         for (name, state) in [("one", one), ("two", two), ("old", old)] {
                             if let Some(state) = state {
-                                now["servers"][name] = state.clone();
+                                now["mcp"][name] = state.clone();
                             }
                         }
                         let text = rebase(
@@ -508,7 +523,7 @@ mod tests {
                         .unwrap();
                         let expected = serde_json::json!({
                             "model": "m", "count": 2, "new": [1, 2],
-                            "servers": {"one": entry("one"), "two": entry("two"), "mine": entry("mine")},
+                            "mcp": {"one": entry("one"), "two": entry("two"), "mine": entry("mine")},
                         });
                         assert_eq!(settings(format, &text).unwrap(), expected, "{now}");
                     }
@@ -519,16 +534,19 @@ mod tests {
 
     #[test]
     fn rebase_gives_up_unless_the_keys_are_the_whole_change() {
-        let owned = keys(&[&["s", "a"]]);
+        let owned = keys(&[&["mcp", "a"]]);
         let rebase =
             |before, after, now| rebase(FileFormat::Json, before, Some(after), now, &[], &owned);
-        let (before, after) = (r#"{"s": {}, "k": 1}"#, r#"{"s": {"a": 1}, "k": 1}"#);
+        let (before, after) = (r#"{"mcp": {}, "k": 1}"#, r#"{"mcp": {"a": 1}, "k": 1}"#);
         assert!(rebase(before, after, r#"{"k": 2}"#).is_some());
         // The plan also changed a key nobody listed, or lacks a listed one.
-        assert_eq!(rebase(before, r#"{"s": {"a": 1}}"#, r#"{"k": 2}"#), None);
-        assert_eq!(rebase(before, r#"{"s": {}, "k": 1}"#, r#"{"k": 2}"#), None);
+        assert_eq!(rebase(before, r#"{"mcp": {"a": 1}}"#, r#"{"k": 2}"#), None);
+        assert_eq!(
+            rebase(before, r#"{"mcp": {}, "k": 1}"#, r#"{"k": 2}"#),
+            None
+        );
         // No place for it, or nothing to read.
-        assert_eq!(rebase(before, after, r#"{"s": 5}"#), None);
+        assert_eq!(rebase(before, after, r#"{"mcp": 5}"#), None);
         assert_eq!(rebase(before, after, ""), None);
     }
 
@@ -537,31 +555,48 @@ mod tests {
         for (format, before, now, kept) in [
             (
                 FileFormat::Json,
-                r#"{"s": {"a": 1}}"#,
-                r#"{"s": {"a": 1, "mine": 2}}"#,
+                r#"{"mcp": {"a": 1}}"#,
+                r#"{"mcp": {"a": 1, "mine": 2}}"#,
                 "mine",
             ),
             (
                 FileFormat::Toml,
-                "[s.a]\nx = 1\n",
-                "[s.a]\nx = 1\n# note\n[s.mine]\nx = 2\n",
-                "# note\n[s.mine]",
+                "[mcp.a]\nx = 1\n",
+                "[mcp.a]\nx = 1\n# note\n[mcp.mine]\nx = 2\n",
+                "# note\n[mcp.mine]",
             ),
         ] {
-            let stale = keys(&[&["s", "a"]]);
+            let stale = keys(&[&["mcp", "a"]]);
             for after in [
                 None,
                 Some(if format == FileFormat::Json {
-                    r#"{"s": {}}"#
+                    r#"{"mcp": {}}"#
                 } else {
                     ""
                 }),
             ] {
                 let text = rebase(format, before, after, now, &stale, &[]).unwrap();
                 assert!(text.contains(kept), "{text}");
-                assert!(!text.contains("\"a\"") && !text.contains("s.a"), "{text}");
+                assert!(!text.contains("\"a\"") && !text.contains("mcp.a"), "{text}");
             }
         }
+    }
+
+    /// `tui = {}` and `tui = { theme = "dark" }` are replaced whole by a plan.
+    #[test]
+    fn rebase_gives_up_when_the_agent_changed_a_table_muster_may_replace() {
+        let before = "count = 1\n[tui]\ntheme = \"dark\"\n[empty]\n[projects.a]\nx = 1\n";
+        let after = format!("model = \"m\"\n{before}");
+        let owned = keys(&[&["model"], &["tui", "theme"]]);
+        let rebase = |from: &str, to: &str| {
+            let now = before.replace(from, to);
+            assert_ne!(now, before);
+            rebase(FileFormat::Toml, before, Some(&after), &now, &[], &owned)
+        };
+        assert_eq!(rebase("[empty]", "extra = 1\n[empty]"), None);
+        assert_eq!(rebase("[empty]", "[empty]\nextra = 1"), None);
+        assert!(rebase("x = 1", "x = 2").unwrap().contains("x = 2"));
+        assert!(rebase("count = 1", "count = 2").unwrap().contains("model"));
     }
 
     #[test]
