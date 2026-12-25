@@ -2,8 +2,11 @@
 //!
 //! - `generation.json`: metadata, ownership records per managed file, the
 //!   hooks/MCP servers approved per target, and the backups list.
-//! - `files/<i>`: exact bytes of every managed file after generation `n`.
 //! - `backup/<i>`: bytes a file had right before generation `n` overwrote it.
+//!
+//! The exact bytes of every managed file after a generation live once in
+//! `<state>/generation-blobs/<sha256>`. Generations written by Muster 0.2.16 or
+//! older hold their own copies in `files/<i>` until `migrate` moves them.
 //!
 //! Everything is 0600 in 0700 directories: snapshots may hold resolved
 //! secrets. A generation is written under `<n>.partial-<pid>` and renamed to
@@ -20,6 +23,8 @@ use super::Roots;
 use crate::adapters::FileFormat;
 use crate::errors::MusterError;
 
+#[cfg(feature = "native")]
+pub(super) mod migrate;
 pub(super) mod recovery;
 
 const DIR: &str = "generations";

@@ -137,6 +137,10 @@ fn run(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
         crate::platform::fs::rename(pending, ctx.state_dir.join("sync-status.json"))
             .map_err(sync_io)?;
     }
+    #[cfg(feature = "native")]
+    if result.is_ok() {
+        engine::migrate_generations(ctx);
+    }
     // Text mode summarizes; sync-status.json above still records the full JSON
     // result (including `applied`), so the panel and `status` stay accurate.
     result.map(|r| {
