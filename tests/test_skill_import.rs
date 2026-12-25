@@ -428,6 +428,33 @@ fn import_all_imports_every_valid_skill_and_skips_the_rest() {
     assert!(!env.config_dir().join("skills/bad").exists());
 }
 
+/// Only the names of the managed skills matter here, so a file in one of them
+/// that is not text does not stop the import.
+#[test]
+fn import_all_does_not_read_the_skills_it_already_manages() {
+    let env = MusterEnv::new();
+    seed_manifest(&env.config_dir(), &["claude"]);
+    let skill = |name: &str| format!("---\nname: {name}\ndescription: d\n---\n# {name}\n");
+    let managed = env.config_dir().join("skills/managed");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::write(managed.join("SKILL.md"), skill("managed")).unwrap();
+    std::fs::write(managed.join("image.bin"), b"\xff\xfe").unwrap();
+    for name in ["managed", "fresh"] {
+        let dir = user_skills_dir(&env, "claude").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), skill(name) + "mine\n").unwrap();
+    }
+    let (_, res) = env.run_json(&["--format", "json", "--yes", "skill", "import", "--all"]);
+    assert!(res.ok(), "{:?}", res.result());
+    let read = |path: &str| std::fs::read(env.config_dir().join("skills").join(path)).unwrap();
+    assert_eq!(
+        read("fresh/SKILL.md"),
+        (skill("fresh") + "mine\n").as_bytes()
+    );
+    assert_eq!(read("managed/SKILL.md"), skill("managed").as_bytes());
+    assert_eq!(read("managed/image.bin"), b"\xff\xfe");
+}
+
 #[test]
 fn unreadable_agents_skill_lock_is_a_warning_and_means_no_provenance() {
     let env = MusterEnv::new();
@@ -476,4 +503,98 @@ fn skill_auto_update_command_toggles_the_manifest_and_validates_input() {
     env.run(&["--yes", "skill", "auto-update", "maybe"])
         .assert()
         .failure();
+}
+
+/// `n` git repositories in `dir`, one skill each, installed on `env` as
+/// `npx skills` leaves them.
+fn install_from_repositories(env: &MusterEnv, dir: &Path, n: usize) -> Vec<String> {
+    let git = |repo: &Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    };
+    let mut entries = serde_json::Map::new();
+    let names: Vec<String> = (0..n).map(|i| format!("skill-{i}")).collect();
+    for name in &names {
+        let text = format!("---\nname: {name}\ndescription: Test\n---\nBody of {name}.\n");
+        let repo = dir.join(name);
+        for skill in [
+            repo.join("skills").join(name),
+            user_skills_dir(env, "claude").join(name),
+        ] {
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), &text).unwrap();
+        }
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "--quiet", "-m", "one"]);
+        entries.insert(
+            name.clone(),
+            serde_json::json!({
+                "source": format!("acme/{name}"),
+                "sourceUrl": format!("file://{}", repo.display()),
+                "skillPath": format!("skills/{name}/SKILL.md"),
+            }),
+        );
+    }
+    let lock = env.path().join(".agents/.skill-lock.json");
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let text = serde_json::json!({ "version": 3, "skills": entries }).to_string();
+    std::fs::write(lock, text).unwrap();
+    names
+}
+
+#[test]
+fn import_all_downloads_the_repositories_in_parallel() {
+    let repos = tempfile::TempDir::new().unwrap();
+    let env = MusterEnv::new();
+    seed_manifest(&env.config_dir(), &["claude"]);
+    let names = install_from_repositories(&env, repos.path(), 4);
+    let downloads = env.hold_source_downloads(2);
+
+    let (_, res) = env.run_json(&["--format", "json", "--yes", "skill", "import", "--all"]);
+    assert!(res.ok(), "{:?}", res.diagnostics());
+    let counts = std::fs::read_to_string(downloads.join("counts")).unwrap();
+    assert!(
+        !downloads.join("gave-up").exists(),
+        "no two repositories were downloaded at once: {counts}"
+    );
+    assert_eq!(counts.lines().count(), 4, "one download each: {counts}");
+    let imported = res.result()["imported"].as_array().unwrap();
+    for (skill, name) in imported.iter().zip(&names) {
+        assert_eq!(skill["name"], **name);
+        assert_eq!(skill["origin"], format!("acme-{name}-skills"));
+        let vendored = env.config_dir().join("skills").join(name).join("SKILL.md");
+        let text = std::fs::read_to_string(vendored).unwrap();
+        assert!(text.contains(&format!("Body of {name}.")), "{text}");
+    }
+    assert_eq!(imported.len(), 4);
+}
+
+#[test]
+fn import_all_writes_nothing_when_one_repository_is_unreachable() {
+    let repos = tempfile::TempDir::new().unwrap();
+    let env = MusterEnv::new();
+    seed_manifest(&env.config_dir(), &["claude"]);
+    install_from_repositories(&env, repos.path(), 4);
+    for dead in ["skill-1", "skill-3"] {
+        std::fs::remove_dir_all(repos.path().join(dead)).unwrap();
+    }
+    let read = |file| std::fs::read_to_string(env.config_dir().join(file)).unwrap();
+    let before = (read("muster.toml"), read("skills.lock"));
+
+    let (_, res) = env.run_json(&["--format", "json", "--yes", "skill", "import", "--all"]);
+    assert!(!res.ok());
+    let message = res.diagnostics()[0]["message"].as_str().unwrap();
+    assert!(message.contains("for skill(s) skill-1:"), "{message}");
+    assert!(message.contains("nothing was imported"), "{message}");
+    assert_eq!((read("muster.toml"), read("skills.lock")), before);
+    let mut vendored = std::fs::read_dir(env.config_dir().join("skills")).unwrap();
+    assert!(vendored.next().is_none());
 }

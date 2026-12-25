@@ -700,15 +700,15 @@ pub(crate) fn skill_list(r: &Value) -> String {
     t
 }
 
-pub(crate) fn history(r: &Value) -> String {
-    const SHOWN: usize = 10;
+/// The items in `r`, newest first, and how many older ones are `hidden`.
+pub(crate) fn history(r: &Value, hidden: usize) -> String {
     let mut t = String::new();
     let generations = r["generations"].as_array().cloned().unwrap_or_default();
     if generations.is_empty() {
         t.push_str("Generations: none yet (`muster sync` creates the first one).\n");
     } else {
         t.push_str("Generations (restore one with `muster rollback <n>`):\n");
-        for g in generations.iter().rev().take(SHOWN) {
+        for g in generations.iter().rev() {
             let rollback = g["rollback_of"]
                 .as_u64()
                 .map(|n| format!(", rollback of {n}"))
@@ -718,7 +718,7 @@ pub(crate) fn history(r: &Value) -> String {
                 g["number"].as_u64().unwrap_or_default(),
                 short_time(&g["created_at"]),
                 s(&g["kind"]),
-                count(&g["files"])
+                g["file_count"]
             ));
         }
     }
@@ -727,7 +727,7 @@ pub(crate) fn history(r: &Value) -> String {
         t.push_str("Events: none recorded on this machine.\n");
     } else {
         t.push_str("Recent events:\n");
-        for e in events.iter().rev().take(SHOWN) {
+        for e in events.iter().rev() {
             let actor = e["actor"]
                 .as_str()
                 .map(|a| format!(" by {a}"))
@@ -745,7 +745,7 @@ pub(crate) fn history(r: &Value) -> String {
         t.push_str("Config repo commits: none.\n");
     } else {
         t.push_str("Recent config repo commits:\n");
-        for c in commits.iter().take(SHOWN) {
+        for c in &commits {
             // A commit trailer is only a claim until a signature verifies it.
             let actor = match (c["muster_actor"].as_str(), c["verified"] == true) {
                 (Some(a), true) => format!(" (by {a}, verified)"),
@@ -760,9 +760,6 @@ pub(crate) fn history(r: &Value) -> String {
             ));
         }
     }
-    let hidden = generations.len().saturating_sub(SHOWN)
-        + events.len().saturating_sub(SHOWN)
-        + commits.len().saturating_sub(SHOWN);
     if hidden > 0 {
         t.push_str(&format!(
             "{hidden} older entries hidden; `muster history --format json` lists them all.\n"
@@ -984,7 +981,7 @@ mod tests {
             {"short_commit": "abc1234", "committed_at": "2026-01-01T00:00:00Z",
              "subject": "x", "muster_actor": "review", "verified": false}
         ]});
-        let text = history(&r);
+        let text = history(&r, 0);
         assert!(text.contains("claims review, not verified"), "{text}");
         assert!(!text.contains(", verified)"), "{text}");
     }

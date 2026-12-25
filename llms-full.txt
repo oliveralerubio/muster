@@ -560,7 +560,10 @@ List generations (see `muster rollback`), local events, and config repo commits.
 
 Changes state: no.
 
-Parameters: none.
+| Parameter | Kind | Required | Description |
+|---|---|---|---|
+| `--limit` | `int` | no | Newest items to show of each list (default: 10 as text, everything as JSON). Limited JSON adds `total` and `older`, and gives each generation's `file_count` instead of `files` |
+| `--before` | `string` | no | Return only the items older than this cursor, taken from `older` in the previous page (needs --limit and JSON output) |
 
 ## `hub`
 
@@ -2165,6 +2168,7 @@ agent, the diagnostic code is `secret_not_allowed_for_agent`.
 - `muster machine add <ssh-host> [--name N] [--role R] [--profile P] [--recovery-key-stdin]` enrolls a remote machine in one go (mutating; without a terminal it stops with `confirmation_required`, so repeat it with `--yes` when the user asked to add the machine). It runs, over `ssh -o BatchMode=yes`: probe platform/hostname, ensure `muster` exists on the host (copied to `~/.local/bin/muster` only if OS and architecture match this machine, else it fails with an install hint), `sync --remote <origin> --pull` on the host (skipped if it already has a config repo), `enroll`, then here: pull, approve, push; then it copies this machine's approved MCP server and hook definitions to the new host's pre-approvals and runs `sync` on the host.
 - Requirements: the config repo has a git remote, this machine is a fleet member (or gives the recovery key), a clean config repo, and the host has its own git access to the remote (read, plus write for the enrollment request). Muster never copies credentials, and refuses remote URLs with embedded passwords.
 - The host sync runs without `--yes`. An MCP server or hook whose definition is exactly one this machine approved (or imported from its own agent files) applies; one that differs, for example a change pushed to the repo in between, makes the sync exit 2. The result then has `status: "enrolled_needs_approval"`, `applied: false` and `pending_approvals`; the human runs `muster sync` on the host. Agent installs stay pending. Nothing else is auto-approved.
+- A machine that does not answer is given up on after 10 s (60 s behind a `ProxyJump` or `ProxyCommand`), and a link that goes silent after 60 s; a slow but answering machine is not cut off. `ConnectTimeout` and `ServerAliveInterval` in your ssh config win (an interval of 0 is ssh's default and counts as unset). `muster sync` then warns `remote_sync_failed` with the machine's name and goes on.
 - `--dry-run` prints the steps without running ssh. Tests (and unusual setups) can replace the programs with `MUSTER_SSH` / `MUSTER_SCP`.
 - Result: `machine`, `host`, `recipient`, `platform`, `status`, `steps`, `applied`, `pending_approvals`.
 - A host with no config yet can also join by hand: `muster sync --remote <url> --pull` fetches the repo without applying anything.
@@ -3342,7 +3346,7 @@ cargo +nightly fuzz list
 cargo +nightly fuzz run fuzz_skill_name
 scripts/fuzz_smoke.sh 200      # quick compile-and-run check of every target
 
-# TLC 1.8.0, signatures, Kani 0.68.0 and the WebAssembly trace
+# TLC 1.7.4, signatures, Kani 0.68.0 and the WebAssembly trace
 formal/check --all
 
 # WebAssembly vs native (wasm-pack, node, Java; downloads tla2tools.jar once)

@@ -1,5 +1,11 @@
 //! Local, reference-only human approvals. The lock covers policy checks,
 //! mutations and audited reveals so a completed revoke blocks subsequent use.
+//!
+//! Using an approval shares the lock, for as long as the secret takes to read,
+//! so approved reads run side by side. Changing the file takes it exclusively
+//! and therefore waits for the reads in progress. Nobody upgrades a lock in
+//! place: release, lock again, check again. Listing takes no lock, because the
+//! file is only ever replaced whole, unless an expired lease has to leave it.
 use crate::platform::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,6 +19,8 @@ use crate::errors::MusterError;
 use crate::manifest::{Manifest, SecretApproval, SecretPolicy};
 
 pub const FILE: &str = "secret-leases.json";
+const LOCK_FILE: &str = "secret-leases.lock";
+const GATE_FILE: &str = "secret-leases.gate";
 
 /// Positive whole seconds, minutes or hours, capped at one day.
 pub fn parse_ttl(raw: &str) -> Result<i64, MusterError> {
@@ -68,6 +76,95 @@ pub struct Data {
     pub requests: Vec<Request>,
     pub leases: Vec<Lease>,
 }
+impl Data {
+    fn approved(&self, reference: &str, agent: &str, project: Option<&str>) -> bool {
+        self.leases.iter().any(|l| {
+            l.reference == reference
+                && l.agent == agent
+                && l.project.as_deref() == project
+                && l.expires_at > now()
+        })
+    }
+    fn pending(&self, reference: &str, agent: &str, project: Option<&str>) -> Option<&Request> {
+        self.requests.iter().find(|r| {
+            r.reference == reference && r.agent == agent && r.project.as_deref() == project
+        })
+    }
+}
+
+fn open_lock(state: &Path, name: &str) -> Result<File, MusterError> {
+    crate::lock::create_private_dir(state)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(state.join(name)).map_err(io)
+}
+
+/// Waits for the lease lock, shared or exclusive.
+///
+/// The kernel lets new readers in while a writer waits, so overlapping reads
+/// could hold off a revoke for ever. Everyone therefore takes the gate first
+/// and keeps it only until the lock is theirs: a waiting writer stops new
+/// readers. The gate is about turns, not safety, so a state directory that
+/// cannot hold the extra file works without it.
+fn lock(state: &Path, shared: bool) -> Result<File, MusterError> {
+    let lock = open_lock(state, LOCK_FILE)?;
+    let _gate = open_lock(state, GATE_FILE)
+        .ok()
+        .filter(|gate| gate.lock().is_ok());
+    if !shared || lock.lock_shared().is_err() {
+        // Without shared locks here, one reader at a time is still correct.
+        lock.lock().map_err(io)?;
+    }
+    Ok(lock)
+}
+
+/// The live contents of the file, and whether it also holds expired leases.
+fn load(state: &Path) -> Result<(Data, bool), MusterError> {
+    let mut data: Data = match crate::platform::fs::read(state.join(FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
+        Err(e) => return Err(io(e)),
+    };
+    let count = data.leases.len();
+    data.leases.retain(|lease| lease.expires_at > now());
+    let expired = count != data.leases.len();
+    Ok((data, expired))
+}
+
+/// Pending requests and live leases, for display only: it takes no lock, so it
+/// must never decide whether a secret may be used. A lease seen as expired is
+/// gone for good, even if the clock moves back: it leaves the file first, which
+/// waits for the reads in progress.
+pub fn list(state: &Path) -> Result<Data, MusterError> {
+    let (data, expired) = load(state)?;
+    if expired {
+        return Ok(Store::open(state)?.data);
+    }
+    Ok(data)
+}
+
+/// Keeps every change to the leases, a revoke above all, waiting until dropped.
+pub struct ReadLock {
+    _lock: File,
+}
+impl ReadLock {
+    fn acquire(state: &Path) -> Result<(Self, Data), MusterError> {
+        loop {
+            let lock = lock(state, true)?;
+            let (data, expired) = load(state)?;
+            if !expired {
+                return Ok((Self { _lock: lock }, data));
+            }
+            // Expired leases leave the file before anyone goes on: see `list`.
+            drop(lock);
+            drop(Store::open(state)?);
+        }
+    }
+}
+
+/// The leases, held exclusively so they can be changed.
 pub struct Store {
     path: PathBuf,
     _lock: File,
@@ -75,27 +172,18 @@ pub struct Store {
 }
 impl Store {
     pub fn open(state: &Path) -> Result<Self, MusterError> {
-        crate::lock::create_private_dir(state)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let lock = options.open(state.join("secret-leases.lock")).map_err(io)?;
-        lock.lock().map_err(io)?;
-        let path = state.join(FILE);
-        let data = match crate::platform::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
-            Err(e) => return Err(io(e)),
-        };
-        let mut store = Self {
-            path,
+        let lock = lock(state, false)?;
+        Self::load(state, lock)
+    }
+    /// `lock` is already held exclusively.
+    fn load(state: &Path, lock: File) -> Result<Self, MusterError> {
+        let (data, expired) = load(state)?;
+        let store = Self {
+            path: state.join(FILE),
             _lock: lock,
             data,
         };
-        let count = store.data.leases.len();
-        store.data.leases.retain(|lease| lease.expires_at > now());
-        if count != store.data.leases.len() {
+        if expired {
             store.save()?;
         }
         Ok(store)
@@ -195,21 +283,23 @@ pub fn check_or_request(
     agent: &str,
     source: &str,
 ) -> Result<Option<String>, MusterError> {
-    let mut store = Store::open(state)?;
-    if store.data.leases.iter().any(|l| {
-        // Remote agents have no project: only an approval for the agent
-        // everywhere counts, never one scoped to a project.
-        l.reference == reference && l.agent == agent && l.project.is_none() && l.expires_at > now()
-    }) {
-        return Ok(None);
+    // Remote agents have no project: only an approval for the agent
+    // everywhere counts, never one scoped to a project.
+    let answer = |data: &Data| {
+        if data.approved(reference, agent, None) {
+            return Some(None);
+        }
+        data.pending(reference, agent, None)
+            .map(|request| Some(request.id.clone()))
+    };
+    let (read_lock, data) = ReadLock::acquire(state)?;
+    if let Some(answer) = answer(&data) {
+        return Ok(answer);
     }
-    if let Some(request) = store
-        .data
-        .requests
-        .iter()
-        .find(|r| r.reference == reference && r.agent == agent && r.project.is_none())
-    {
-        return Ok(Some(request.id.clone()));
+    drop(read_lock);
+    let mut store = Store::open(state)?;
+    if let Some(answer) = answer(&store.data) {
+        return Ok(answer);
     }
     let request_id = id();
     audit::record_with_actor(state, "secret.request", reference, agent)?;
@@ -225,13 +315,13 @@ pub fn check_or_request(
     Ok(Some(request_id))
 }
 
-/// Returns the held lock for lease-protected reveals, preventing a revoke from
+/// Returns the shared lock for lease-protected reveals, preventing a revoke from
 /// completing between the lease check and the audited delivery of the value.
 pub fn authorize(
     ctx: &mut Context,
     reference: &str,
     agent: &str,
-) -> Result<Option<Store>, MusterError> {
+) -> Result<Option<ReadLock>, MusterError> {
     authorize_many(ctx, [reference], agent, None, false)
 }
 
@@ -241,7 +331,7 @@ pub(crate) fn authorize_many<'a>(
     agent: &str,
     project: Option<&str>,
     allow_only: bool,
-) -> Result<Option<Store>, MusterError> {
+) -> Result<Option<ReadLock>, MusterError> {
     let manifest = Manifest::load(&ctx.config_dir)?;
     let caller = match project {
         Some(project) => format!("{agent}@{project}"),
@@ -260,20 +350,29 @@ pub(crate) fn authorize_many<'a>(
     if protected.is_empty() || allow_only {
         return Ok(None);
     }
-    let mut store = Store::open(&ctx.state_dir)?;
-    for reference in protected {
-        if !store.data.leases.iter().any(|l| {
-            l.reference == reference
-                && l.agent == agent
-                && l.project.as_deref() == project
-                && l.expires_at > now()
-        }) {
+    let missing = |data: &Data| {
+        protected
+            .iter()
+            .copied()
+            .find(|reference| !data.approved(reference, agent, project))
+    };
+    loop {
+        let (read_lock, data) = ReadLock::acquire(&ctx.state_dir)?;
+        let Some(reference) = missing(&data) else {
+            return Ok(Some(read_lock));
+        };
+        if let Some(request) = data.pending(reference, agent, project) {
+            return Err(approval_required(&request.id, reference, &caller));
+        }
+        drop(read_lock);
+        let mut store = Store::open(&ctx.state_dir)?;
+        if let Some(reference) = missing(&store.data) {
             return Err(request_approval(
                 ctx, &mut store, reference, agent, project, &caller,
             )?);
         }
+        // Approved while the lock was free: start over as a reader.
     }
-    Ok(Some(store))
 }
 
 fn request_approval(
@@ -284,11 +383,7 @@ fn request_approval(
     project: Option<&str>,
     caller: &str,
 ) -> Result<MusterError, MusterError> {
-    let pending =
-        store.data.requests.iter().find(|r| {
-            r.reference == reference && r.agent == agent && r.project.as_deref() == project
-        });
-    let request_id = if let Some(request) = pending {
+    let request_id = if let Some(request) = store.data.pending(reference, agent, project) {
         request.id.clone()
     } else {
         let request_id = id();
@@ -311,11 +406,133 @@ fn request_approval(
         }
         request_id
     };
-    Ok(MusterError::Security(format!(
+    Ok(approval_required(&request_id, reference, caller))
+}
+
+fn approval_required(request_id: &str, reference: &str, caller: &str) -> MusterError {
+    MusterError::Security(format!(
         "human approval required for {caller} to use {reference}"
     ))
     .with_diagnostic(
         "secret_approval_required",
         Some(format!("muster secret approve {request_id}")),
-    ))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::TryLockError;
+
+    fn lease(reference: &str, expires_at: i64) -> Lease {
+        Lease {
+            id: id(),
+            reference: reference.into(),
+            agent: "claude".into(),
+            project: None,
+            granted_at: now() - 60,
+            expires_at,
+            granted_by: "human".into(),
+        }
+    }
+    /// Written without the lock, as if the leases had expired since.
+    fn seed(state: &Path, leases: Vec<Lease>) {
+        let data = Data {
+            requests: Vec::new(),
+            leases,
+        };
+        std::fs::write(state.join(FILE), serde_json::to_vec(&data).unwrap()).unwrap();
+    }
+    fn on_disk(state: &Path) -> Vec<String> {
+        let data: Data = serde_json::from_slice(&std::fs::read(state.join(FILE)).unwrap()).unwrap();
+        data.leases.into_iter().map(|l| l.reference).collect()
+    }
+
+    /// What a version without shared locks sees of ours, and the reverse.
+    #[test]
+    fn readers_exclude_writers_and_writers_exclude_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let (first, _) = ReadLock::acquire(state).unwrap();
+        let (second, _) = ReadLock::acquire(state).unwrap();
+        let other = open_lock(state, LOCK_FILE).unwrap();
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(first);
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(second);
+        let store = Store::open(state).unwrap();
+        assert!(matches!(
+            other.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(store);
+        other.try_lock().unwrap();
+    }
+
+    /// Whoever sees that a lease expired leaves it out of the file before
+    /// going on, so it cannot count again if the clock moves back. That waits
+    /// for the reads in progress; without expired leases nobody waits.
+    #[test]
+    fn expired_leases_never_count_and_leave_the_file_before_anyone_goes_on() {
+        type See = fn(&Path) -> Data;
+        let ways: [See; 2] = [
+            |state| list(state).unwrap(),
+            |state| ReadLock::acquire(state).unwrap().1,
+        ];
+        for see in ways {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path();
+            let (reading, _) = ReadLock::acquire(state).unwrap();
+            seed(state, vec![lease("live", now() + 900)]);
+            assert!(see(state).approved("live", "claude", None));
+
+            // A lease ends at `expires_at`, not after it.
+            seed(
+                state,
+                vec![lease("ended", now()), lease("live", now() + 900)],
+            );
+            std::thread::scope(|scope| {
+                let seen = scope.spawn(|| see(state));
+                // It holds the gate while it waits for `reading`.
+                let gate = open_lock(state, GATE_FILE).unwrap();
+                while gate.try_lock().is_ok() {
+                    gate.unlock().unwrap();
+                    std::thread::yield_now();
+                }
+                assert!(!seen.is_finished());
+                assert_eq!(on_disk(state), ["ended", "live"]);
+                drop(reading);
+                let data = seen.join().unwrap();
+                assert!(!data.approved("ended", "claude", None));
+                assert!(data.approved("live", "claude", None));
+                assert!(!data.approved("live", "claude", Some("work")));
+            });
+            assert_eq!(on_disk(state), ["live"]);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        seed(state, vec![lease("ended", now())]);
+        // A refusal is final, even if the clock moves back afterwards.
+        assert!(check_or_request(state, "ended", "claude", "cli")
+            .unwrap()
+            .is_some());
+        assert!(on_disk(state).is_empty());
+    }
+
+    #[test]
+    fn a_state_directory_without_the_gate_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::create_dir(state.join(GATE_FILE)).unwrap();
+        assert!(open_lock(state, GATE_FILE).is_err());
+        seed(state, vec![lease("live", now() + 900)]);
+        let (read_lock, data) = ReadLock::acquire(state).unwrap();
+        assert!(data.approved("live", "claude", None));
+        drop(read_lock);
+        let mut store = Store::open(state).unwrap();
+        store.data.leases.clear();
+        store.save().unwrap();
+        assert!(list(state).unwrap().leases.is_empty());
+    }
 }

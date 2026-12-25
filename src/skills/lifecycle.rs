@@ -139,8 +139,13 @@ pub struct Sources<'a> {
 
 impl<'a> Sources<'a> {
     pub fn new(manifest: &Manifest, fetcher: &'a dyn UpstreamFetcher) -> Self {
+        Self::from_remotes(remotes(manifest), fetcher)
+    }
+
+    /// Sources that `muster.toml` may not declare yet. Names must be unique.
+    pub fn from_remotes(remotes: Vec<SkillRemote>, fetcher: &'a dyn UpstreamFetcher) -> Self {
         Self {
-            remotes: remotes(manifest),
+            remotes,
             fetcher,
             fetched: BTreeMap::new(),
         }

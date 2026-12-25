@@ -7,7 +7,7 @@
 //! machine's owner) and `machines.<name>.profile`. The project layer lives in
 //! `<project>/.muster/muster.toml` (spec story 29).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::adapters::config::{
@@ -103,10 +103,46 @@ pub struct Merged {
     pub overlay_roots: Vec<PathBuf>,
 }
 
+/// The groups that add a layer (their profile is declared), with the recipients
+/// that read each one. Expanding a group's readers costs far more than the rest
+/// of the selection, so callers that go through the whole fleet build this once.
+pub struct GroupProfiles<'m>(Vec<(&'m str, &'m Option<String>, BTreeSet<String>)>);
+
+impl<'m> GroupProfiles<'m> {
+    pub fn new(manifest: &'m Manifest) -> Self {
+        Self(
+            manifest
+                .groups
+                .iter()
+                .filter(|(_, group)| {
+                    group
+                        .profile
+                        .as_ref()
+                        .is_some_and(|p| manifest.profiles.contains_key(p))
+                })
+                .map(|(name, group)| {
+                    let readers = team::group_recipients(manifest, name);
+                    (name.as_str(), &group.profile, readers.into_iter().collect())
+                })
+                .collect(),
+        )
+    }
+}
+
 /// Layers rendered into `machine`'s user-scope files, lowest precedence
 /// first: team, then the profiles of its groups, member and machine.
 /// Profiles not declared under `[profiles]` are skipped (`status` reports them).
 pub fn global_layers(config_dir: &Path, manifest: &Manifest, machine: Option<&str>) -> Vec<Layer> {
+    global_layers_in(config_dir, manifest, &GroupProfiles::new(manifest), machine)
+}
+
+/// [`global_layers`] with the groups of `manifest` already expanded.
+pub fn global_layers_in(
+    config_dir: &Path,
+    manifest: &Manifest,
+    groups: &GroupProfiles,
+    machine: Option<&str>,
+) -> Vec<Layer> {
     let mut layers = vec![Layer::from_manifest("team", "team", config_dir, manifest)];
     let Some((machine, entry)) = machine.and_then(|m| manifest.machines.get_key_value(m)) else {
         return layers;
@@ -119,9 +155,9 @@ pub fn global_layers(config_dir: &Path, manifest: &Manifest, machine: Option<&st
             layers.push(Layer::from_profile(kind, name, pname, config_dir, p));
         }
     };
-    for (name, group) in &manifest.groups {
-        if team::group_recipients(manifest, name).contains(&entry.recipient) {
-            push("group", name, &group.profile);
+    for (name, profile, readers) in &groups.0 {
+        if readers.contains(&entry.recipient) {
+            push("group", name, profile);
         }
     }
     if let Some(member) = team::owner_of(manifest, machine) {
@@ -148,7 +184,22 @@ pub fn global_merge(config_dir: &Path, state_dir: &Path, manifest: &Manifest) ->
 /// layers and the shared instructions). Stable across versions and platforms
 /// (FNV-1a over canonical JSON), so machines compare digests through the repo.
 pub fn digest(config_dir: &Path, manifest: &Manifest, machine: &str) -> String {
-    let merged = merge(&global_layers(config_dir, manifest, Some(machine)));
+    digest_in(config_dir, manifest, &GroupProfiles::new(manifest), machine)
+}
+
+/// [`digest`] with the groups of `manifest` already expanded.
+pub fn digest_in(
+    config_dir: &Path,
+    manifest: &Manifest,
+    groups: &GroupProfiles,
+    machine: &str,
+) -> String {
+    let merged = merge(&global_layers_in(
+        config_dir,
+        manifest,
+        groups,
+        Some(machine),
+    ));
     let instructions = merged
         .instructions_path()
         .ok()
@@ -399,6 +450,7 @@ fn inside_repo<'s>(source: &'s str, key: &str) -> Result<&'s Path, MusterError> 
 mod tests {
     use super::*;
     use crate::adapters::config::Hook;
+    use crate::manifest::{MemberStatus, Role};
 
     fn layer(name: &str, toml: &str) -> Layer {
         let m = Manifest::parse(toml, "muster.toml").unwrap();
@@ -428,5 +480,233 @@ mod tests {
         );
         assert_eq!(merged.mcp.keys().collect::<Vec<_>>(), vec!["one", "two"]);
         assert_eq!(merged.instructions_dir, PathBuf::from("top"));
+    }
+
+    /// Layer selection as it was before [`GroupProfiles`]: it expands every
+    /// group for every machine.
+    fn reference_layers(manifest: &Manifest, machine: Option<&str>) -> Vec<Layer> {
+        let dir = Path::new(".");
+        let mut layers = vec![Layer::from_manifest("team", "team", dir, manifest)];
+        let Some((machine, entry)) = machine.and_then(|m| manifest.machines.get_key_value(m))
+        else {
+            return layers;
+        };
+        let mut push = |kind, name: &str, profile: &Option<String>| {
+            if let Some((pname, p)) = profile
+                .as_ref()
+                .and_then(|p| manifest.profiles.get_key_value(p))
+            {
+                layers.push(Layer::from_profile(kind, name, pname, dir, p));
+            }
+        };
+        for (name, group) in &manifest.groups {
+            if team::group_recipients(manifest, name).contains(&entry.recipient) {
+                push("group", name, &group.profile);
+            }
+        }
+        if let Some(member) = team::owner_of(manifest, machine) {
+            push(
+                "member",
+                &member,
+                &manifest
+                    .members
+                    .get(&member)
+                    .and_then(|m| m.profile.clone()),
+            );
+        }
+        push("machine", machine, &entry.profile);
+        layers
+    }
+
+    /// What `Manifest::parse` refused before: the provider checks (the union of
+    /// profiles, then the layers of every machine), then `explicit_readers`.
+    fn reference_error(manifest: &Manifest) -> Option<String> {
+        let required = |id: &str| {
+            Some(format!(
+                "providers.{id}: kind required on first declaration"
+            ))
+        };
+        let declared: BTreeSet<_> = manifest
+            .ai_providers
+            .keys()
+            .chain(manifest.profiles.values().flat_map(|p| {
+                p.ai_providers
+                    .iter()
+                    .filter(|(_, o)| o.kind.is_some())
+                    .map(|(id, _)| id)
+            }))
+            .collect();
+        for profile in manifest.profiles.values() {
+            for (id, provider) in &profile.ai_providers {
+                if provider.kind.is_none() && !declared.contains(id) {
+                    return required(id);
+                }
+            }
+        }
+        for machine in
+            std::iter::once(None).chain(manifest.machines.keys().map(|m| Some(m.as_str())))
+        {
+            let mut declared = BTreeSet::new();
+            for layer in reference_layers(manifest, machine) {
+                for (id, provider) in layer.ai_providers {
+                    if provider.kind.is_none() && !declared.contains(&id) {
+                        return required(&id);
+                    }
+                    declared.insert(id);
+                }
+            }
+        }
+        let admin = manifest
+            .members
+            .values()
+            .any(|m| m.role == Role::Admin && m.status == MemberStatus::Active);
+        (manifest.explicit_readers && !admin).then(|| {
+            "`explicit_readers` requires an explicit active admin in `[members]`".to_string()
+        })
+    }
+
+    /// A manifest from random choices: nested and cyclic groups, readers and
+    /// profiles that do not exist, members with several machines, machines
+    /// sharing a key, revoked keys, and providers with and without `kind`.
+    fn random_manifest(mut pick: impl FnMut(usize) -> usize) -> String {
+        use std::fmt::Write;
+        fn names(pick: &mut impl FnMut(usize) -> usize, kind: &str, max: usize) -> String {
+            let picked: Vec<_> = (0..pick(max))
+                .map(|_| format!("\"{kind}{}\"", pick(5)))
+                .collect();
+            format!("[{}]", picked.join(", "))
+        }
+        // `p3` and `p4` are never declared.
+        fn profile(pick: &mut impl FnMut(usize) -> usize) -> String {
+            match pick(6) {
+                5 => String::new(),
+                n => format!("profile = \"p{n}\"\n"),
+            }
+        }
+        let mut t = String::from("version = 1\n");
+        if pick(4) == 0 {
+            t += "explicit_readers = true\n";
+        }
+        writeln!(t, "revoked_recipients = {}", names(&mut pick, "key", 3)).unwrap();
+        if pick(3) == 0 {
+            // A recovery key that is also a machine's key reads every group.
+            writeln!(t, "[recovery]\nrecipient = \"key{}\"", pick(9)).unwrap();
+        }
+        for id in 0..2 {
+            if pick(3) == 0 {
+                writeln!(t, "[providers.ai{id}]\nkind = \"openai-compatible\"\nbase_url = \"https://t.invalid\"").unwrap();
+            }
+        }
+        for p in 0..3 {
+            writeln!(t, "[profiles.p{p}.agents.models]\nclaude = \"m{p}\"").unwrap();
+            for id in 0..2 {
+                match pick(5) {
+                    0 | 1 => writeln!(t, "[profiles.p{p}.providers.ai{id}]\nkind = \"openai-compatible\"\nbase_url = \"https://p{p}.invalid\"").unwrap(),
+                    2 => writeln!(t, "[profiles.p{p}.providers.ai{id}]\ndefault_model = \"d\"").unwrap(),
+                    _ => {}
+                }
+            }
+        }
+        for m in 0..pick(5) {
+            let key = if pick(5) == 0 { pick(5) } else { m };
+            write!(t, "[machines.box{m}]\nrecipient = \"key{key}\"\nplatform = \"x\"\nmuster_version = \"0\"\n{}", profile(&mut pick)).unwrap();
+        }
+        for m in 0..pick(4) {
+            let status = ["active", "active", "pending"][pick(3)];
+            let role = ["admin", "member"][pick(2)];
+            let machines = names(&mut pick, "box", 4);
+            write!(t, "[members.who{m}]\nrole = \"{role}\"\nstatus = \"{status}\"\nmachines = {machines}\n{}", profile(&mut pick)).unwrap();
+        }
+        for g in 0..pick(6) {
+            write!(
+                t,
+                "[groups.g{g}]\n{}[groups.g{g}.readers]\n",
+                profile(&mut pick)
+            )
+            .unwrap();
+            for (field, kind) in [
+                ("members", "who"),
+                ("groups", "g"),
+                ("machines", "box"),
+                ("recipients", "key"),
+            ] {
+                writeln!(t, "{field} = {}", names(&mut pick, kind, 3)).unwrap();
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn selection_and_validation_match_expanding_every_group_for_every_machine() {
+        use proptest::prelude::*;
+        use std::cell::Cell;
+        let (accepted, refused, grouped) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        proptest!(ProptestConfig::with_cases(4096), |(choices in prop::collection::vec(any::<usize>(), 160))| {
+            let mut choices = choices.into_iter();
+            let text = random_manifest(|n| choices.next().unwrap_or(0) % n);
+            let manifest: Manifest = toml::from_str(&text).unwrap();
+
+            let parsed = Manifest::parse(&text, "muster.toml").map_err(|e| e.to_string());
+            let expected = reference_error(&manifest).map(|message| {
+                MusterError::InvalidConfig { message, path: Some("muster.toml".into()) }.to_string()
+            });
+            let count = if expected.is_some() { &refused } else { &accepted };
+            count.set(count.get() + 1);
+            prop_assert_eq!(parsed.err(), expected, "{}", text);
+
+            let groups = GroupProfiles::new(&manifest);
+            for machine in [None, Some("absent")]
+                .into_iter()
+                .chain(manifest.machines.keys().map(|m| Some(m.as_str())))
+            {
+                let old = format!("{:?}", reference_layers(&manifest, machine));
+                grouped.set(grouped.get() + usize::from(old.contains("kind: \"group\"")));
+                let dir = Path::new(".");
+                prop_assert_eq!(&format!("{:?}", global_layers(dir, &manifest, machine)), &old, "{}", text);
+                prop_assert_eq!(&format!("{:?}", global_layers_in(dir, &manifest, &groups, machine)), &old, "{}", text);
+            }
+        });
+        // The generator must reach both outcomes and real group layers.
+        assert!(
+            accepted.get() > 400 && refused.get() > 400 && grouped.get() > 400,
+            "{accepted:?} {refused:?} {grouped:?}"
+        );
+    }
+
+    #[test]
+    fn reader_groups_are_expanded_once_and_only_when_they_add_a_layer() {
+        let expansions = |f: &mut dyn FnMut()| {
+            let before = team::EXPANSIONS.with(std::cell::Cell::get);
+            f();
+            team::EXPANSIONS.with(std::cell::Cell::get) - before
+        };
+        let fleet = |profile: &str, provider: &str| {
+            let mut t =
+                format!("version = 1\n[profiles.dev.agents.models]\nclaude = \"m\"\n{provider}");
+            for i in 0..20 {
+                t += &format!("[machines.box{i}]\nrecipient = \"key{i}\"\nplatform = \"x\"\nmuster_version = \"0\"\napplied_profile = \"old\"\n");
+            }
+            for g in 0..6 {
+                t += &format!("[groups.g{g}]\n{profile}[groups.g{g}.readers]\nmachines = [\"box1\", \"box{g}\"]\n");
+            }
+            t
+        };
+        let kindless = "[providers.gw]\nkind = \"openai-compatible\"\nbase_url = \"https://t.invalid\"\n[profiles.dev.providers.gw]\ndefault_model = \"d\"\n";
+        let dir = tempfile::tempdir().unwrap();
+        // (group profile, provider override, expansions to load, to compare the fleet)
+        for (profile, provider, load, compare) in [
+            ("", "", 0, 0),
+            ("profile = \"missing\"\n", kindless, 0, 0),
+            ("profile = \"dev\"\n", "", 0, 6),
+            ("profile = \"dev\"\n", kindless, 6, 6),
+        ] {
+            let text = fleet(profile, provider);
+            let mut manifest = None;
+            let loaded =
+                expansions(&mut || manifest = Some(Manifest::parse(&text, "muster.toml").unwrap()));
+            let compared =
+                expansions(&mut || drop(team::drift(dir.path(), manifest.as_ref().unwrap())));
+            assert_eq!((loaded, compared), (load, compare), "{profile}{provider}");
+        }
     }
 }
