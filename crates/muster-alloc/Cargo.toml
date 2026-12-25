@@ -1,0 +1,15 @@
+[package]
+name = "muster-alloc"
+version = "0.2.0"
+edition = "2021"
+description = "Memory allocator of Muster's static Linux binary"
+license = "Apache-2.0"
+repository = "https://github.com/oliveralerubio/muster"
+publish = false
+
+# Empty on every other target: glibc, macOS and WebAssembly builds keep the
+# system allocator.
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+tikv-jemalloc-sys = { version = "0.7", default-features = false }
+tikv-jemallocator = { version = "0.7", default-features = false }
+zeroizing-alloc = "0.1.1"

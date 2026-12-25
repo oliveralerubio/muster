@@ -84,6 +84,13 @@ check_allocator() {
             ;;
     esac
     printf 'ok   - allocator: jemalloc, pages up to %s bytes\n' "$page"
+
+    # A server that keeps freed memory would hold 200 MB per agent session.
+    HOME="$work" _RJEM_MALLOC_CONF=stats_print:true "$bin" mcp </dev/null >/dev/null 2>"$work/err" ||
+        die "mcp: exit $? (stderr: $(cat "$work/err"))"
+    grep -q 'arenas.dirty_decay_ms: 0)' "$work/err" ||
+        die "allocator: muster mcp does not give freed memory back at once"
+    printf 'ok   - allocator: muster mcp gives freed memory back\n'
 }
 
 check_version "native --version" "$bin" --version

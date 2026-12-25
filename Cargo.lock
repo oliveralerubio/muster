@@ -1487,6 +1487,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "insta",
+ "muster-alloc",
  "predicates",
  "proptest",
  "qrcode",
@@ -1501,7 +1502,6 @@ dependencies = [
  "strsim",
  "tempfile",
  "thiserror 2.0.21",
- "tikv-jemallocator",
  "time",
  "tiny_http",
  "toml 1.1.8+spec-1.1.0",
@@ -1509,6 +1509,14 @@ dependencies = [
  "ureq",
  "yaml-rust2",
  "zeroize",
+]
+
+[[package]]
+name = "muster-alloc"
+version = "0.2.0"
+dependencies = [
+ "tikv-jemalloc-sys",
+ "tikv-jemallocator",
  "zeroizing-alloc",
 ]
 

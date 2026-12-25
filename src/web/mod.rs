@@ -276,6 +276,8 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
         open_browser(&url);
     }
 
+    #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+    muster_alloc::return_freed_memory_at_once();
     let server = Arc::new(server);
     let stop = Arc::new(AtomicBool::new(false));
     if std::io::stdin().is_terminal() {

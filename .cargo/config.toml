@@ -1,12 +1,12 @@
-# Settings for jemalloc, which only the static Linux builds use (src/main.rs).
+# Settings for jemalloc, which only the static Linux builds use
+# (crates/muster-alloc).
 [env]
 # jemalloc refuses to start on a kernel whose pages are larger than the size it
 # was built for, and it takes that size from the build machine. arm64 kernels
 # use 4K, 16K (Raspberry Pi 5, Asahi) or 64K pages: build for 64K, which runs on
 # all three.
 AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"
-# The defaults (four arenas per core, freed memory kept for 10 s) make a
-# long-running `muster mcp` hold about ten times more memory once it is idle.
-# These settings are as fast.
+# Four arenas in total instead of four per core, and freed memory kept for 1 s
+# instead of 10 s: less memory at the same speed.
 AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:4,dirty_decay_ms:1000"
 X86_64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:4,dirty_decay_ms:1000"

@@ -1,13 +1,8 @@
 #![forbid(unsafe_code)]
 
-/// The static Linux build replaces musl's allocator, which is slow with several
-/// threads. jemalloc keeps freed memory for reuse longer than musl does, so
-/// every block is wiped when it is freed: a secret buffer that grew leaves no
-/// old copy behind.
 #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
 #[global_allocator]
-static ALLOCATOR: zeroizing_alloc::ZeroAlloc<tikv_jemallocator::Jemalloc> =
-    zeroizing_alloc::ZeroAlloc(tikv_jemallocator::Jemalloc);
+static ALLOCATOR: muster_alloc::Allocator = muster_alloc::ALLOCATOR;
 
 fn main() {
     // Before any thread starts: the environment is changed only here.
