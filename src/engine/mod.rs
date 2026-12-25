@@ -1447,6 +1447,14 @@ fn plan_adapter(
                 other => (other, false),
             },
         };
+        // The agent saves this file too: with nothing to change, keep its bytes
+        // instead of writing back a copy that may already be out of date.
+        let after = match (&before, after) {
+            (Some(before), Some(after)) if ownership::same_config(file.format, before, &after) => {
+                Some(before.clone())
+            }
+            (_, after) => after,
+        };
         entries.push(Entry {
             path,
             agents: vec![adapter.id],
