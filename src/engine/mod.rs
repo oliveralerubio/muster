@@ -27,6 +27,8 @@ mod shared_files;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
 
+mod agent_files;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -279,7 +281,7 @@ pub fn try_converged_fast_path(
     if options.target != Target::Global || options.agent.is_some() {
         return None;
     }
-    let hit = stat_cache::try_load(ctx, dry_run)?;
+    let hit = stat_cache::try_load(ctx, dry_run).filter(|_| agent_files::unchanged(ctx))?;
     if !pinned::still_installed(ctx) {
         return None;
     }
@@ -699,6 +701,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
         protected.extend(frozen.iter().cloned());
     }
+    let agent_stamps = agent_files::Stamps::take(&roots);
     let preserve = |path: &Path| protected.iter().any(|dir| path.starts_with(dir));
     let shared_mcp_access = (shared_readers.len() > 1).then(|| {
         access
@@ -1093,6 +1096,20 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         // Last: it may read whole executables.
         && pinned::verify(ctx);
     let diag_end = ctx.diagnostics().len();
+    if cfg!(feature = "native")
+        && options.target == Target::Global
+        && options.agent.is_none()
+        && !ctx.read_only
+    {
+        agent_files::remember(
+            ctx,
+            base.as_ref().map(|(n, _)| *n),
+            &entries,
+            &agents,
+            codex_hooks.is_some(),
+            agent_stamps,
+        );
+    }
     interrupt_sync("after-plan");
 
     Ok(Plan {

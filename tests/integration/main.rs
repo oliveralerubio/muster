@@ -17,6 +17,8 @@ mod test_adapter_definitions;
 mod test_adapters;
 #[path = "../test_agent_contract.rs"]
 mod test_agent_contract;
+#[path = "../test_agent_files.rs"]
+mod test_agent_files;
 #[path = "../test_agent_import.rs"]
 mod test_agent_import;
 #[path = "../test_agent_sync_approvals.rs"]
