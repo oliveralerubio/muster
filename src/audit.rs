@@ -76,7 +76,9 @@ fn write_event(
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&path).map_err(io)?;
-    writeln!(file, "{line}").map_err(io)
+    // One write per event: formatting straight into the file issues dozens, and
+    // the lines of commands running at the same time would mix.
+    file.write_all(format!("{line}\n").as_bytes()).map_err(io)
 }
 
 /// Recorded events, oldest first. A missing file means no events.
@@ -91,4 +93,28 @@ pub fn events(state_dir: &Path) -> Result<Vec<Value>, MusterError> {
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_recorded_at_the_same_time_stay_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..200 {
+                        record_with_actor(dir.path(), "secret.exec", "op://a/b/c", "claude")
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        // `events` skips lines it cannot parse: a torn one is a lost record.
+        assert_eq!(events(dir.path()).unwrap().len(), 8 * 200);
+    }
 }
