@@ -153,7 +153,8 @@ fn by_distance<'a>(a: &[&'a str], b: &[&'a str]) -> Option<Script<'a>> {
     let (n, m) = (a.len(), b.len());
     let limit = cells(a, b).min(MAX_CELLS);
     // Row `d` has `d + 1` cells, one per diagonal reachable with `d` changes.
-    let row = |d: usize| d * (d + 1) / 2;
+    // Saturating: `usize` has 32 bits in WebAssembly.
+    let row = |d: usize| d.saturating_mul(d + 1) / 2;
     if row(n.abs_diff(m).min(MAX_CELLS)) > limit {
         return None;
     }

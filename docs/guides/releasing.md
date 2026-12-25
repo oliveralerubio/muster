@@ -12,7 +12,7 @@ after the release has been installed and run on Linux and macOS.
    It takes the current tip of `main` and goes on only if CI passed there.
    `scripts/release/next-version.sh` picks the version. It skips the release
    when nothing under `src/`, `assets/` (embedded in the binary),
-   `Cargo.toml`, `Cargo.lock`, `build.rs` or `install.sh` changed since the latest release, so a docs-only merge
+   `Cargo.toml`, `Cargo.lock`, `.cargo/`, `crates/muster-alloc/`, `build.rs` or `install.sh` changed since the latest release, so a docs-only merge
    publishes nothing. "Latest release" means the one GitHub marks as latest,
    which is the one the installer serves (see
    [the prerelease gate](#the-prerelease-gate)).
@@ -58,8 +58,18 @@ lives only in the tags, so releases never need a commit to `main`.
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | Needs glibc. Kept for installers older than v0.2.0. |
 
 The musl builds compile natively on each architecture with the `musl-tools`
-package (`musl-gcc` compiles the C code in `ring`). No cross-compiler or
-container is involved.
+package (`musl-gcc` compiles the C code in `ring` and jemalloc). No
+cross-compiler or container is involved.
+
+Only the musl builds use jemalloc (`crates/muster-alloc`): musl's own allocator
+is slow, above all with several threads. Every block is wiped when it is freed,
+so jemalloc keeps no old copies of secrets, and `muster mcp` and `muster ui`
+give freed memory back at once. The glibc and macOS builds keep the system
+allocator. On arm64 jemalloc is built for 64K pages (`.cargo/config.toml`),
+which also runs on 4K and 16K kernels; without that setting the binary aborts
+on kernels with larger pages than the build machine.
+`scripts/release/smoke-test.sh` checks all of this except the wiping, which the
+build job checks with the tests of `crates/muster-alloc`.
 
 ## Bump the minor or major version
 
@@ -101,7 +111,7 @@ jobs. Later failures add a comment to the same issue instead of opening new
 ones. The next successful release comments on the issue and closes it.
 
 Pull requests from branches of this repository that touch release files (`release.yml`, `install.sh`,
-`scripts/release/`, their tests, `Cargo.toml`, `Cargo.lock`) run plan, build
+`scripts/release/`, their tests, `Cargo.toml`, `Cargo.lock`, `.cargo/`, `crates/muster-alloc/`) run plan, build
 and smoke as a dry run. A dry run never publishes and never opens an issue;
 its result shows up only in the pull request checks. Pull requests from forks
 get no dry run, the same as CI.

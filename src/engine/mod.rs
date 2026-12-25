@@ -21,6 +21,8 @@ pub mod effective;
 pub mod layer;
 pub(crate) mod ownership;
 mod pinned;
+#[cfg(feature = "native")]
+pub(crate) mod repeat;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
 
@@ -113,6 +115,9 @@ struct Approval {
     detail: String,
 }
 
+/// What came of asking a provider for each reference, without the values.
+pub(crate) type Asked = BTreeMap<String, Result<(), MusterError>>;
+
 /// The planned change set. Not `Debug`: entries hold resolved secrets.
 pub struct Plan {
     target: Target,
@@ -129,6 +134,8 @@ pub struct Plan {
     approved: Approved,
     base: Option<(u64, State)>,
     secrets: BTreeMap<String, SecretValue>,
+    /// Every reference this plan asked its provider for, without the value.
+    asked: Asked,
     layers: Vec<layer::Layer>,
     /// Codex hooks to mark trusted once applied.
     codex_hooks: Option<adapters::codex_trust::HookTrust>,
@@ -139,6 +146,8 @@ pub struct Plan {
     declared_sources: Vec<PathBuf>,
     /// When a global plan of every agent started.
     started: Option<stat_cache::Started>,
+    #[cfg(feature = "native")]
+    manifest: Manifest,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
     /// Diagnostic index on `ctx` when `plan()` finished.
@@ -146,6 +155,10 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn asked(&self) -> &Asked {
+        &self.asked
+    }
+
     /// Whether applying this plan needs the user's approval (new or changed
     /// hooks, MCP servers, permissions, providers or managed files).
     pub fn needs_approval(&self) -> bool {
@@ -298,7 +311,7 @@ pub fn try_converged_fast_path(
 pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let diag_start = ctx.diagnostics().len();
     let started = (options.target == Target::Global && options.agent.is_none())
-        .then(stat_cache::Started::now);
+        .then(|| stat_cache::Started::now(ctx));
     let manifest = Manifest::load(&ctx.config_dir)?;
     let layers = match &options.target {
         Target::Global => layer::global_layers(
@@ -472,28 +485,18 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
-    let mut secrets = resolve_secrets(ctx, &merged.mcp);
-    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
+    let mut ai_keys = Vec::new();
     for (id, ai_provider) in &merged.ai_providers {
         let needs_key = merged.agents.ai_providers.iter().any(|(agent, selected)| {
             selected == id
                 && !adapters::find(agent)
                     .is_some_and(|adapter| adapter.uses_runtime_key_helper(ai_provider))
         });
-        if !needs_key {
-            continue;
-        }
-        if let Some(reference) = &ai_provider.key {
-            if !secrets.contains_key(reference) {
-                // The adapter reports an unresolved reference without exposing
-                // provider CLI output (which may include sensitive values).
-                if let Ok(value) = secret_providers.resolve(reference) {
-                    secrets.insert(reference.clone(), value);
-                }
-            }
+        if needs_key {
+            ai_keys.extend(ai_provider.key.as_deref());
         }
     }
-    drop(secret_providers);
+    let (mut secrets, asked) = resolve_secrets(ctx, &merged.mcp, &ai_keys);
     // Grants come only from the config repo's manifest: a project's own
     // `.muster/muster.toml` cannot grant itself secrets.
     let project = match &options.target {
@@ -1103,11 +1106,14 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         approved,
         base,
         secrets,
+        asked,
         layers,
         codex_hooks,
         cacheable_inputs,
         declared_sources,
         started,
+        #[cfg(feature = "native")]
+        manifest,
         diag_start,
         diag_end,
     })
@@ -2069,6 +2075,10 @@ pub(crate) fn share_generation_files(ctx: &Context) {
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
 pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
+    #[cfg(feature = "native")]
+    {
+        ctx.repeated = None;
+    }
     if ctx.dry_run {
         let out = plan.to_json(true, false, plan.base_generation());
         plan.maybe_save_stat_cache(ctx, &out, false);
@@ -2297,7 +2307,22 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         }
     }
     ctx.progress(&format!("Applied generation {generation}"));
-    Ok(plan.to_json(false, true, Some(generation)))
+    let out = plan.to_json(false, true, Some(generation));
+    #[cfg(feature = "native")]
+    if failed.is_empty() {
+        ctx.repeated = plan.repeated(ctx, generation);
+    }
+    Ok(out)
+}
+
+/// Saves the answer the last [`apply`] left true (see [`repeat`]).
+#[cfg(feature = "native")]
+pub(crate) fn save_repeated(ctx: &mut Context) {
+    let repeated = ctx.repeated.take();
+    interrupt_sync("before-cache-save");
+    if let Some(repeated) = repeated.filter(|_| !ctx.failed()) {
+        repeated.save(ctx);
+    }
 }
 
 /// Report that `entry` could not be written, for each of its agents.
@@ -2804,42 +2829,52 @@ fn redact(text: &str, secrets: &BTreeMap<String, SecretValue>) -> String {
 
 /// Resolve secrets written by adapters. Runtime stdio bindings are resolved by
 /// the wrapper after it checks the agent's policy at server launch.
+/// An AI provider key that fails gets no diagnostic here: the adapter reports
+/// the unresolved reference.
 fn resolve_secrets(
     ctx: &mut Context,
     mcp: &BTreeMap<String, McpServer>,
-) -> BTreeMap<String, SecretValue> {
-    let mut secret_providers = Providers::new(&ctx.config_dir, &ctx.state_dir);
-    let mut resolved = BTreeMap::new();
-    let mut failed = BTreeSet::new();
+    ai_keys: &[&str],
+) -> (BTreeMap<String, SecretValue>, Asked) {
+    let mut uses = Vec::new();
     for (name, server) in mcp {
         if server.uses_runtime_secrets() {
             continue;
         }
         for (key, value) in server.env.iter().chain(&server.headers) {
             for reference in adapters::secret_references(value) {
-                if resolved.contains_key(&reference) || failed.contains(&reference) {
-                    continue;
-                }
-                match secret_providers.resolve(&reference) {
-                    Ok(secret) => {
-                        resolved.insert(reference, secret);
-                    }
-                    Err(err) => {
-                        failed.insert(reference);
-                        ctx.diag(
-                            Diagnostic::new(
-                                Severity::Warning,
-                                err.code(),
-                                format!("MCP server `{name}` key `{key}`: {err}"),
-                            )
-                            .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
-                        );
-                    }
-                }
+                uses.push((name, key, reference));
             }
         }
     }
-    resolved
+    let references = uses.iter().map(|(_, _, reference)| reference.as_str());
+    let results = Providers::new(&ctx.config_dir, &ctx.state_dir)
+        .resolve_all(references.chain(ai_keys.iter().copied()));
+    let mut resolved = BTreeMap::new();
+    let mut asked = Asked::new();
+    for (reference, result) in results {
+        let outcome = result.map(|secret| {
+            resolved.insert(reference.clone(), secret);
+        });
+        asked.insert(reference, outcome);
+    }
+    // A failed reference is reported once, where the manifest first uses it.
+    let mut reported = BTreeSet::new();
+    for (name, key, reference) in &uses {
+        if let Some(Err(err)) = asked.get(reference) {
+            if reported.insert(reference) {
+                ctx.diag(
+                    Diagnostic::new(
+                        Severity::Warning,
+                        err.code(),
+                        format!("MCP server `{name}` key `{key}`: {err}"),
+                    )
+                    .with_path(format!("{}: mcp.{name}", manifest::FILE_NAME)),
+                );
+            }
+        }
+    }
+    (resolved, asked)
 }
 
 /// Whether `skip_instructions` turns instructions off for this agent here.

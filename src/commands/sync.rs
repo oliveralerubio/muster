@@ -245,7 +245,7 @@ pub(crate) fn lock_after_prefetch(
     };
     drop(lock);
     ctx.progress("Pulling config repo…");
-    ctx.prefetched = git::prefetch(&ctx.config_dir).transpose();
+    ctx.prefetched = git::prefetch(&ctx.config_dir);
     drop(alone);
     // Not worth throwing away for a command that is just finishing.
     crate::lock::acquire(&ctx.state_dir)
@@ -396,6 +396,8 @@ fn sync(ctx: &mut Context, params: &Params) -> Result<Value, MusterError> {
             crate::receipts::freeze_applied_receipt(ctx, provenance, &result)?;
         }
         let recorded = crate::team::record_applied(ctx, &result)?;
+        #[cfg(feature = "native")]
+        engine::save_repeated(ctx);
         if recorded && transport["pushed"] == true {
             if let Some(link) = crate::cloud_client::CloudLink::load(&ctx.state_dir)? {
                 crate::sync_transport::push(ctx, &link)?;
@@ -631,9 +633,10 @@ pub(crate) fn transport(
     };
     let committed = git::commit_if_configured(&ctx.config_dir, "chore(muster): sync")?;
     let mut pulled = Value::Null;
+    let mut served = None;
     if do_pull {
         #[cfg(feature = "native")]
-        let prefetched = ctx.prefetched.take().transpose()?;
+        let prefetched = ctx.prefetched.take();
         #[cfg(not(feature = "native"))]
         let prefetched: Option<git::Prefetched> = None;
         if prefetched.is_none() {
@@ -644,7 +647,8 @@ pub(crate) fn transport(
         // machine's own scaffold (documented first join) or a fleet accepted
         // from elsewhere (antirollback boundary).
         let own_scaffold_pin = crate::trust::pin_covers_own_scaffold(ctx);
-        let pull_result = git::pull_after(prefetched.as_ref(), &ctx.config_dir)?;
+        let (pull_result, seen) = git::pull_after(prefetched, &ctx.config_dir)?;
+        served = seen;
         // Refuse (and undo) a pull that rolls the fleet back, forges its vault or
         // changes its governance without a valid signature from an authorized signer.
         let joined = matches!(pull_result, Pulled::Joined { .. });
@@ -677,7 +681,8 @@ pub(crate) fn transport(
     } else {
         Vec::new()
     };
-    if do_push && !(do_pull && git::nothing_to_push(&ctx.config_dir)) {
+    let up_to_date = served.is_some_and(|served| git::nothing_to_push(&ctx.config_dir, &served));
+    if do_push && !up_to_date {
         ctx.progress("Pushing config repo…");
         if do_pull {
             push_after_pull(ctx)?;

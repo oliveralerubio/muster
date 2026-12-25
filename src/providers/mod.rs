@@ -10,7 +10,7 @@ pub mod connection;
 mod env;
 mod native;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -95,6 +95,22 @@ pub trait Provider {
     }
     /// The plaintext for `reference`; its scheme always matches this provider.
     fn resolve(&mut self, reference: &SecretRef) -> Result<SecretValue, MusterError>;
+    /// [`Provider::resolve`] for each reference, results in the same order.
+    /// With `stop_at_error` they end with the first failure.
+    fn resolve_many(
+        &mut self,
+        references: &[SecretRef],
+        stop_at_error: bool,
+    ) -> Vec<Result<SecretValue, MusterError>> {
+        let mut results = Vec::with_capacity(references.len());
+        for reference in references {
+            results.push(self.resolve(reference));
+            if stop_at_error && results.last().is_some_and(Result::is_err) {
+                break;
+            }
+        }
+        results
+    }
     /// Drop cached keys or sessions. Called once, when [`Providers`] is dropped.
     fn close(&mut self) {}
 }
@@ -134,6 +150,47 @@ impl Providers {
 
     pub fn resolve_ref(&mut self, reference: &SecretRef) -> Result<SecretValue, MusterError> {
         self.provider(reference.scheme()).resolve(reference)
+    }
+
+    /// See [`Provider::resolve_many`]. Neighbours with the same scheme go to
+    /// their provider together; vendor CLIs may answer several at once.
+    pub fn resolve_many(
+        &mut self,
+        references: &[SecretRef],
+        stop_at_error: bool,
+    ) -> Vec<Result<SecretValue, MusterError>> {
+        let mut results = Vec::with_capacity(references.len());
+        for group in references.chunk_by(|a, b| a.scheme() == b.scheme()) {
+            let provider = self.provider(group[0].scheme());
+            results.extend(provider.resolve_many(group, stop_at_error));
+            if stop_at_error && results.last().is_some_and(Result::is_err) {
+                break;
+            }
+        }
+        results
+    }
+
+    /// [`Providers::resolve`] for each distinct reference, keyed by its text.
+    pub fn resolve_all<'a>(
+        &mut self,
+        references: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, Result<SecretValue, MusterError>> {
+        let mut results = BTreeMap::new();
+        let mut parsed = BTreeSet::new();
+        for raw in references {
+            match SecretRef::parse(raw) {
+                Ok(reference) => {
+                    parsed.insert(reference);
+                }
+                Err(e) => {
+                    results.insert(raw.to_owned(), Err(e.into()));
+                }
+            }
+        }
+        let parsed: Vec<_> = parsed.into_iter().collect();
+        let values = self.resolve_many(&parsed, false);
+        results.extend(parsed.iter().map(|r| r.as_str().to_owned()).zip(values));
+        results
     }
 
     /// See [`Provider::locate`].

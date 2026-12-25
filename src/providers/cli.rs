@@ -5,8 +5,10 @@
 //! (exit 4). Stderr is classified into typed provider errors (unauthorized,
 //! not found, rate-limited) without ever leaking secret values.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use secrecy::zeroize::Zeroize;
 
@@ -22,7 +24,31 @@ pub struct CliSpec {
     pub args: fn(&SecretRef) -> Vec<String>,
     /// Turns the CLI's stdout (one trailing newline removed) into the value.
     pub extract: fn(&SecretRef, String) -> Result<String, ProviderError>,
+    /// Whether the vendor CLI tolerates other copies of itself running.
+    pub parallel: bool,
+    pub batch: Option<Batch>,
 }
+
+/// One vendor call that answers several references.
+pub struct Batch {
+    /// References with the same scope fit in one call; `None` never does.
+    scope: fn(&SecretRef) -> Option<String>,
+    /// Arguments and standard input. `mark` is random text, new for each call.
+    call: fn(&[&SecretRef], mark: &str) -> (Vec<String>, String),
+    /// `None` when the output is not what was asked for.
+    split: fn(&[&SecretRef], mark: &str, stdout: &str) -> Option<Printed>,
+}
+
+/// What the CLI would have printed for each reference on its own, or `None`
+/// when that is not certain and the reference must be asked again.
+type Printed = Vec<Option<String>>;
+
+/// Most bytes of references in one batch call, far below any argument limit
+/// and small enough for a pipe to take before the CLI reads it.
+const MAX_BATCH_BYTES: usize = 16 * 1024;
+
+/// Most copies of one vendor CLI running at the same time.
+const MAX_PARALLEL: usize = 8;
 
 fn plain(_: &SecretRef, stdout: String) -> Result<String, ProviderError> {
     Ok(stdout)
@@ -35,6 +61,52 @@ pub static OP: CliSpec = CliSpec {
     check_args: &["--version"],
     args: |r| vec!["read".into(), "--no-newline".into(), r.as_str().into()],
     extract: plain,
+    parallel: true,
+    batch: Some(OP_INJECT),
+};
+
+/// `op inject` fills a template read from standard input and prints it. It
+/// writes each value "exactly as it's stored" and fails as a whole when one
+/// reference does. The template is `mark {{ reference }} mark ... mark`: no
+/// value can contain a mark made after it was stored.
+/// https://www.1password.dev/cli/reference/commands/inject/
+const OP_INJECT: Batch = Batch {
+    // Templates expand `$VAR` and unescape quotes, and `?attribute=otp` asks
+    // for a code that changes: only the plain documented characters go in.
+    scope: |r| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "-_. ".contains(c);
+        r.segments()
+            .iter()
+            .all(|s| s.trim() == s && s.chars().all(plain))
+            .then(String::new)
+    },
+    call: |references, mark| {
+        let mut template = mark.to_owned();
+        for reference in references {
+            template.push_str(&format!("{{{{ {reference} }}}}{mark}"));
+        }
+        (vec!["inject".into()], template)
+    },
+    split: |references, mark, stdout| {
+        let parts: Vec<_> = stdout.split(mark).collect();
+        let [before, values @ .., after] = parts.as_slice() else {
+            return None;
+        };
+        if !before.is_empty() || !after.trim().is_empty() || values.len() != references.len() {
+            return None;
+        }
+        let certain = |reference: &SecretRef, value: &str| {
+            // A tag left as it was, or bytes `op` could not print as text.
+            !value.is_empty() && !value.contains(reference.as_str()) && !value.contains('\u{FFFD}')
+        };
+        Some(
+            references
+                .iter()
+                .zip(values)
+                .map(|(r, value)| certain(r, value).then(|| (*value).to_owned()))
+                .collect(),
+        )
+    },
 };
 
 pub static BWS: CliSpec = CliSpec {
@@ -52,6 +124,8 @@ pub static BWS: CliSpec = CliSpec {
         ]
     },
     extract: bws_field,
+    parallel: true,
+    batch: None,
 };
 
 /// `bws secret get -o json` prints the whole secret object; pick the field
@@ -158,6 +232,47 @@ pub static DOPPLER: CliSpec = CliSpec {
         ]
     },
     extract: plain,
+    parallel: true,
+    batch: Some(DOPPLER_GET),
+};
+
+/// `doppler secrets get A B --json` asks the API for those names only and
+/// prints `{"A": {"computed": ...}}`; one missing name fails the call.
+/// https://github.com/DopplerHQ/cli/blob/master/pkg/cmd/secrets.go
+const DOPPLER_GET: Batch = Batch {
+    scope: |r| Some(r.segments()[..2].join("/")),
+    call: |references, _| {
+        let mut args = (DOPPLER.args)(references[0]);
+        args.splice(2..3, references.iter().map(|r| r.segments()[2].clone()));
+        args.pop();
+        args.push("--json".into());
+        (args, String::new())
+    },
+    split: |references, _, stdout| {
+        let Ok(serde_json::Value::Object(mut secrets)) = serde_json::from_str(stdout) else {
+            return None;
+        };
+        let values = references
+            .iter()
+            .map(|r| {
+                let value = secrets.get_mut(&r.segments()[2])?.get_mut("computed")?;
+                match value.take() {
+                    // `--plain` ends the value with a newline.
+                    serde_json::Value::String(mut text) if !text.contains('\u{FFFD}') => {
+                        let line = format!("{text}\n");
+                        text.zeroize();
+                        Some(line)
+                    }
+                    other => {
+                        wipe(other);
+                        None
+                    }
+                }
+            })
+            .collect();
+        wipe(serde_json::Value::Object(secrets));
+        Some(values)
+    },
 };
 
 /// `infisical://<project-id>/<environment>/[<folder>/...]<NAME>`.
@@ -191,6 +306,24 @@ pub static INFISICAL: CliSpec = CliSpec {
         ]
     },
     extract: infisical_value,
+    // For a signed-in user every read rewrites a shared backup file in place,
+    // and offline reads are served from it (`WriteBackupSecrets`):
+    // https://github.com/Infisical/cli/blob/main/packages/util/secrets.go
+    parallel: false,
+    batch: Some(INFISICAL_GET),
+};
+
+/// `infisical secrets get A B` prints one array for all the names, each found
+/// or `*not found*`. Every call downloads the whole folder, even for one name.
+const INFISICAL_GET: Batch = Batch {
+    scope: |r| Some(r.segments()[..r.segments().len() - 1].join("/")),
+    call: |references, _| {
+        let mut args = (INFISICAL.args)(references[0]);
+        let names = references.iter().filter_map(|r| r.segments().last());
+        args.splice(3..4, names.cloned());
+        (args, String::new())
+    },
+    split: |references, _, stdout| Some(vec![Some(stdout.to_owned()); references.len()]),
 };
 
 /// JSON preserves empty/multiline values. The CLI represents missing names
@@ -226,6 +359,38 @@ fn infisical_value(reference: &SecretRef, mut stdout: String) -> Result<String, 
     })
 }
 
+type SecretResult = Result<SecretValue, ProviderError>;
+
+/// Drop a single trailing newline common in CLI output.
+fn without_newline(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
+}
+
+/// Split `group` into calls of at most [`MAX_BATCH_BYTES`]. A reference that
+/// would be alone in its call gains nothing from it and is left out.
+fn batches(references: &[SecretRef], group: &[usize]) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut bytes = MAX_BATCH_BYTES;
+    for &i in group {
+        // The mark and the braces around each reference count too.
+        let size = references[i].as_str().len() + 64;
+        if bytes + size > MAX_BATCH_BYTES {
+            batches.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += size;
+        batches.last_mut().expect("just pushed").push(i);
+    }
+    batches.retain(|batch| batch.len() > 1);
+    batches
+}
+
 pub struct Cli {
     spec: &'static CliSpec,
 }
@@ -247,37 +412,173 @@ impl Cli {
         })
     }
 
+    fn fetch(&self, reference: &SecretRef) -> SecretResult {
+        self.read(reference, self.start(&(self.spec.args)(reference), "")?)
+    }
+
+    fn read(&self, reference: &SecretRef, child: Child) -> SecretResult {
+        self.value(reference, self.finish(child)?)
+    }
+
+    fn value(&self, reference: &SecretRef, stdout: String) -> SecretResult {
+        let text = without_newline(stdout);
+        Ok(SecretValue::new((self.spec.extract)(reference, text)?))
+    }
+
+    /// Fetch what is left once a call has succeeded, with as few calls as
+    /// possible. `None` marks a reference to ask again alone.
+    fn fetch_rest(
+        &self,
+        references: &[SecretRef],
+        stop_at_error: bool,
+    ) -> Vec<Option<SecretResult>> {
+        let mut results: Vec<_> = references.iter().map(|_| None).collect();
+        if let Some(batch) = &self.spec.batch {
+            let mut scopes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (i, reference) in references.iter().enumerate() {
+                if let Some(scope) = (batch.scope)(reference) {
+                    scopes.entry(scope).or_default().push(i);
+                }
+            }
+            for group in scopes.values().flat_map(|all| batches(references, all)) {
+                match self.fetch_batch(batch, references, &group) {
+                    Ok(values) => {
+                        for (i, value) in group.into_iter().zip(values) {
+                            results[i] = value;
+                        }
+                    }
+                    // More calls at once would only make these worse.
+                    Err(ProviderErrorKind::Unauthorized | ProviderErrorKind::RateLimited) => {
+                        return results;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if self.spec.parallel {
+            let left: Vec<_> = (0..references.len())
+                .filter(|i| results[*i].is_none())
+                .collect();
+            let wanted: Vec<_> = left.iter().map(|i| references[*i].clone()).collect();
+            for (i, result) in left
+                .into_iter()
+                .zip(self.fetch_together(&wanted, stop_at_error))
+            {
+                results[i] = result;
+            }
+        }
+        results
+    }
+
+    fn fetch_batch(
+        &self,
+        batch: &Batch,
+        references: &[SecretRef],
+        group: &[usize],
+    ) -> Result<Vec<Option<SecretResult>>, ProviderErrorKind> {
+        let unusable = ProviderErrorKind::Unavailable;
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).map_err(|_| unusable)?;
+        let mark: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let wanted: Vec<_> = group.iter().map(|i| &references[*i]).collect();
+        let (args, input) = (batch.call)(&wanted, &mark);
+        let mut stdout = self
+            .start(&args, &input)
+            .and_then(|child| self.finish(child))
+            .map_err(|e| e.kind)?;
+        let printed = (batch.split)(&wanted, &mark, &stdout);
+        stdout.zeroize();
+        let values = wanted.iter().zip(printed.ok_or(unusable)?);
+        Ok(values
+            .map(|(reference, text)| {
+                let result = self.value(reference, text?);
+                let missing = matches!(&result, Err(e) if e.kind == ProviderErrorKind::NotFound);
+                (result.is_ok() || missing).then_some(result)
+            })
+            .collect())
+    }
+
+    /// Fetch `references` in order with up to [`MAX_PARALLEL`] CLIs running.
+    /// After any failure other than a missing secret (session expired,
+    /// throttled, no more processes) nothing new starts. `None`, or a result
+    /// that is not there, marks a reference to ask again alone. With
+    /// `stop_at_error` a missing secret stops the rest too.
+    fn fetch_together(
+        &self,
+        references: &[SecretRef],
+        stop_at_error: bool,
+    ) -> Vec<Option<SecretResult>> {
+        let mut results = Vec::with_capacity(references.len());
+        let mut waiting = references.iter();
+        let mut running = VecDeque::new();
+        let mut stop = false;
+        loop {
+            while !stop && running.len() < MAX_PARALLEL {
+                let Some(reference) = waiting.next() else {
+                    break;
+                };
+                match self.start(&(self.spec.args)(reference), "") {
+                    Ok(child) => running.push_back((reference, child)),
+                    Err(_) => stop = true,
+                }
+            }
+            let Some((reference, child)) = running.pop_front() else {
+                return results;
+            };
+            let result = self.read(reference, child);
+            let missing = matches!(&result, Err(e) if e.kind == ProviderErrorKind::NotFound);
+            stop |= result.is_err() && (stop_at_error || !missing);
+            results.push((result.is_ok() || missing).then_some(result));
+        }
+    }
+
     fn run(&self, args: &[String]) -> Result<String, ProviderError> {
+        Ok(without_newline(self.finish(self.start(args, "")?)?))
+    }
+
+    fn start(&self, args: &[String], input: &str) -> Result<Child, ProviderError> {
         let exe = self.which()?;
-        let mut output = Command::new(&exe)
+        let mut child = Command::new(&exe)
             .args(args)
-            .stdin(Stdio::null())
-            .output()
+            .stdin(if input.is_empty() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 ProviderError::new(
                     ProviderErrorKind::Unavailable,
                     format!("cannot run {}: {e}", exe.display()),
                 )
             })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // A CLI that ended early says why in its exit code and output.
+            let _ = stdin.write_all(input.as_bytes());
+        }
+        Ok(child)
+    }
+
+    fn finish(&self, child: Child) -> Result<String, ProviderError> {
+        let mut output = child.wait_with_output().map_err(|e| {
+            ProviderError::new(
+                ProviderErrorKind::Unavailable,
+                format!("cannot run {}: {e}", self.spec.binary),
+            )
+        })?;
         if output.status.success() {
             output.stderr.zeroize();
             let text = String::from_utf8(std::mem::take(&mut output.stdout));
-            let mut text = text.map_err(|e| {
+            return text.map_err(|e| {
                 let mut bytes = e.into_bytes();
                 bytes.zeroize();
                 ProviderError::new(
                     ProviderErrorKind::Unavailable,
                     format!("{} returned a value that is not UTF-8", self.spec.binary),
                 )
-            })?;
-            // Drop a single trailing newline common in CLI output.
-            if text.ends_with('\n') {
-                text.pop();
-                if text.ends_with('\r') {
-                    text.pop();
-                }
-            }
-            return Ok(text);
+            });
         }
 
         output.stdout.zeroize();
@@ -365,9 +666,40 @@ impl Provider for Cli {
     }
 
     fn resolve(&mut self, reference: &SecretRef) -> Result<SecretValue, MusterError> {
-        let args = (self.spec.args)(reference);
-        let stdout = self.run(&args)?;
-        Ok(SecretValue::new((self.spec.extract)(reference, stdout)?))
+        Ok(self.fetch(reference)?)
+    }
+
+    /// One call at a time until one succeeds: the first may ask the user to
+    /// unlock the vendor's app, and only after that do the others reuse the
+    /// session instead of each opening a prompt of its own. The rest then go
+    /// in batches or run together. An access or availability error is reported
+    /// only from a call for that one reference with nothing running beside it.
+    fn resolve_many(
+        &mut self,
+        references: &[SecretRef],
+        stop_at_error: bool,
+    ) -> Vec<Result<SecretValue, MusterError>> {
+        let mut results = Vec::with_capacity(references.len());
+        let mut tried_rest = false;
+        let mut rest = Vec::new().into_iter();
+        for (i, reference) in references.iter().enumerate() {
+            let result = match rest.next().flatten() {
+                Some(result) => result,
+                None => self.fetch(reference),
+            };
+            let ok = result.is_ok();
+            results.push(result.map_err(MusterError::from));
+            if stop_at_error && !ok {
+                break;
+            }
+            if ok && !tried_rest {
+                tried_rest = true;
+                rest = self
+                    .fetch_rest(&references[i + 1..], stop_at_error)
+                    .into_iter();
+            }
+        }
+        results
     }
 }
 
