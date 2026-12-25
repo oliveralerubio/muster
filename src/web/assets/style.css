@@ -808,6 +808,8 @@ input[type="checkbox"], input[type="radio"] {
   box-shadow: none;
 }
 
+.table-more { margin-top: var(--space-xs); }
+
 /* Short tables share the full container width; only the first column is pinned. */
 .table-wrap.narrow th:first-child,
 .table-wrap.narrow td:first-child {

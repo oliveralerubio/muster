@@ -172,11 +172,19 @@ pub fn member_recipients(manifest: &Manifest, member: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls to [`group_recipients`] on this thread.
+    pub(crate) static EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Recipients of vault group `group`: its declared readers (resolved
 /// recursively) or, for an undeclared group, the fleet machines allowed by
 /// `explicit_readers`. The Cloud key reads groups listed in `[cloud].groups`,
 /// and the recovery key reads every group.
 pub fn group_recipients(manifest: &Manifest, group: &str) -> Vec<String> {
+    #[cfg(test)]
+    EXPANSIONS.with(|n| n.set(n.get() + 1));
     let mut out = Vec::new();
     if manifest.groups.contains_key(group) {
         let mut seen = BTreeSet::new();
@@ -586,6 +594,7 @@ pub fn record_applied(ctx: &Context, result: &Value) -> Result<bool, MusterError
 pub fn drift(config_dir: &Path, manifest: &Manifest) -> Value {
     let declared =
         |p: &Option<String>| p.as_ref().is_none_or(|p| manifest.profiles.contains_key(p));
+    let groups = layer::GroupProfiles::new(manifest);
     let mut machines = Vec::new();
     for (name, m) in &manifest.machines {
         let member = owner_of(manifest, name);
@@ -598,7 +607,7 @@ pub fn drift(config_dir: &Path, manifest: &Manifest) -> Value {
         } else {
             match &m.applied_profile {
                 None => Some("profile_not_applied"),
-                Some(d) if *d != layer::digest(config_dir, manifest, name) => {
+                Some(d) if *d != layer::digest_in(config_dir, manifest, &groups, name) => {
                     Some("profile_outdated")
                 }
                 Some(_) => None,

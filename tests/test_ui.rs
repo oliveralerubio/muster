@@ -1,8 +1,9 @@
 use crate::support;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -279,6 +280,156 @@ fn ui_doctor_uses_only_the_simulated_machine_path() {
         .iter()
         .any(|d| d["code"] == "missing_binary" && d["path"] == "claude"));
     assert_eq!(api["ok"], true);
+}
+
+/// A secret manager that hangs. Returns the file it creates once it runs, and
+/// the one that lets it end (it gives up alone if the test does).
+fn hanging_secret_manager(env: &support::MusterEnv) -> (PathBuf, PathBuf) {
+    for tool in ["touch", "sleep"] {
+        env.link_system_exe(tool);
+    }
+    let (started, gate) = (env.path().join("started"), env.path().join("gate"));
+    env.fake_exe(
+        "op",
+        &format!(
+            "touch '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\necho 2.30.0",
+            started.display(),
+            gate.display()
+        ),
+    );
+    (started, gate)
+}
+
+/// Send a request without waiting for its reply.
+fn send(ui: &Ui, cookie: &str, method: &str, path: &str, body: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(&ui.address).unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nCookie: {cookie}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        ui.address,
+        body.len()
+    )
+    .unwrap();
+    stream
+}
+
+fn receive(mut stream: TcpStream) -> String {
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+fn wait_for(file: &Path) {
+    while !file.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The panel answers quick reads while a command runs, and a change sent
+/// meanwhile still waits for that command. Nothing here is timed: the slow
+/// command ends only once the quick answers have arrived.
+#[test]
+fn ui_quick_reads_do_not_wait_for_a_running_command() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (started, gate) = hanging_secret_manager(&env);
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let manifest = env.config_dir().join("muster.toml");
+
+    let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
+    wait_for(&started);
+    let set = r#"{"name":"queued","toml":"","confirm":true}"#;
+    let change = send(&ui, &cookie, "POST", "/api/profile/set", set);
+
+    for path in [
+        "/",
+        "/style.css",
+        "/app.js",
+        "/api/onboarding",
+        "/api/machines",
+    ] {
+        let (status, _, body) = ui.request("GET", path, Some(&cookie), None);
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    // Checked before anything waits: a bad request is refused at once.
+    let (status, _, _) = ui.request("GET", "/api/status", None, None);
+    assert_eq!(status, 401);
+    assert!(
+        !std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("queued"),
+        "a change never runs next to another command"
+    );
+
+    std::fs::write(&gate, "").unwrap();
+    assert!(receive(slow).starts_with("HTTP/1.1 200"));
+    let change = receive(change);
+    assert!(change.starts_with("HTTP/1.1 200"), "{change}");
+    let (_, _, body) = ui.request("GET", "/api/profiles", Some(&cookie), None);
+    assert!(body.contains("queued"), "{body}");
+}
+
+/// What each quick route answers.
+fn quick_answers(ui: &mut Ui, cookie: &str) -> Vec<(String, String)> {
+    [
+        "agents",
+        "machines",
+        "members",
+        "groups",
+        "profiles",
+        "profile?name=p",
+        "mcp-servers",
+        "schedule",
+        "history",
+        "proposals",
+        "connections",
+        "connection/providers",
+        "skills/files?name=demo",
+        "skills/file?name=demo&path=SKILL.md",
+    ]
+    .iter()
+    .map(|route| {
+        let path = format!("/api/{route}");
+        let (status, _, body) = ui.request("GET", &path, Some(cookie), None);
+        assert_eq!(status, 200, "{path}: {body}");
+        (path, body)
+    })
+    .collect()
+}
+
+/// Beside a running command a quick read skips the guard. It must answer as it
+/// does alone, also in a repo from before signed fleet states, which neither
+/// way migrates.
+#[test]
+fn ui_quick_reads_answer_the_same_beside_a_running_command() {
+    for legacy in [false, true] {
+        let env = support::MusterEnv::new();
+        env.run(&["--yes", "init"]).assert().success();
+        env.run(&["--yes", "profile", "set", "p", "--toml", ""])
+            .assert()
+            .success();
+        let skill = env.config_dir().join("skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let state = env.config_dir().join("fleet.state.json");
+        if legacy {
+            std::fs::remove_file(&state).unwrap();
+            std::fs::remove_file(env.path().join(".local/state/muster/trust.json")).unwrap();
+        }
+        let (started, gate) = hanging_secret_manager(&env);
+        let mut ui = Ui::start(&env);
+        let cookie = ui.session();
+
+        let alone = quick_answers(&mut ui, &cookie);
+        let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
+        wait_for(&started);
+        assert_eq!(quick_answers(&mut ui, &cookie), alone, "legacy: {legacy}");
+        std::fs::write(&gate, "").unwrap();
+        assert!(receive(slow).starts_with("HTTP/1.1 200"));
+        assert_eq!(state.exists(), !legacy, "a read never migrates the repo");
+    }
 }
 
 #[test]
@@ -1860,6 +2011,119 @@ fn history_is_a_registry_command_matching_the_web_route() {
     assert!(web["result"]["generations"].as_array().is_some());
 }
 
+/// State with 30 generations and 200 events, plus one torn log line that
+/// `history` has always skipped. Generation 23 is a copied folder whose file
+/// still says 1: folders, not files, number the generations.
+fn long_history(env: &support::MusterEnv) -> std::path::PathBuf {
+    env.run(&["--yes", "init"]).assert().success();
+    let state = env.path().join(".local/state/muster");
+    for n in 1..=30 {
+        let dir = state.join(format!("generations/{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let generation = json!({
+            "number": if n == 23 { 1 } else { n }, "created_at": "2026-12-01T10:00:00Z", "kind": "apply",
+            "files": {}, "approved": {}, "backups": [],
+        });
+        std::fs::write(dir.join("generation.json"), generation.to_string()).unwrap();
+    }
+    let mut log = String::from("{\"at\":\"2026{\"at\":\"2026-12-01T10:00:00Z\"}\n");
+    for n in 1..=200 {
+        let event = json!({
+            "at": "2026-12-01T10:00:00Z", "action": "secret.get",
+            "subject": format!("app/{n}"), "actor": "box",
+        });
+        log += &format!("{event}\n");
+    }
+    std::fs::write(state.join("history.jsonl"), log).unwrap();
+    state
+}
+
+#[test]
+fn text_history_opens_only_the_generations_it_prints() {
+    let env = support::MusterEnv::new();
+    let state = long_history(&env);
+    // Reading any generation below the ten newest would fail the command.
+    for n in 1..=20 {
+        std::fs::write(state.join(format!("generations/{n}/generation.json")), "{").unwrap();
+    }
+    let out = env.run(&["history"]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("  #30   2026-12-01 10:00  apply  0 file(s)\n  #29 "));
+    assert!(
+        text.contains("  #21 ") && !text.contains("  #20 "),
+        "{text}"
+    );
+    assert!(text.contains("app/191 by box\n") && !text.contains("app/190 "));
+    // 20 generations and 190 events; the torn line is not an event.
+    assert!(text.contains("\n210 older entries hidden; "), "{text}");
+
+    let out = env.run(&["history", "--limit", "15"]).output().unwrap();
+    assert!(!out.status.success(), "a corrupt generation is not hidden");
+}
+
+#[test]
+fn limited_history_is_bounded_and_its_pages_reach_every_item() {
+    let env = support::MusterEnv::new();
+    long_history(&env);
+    let (_, full) = env.run_json(&["--format", "json", "history"]);
+    let full = full.result().clone();
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let mut get = |query: &str| {
+        let path = format!("/api/history?{query}");
+        let (status, web) = web_json(&mut ui, "GET", &path, &cookie, None);
+        assert_eq!(status, 200, "{web}");
+        web["result"].clone()
+    };
+    let first = get("limit=8");
+    assert_eq!(first["total"], json!({ "generations": 30, "events": 200 }));
+    assert_eq!(first["commits"], full["commits"]);
+    for list in ["generations", "events"] {
+        let mut page = first.clone();
+        let mut pages = Vec::new();
+        loop {
+            let items = page[list].as_array().unwrap().clone();
+            assert!(items.len() <= 8, "{page}");
+            pages.push(items);
+            let Some(cursor) = page["older"][list].as_str() else {
+                break;
+            };
+            page = get(&format!("limit=8&before={}", cursor.replace(':', "%3A")));
+        }
+        let paged: Vec<Value> = pages.into_iter().rev().flatten().collect();
+        let mut all = full[list].as_array().unwrap().clone();
+        if list == "generations" {
+            for generation in &mut all {
+                let generation = generation.as_object_mut().unwrap();
+                let files = generation.remove("files").unwrap();
+                generation.insert("file_count".into(), files.as_array().unwrap().len().into());
+            }
+        }
+        assert_eq!(paged, all);
+    }
+}
+
+#[test]
+fn history_rejects_paging_it_cannot_do() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    for args in [
+        &["--limit", "0"][..],
+        &["--limit", "5", "--before", "events:1"],
+        &["--format", "json", "--before", "events:1"],
+        &["--format", "json", "--limit", "5", "--before", "secrets:1"],
+        &["--format", "json", "--limit", "5", "--before", "events:-1"],
+    ] {
+        let out = env.run(&[&["history"], args].concat()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+    }
+}
+
 #[test]
 fn web_secret_write_matches_cli_stdin_write() {
     let cli_env = support::MusterEnv::new();
@@ -1993,6 +2257,33 @@ fn web_import_agents_route_matches_cli() {
         std::fs::read_to_string(env.config_dir().join("AGENTS.md")).unwrap(),
         "Be kind.\n"
     );
+}
+
+/// A reference file that is not UTF-8 makes reading it fail: the managed
+/// skill would then count as an unmanaged one.
+#[test]
+fn ui_onboarding_does_not_read_skill_contents() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    for skill in [
+        env.config_dir().join("skills/mine"),
+        env.home.path().join(".claude/skills/mine"),
+    ] {
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: mine\ndescription: Mine\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("blob.bin"), [0xff]).unwrap();
+    }
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let (status, _, body) = ui.request("GET", "/api/onboarding", Some(&cookie), None);
+    assert_eq!(status, 200, "{body}");
+    let reply: Value = serde_json::from_str(&body).expect("onboarding JSON");
+    assert_eq!(reply["result"]["unmanaged_skills_count"], 0, "{reply}");
+    assert_eq!(reply["result"]["has_agent_config"], true, "{reply}");
 }
 
 #[test]

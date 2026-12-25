@@ -14,14 +14,17 @@
 //! redacts every value as `<redacted:REF>` and hides removed lines of files
 //! that hold secrets.
 
+mod batch;
 pub(crate) mod diff;
 pub mod dotfiles;
 pub mod effective;
 pub mod layer;
 pub(crate) mod ownership;
+mod pinned;
 pub(crate) mod stat_cache;
 pub(crate) mod store;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -129,9 +132,13 @@ pub struct Plan {
     layers: Vec<layer::Layer>,
     /// Codex hooks to mark trusted once applied.
     codex_hooks: Option<adapters::codex_trust::HookTrust>,
-    /// Whether this plan only uses local/vault inputs (no dynamic `env://`,
-    /// external CLI providers, or `muster.lock` agent binary pins).
+    /// Whether this plan only uses local/vault inputs (no dynamic `env://` or
+    /// external CLI providers) and every pinned agent is the pinned artifact.
     cacheable_inputs: bool,
+    /// Files and folders this plan read where the manifest places them.
+    declared_sources: Vec<PathBuf>,
+    /// When a global plan of every agent started.
+    started: Option<stat_cache::Started>,
     /// Diagnostic index on `ctx` when `plan()` started.
     diag_start: usize,
     /// Diagnostic index on `ctx` when `plan()` finished.
@@ -259,6 +266,9 @@ pub fn try_converged_fast_path(
         return None;
     }
     let hit = stat_cache::try_load(ctx, dry_run)?;
+    if !pinned::still_installed(ctx) {
+        return None;
+    }
     if !dry_run
         && hit
             .apply_diagnostics
@@ -287,6 +297,8 @@ pub fn try_converged_fast_path(
 /// diagnostics; the other adapters are still planned.
 pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     let diag_start = ctx.diagnostics().len();
+    let started = (options.target == Target::Global && options.agent.is_none())
+        .then(stat_cache::Started::now);
     let manifest = Manifest::load(&ctx.config_dir)?;
     let layers = match &options.target {
         Target::Global => layer::global_layers(
@@ -481,6 +493,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
             }
         }
     }
+    drop(secret_providers);
     // Grants come only from the config repo's manifest: a project's own
     // `.muster/muster.toml` cannot grant itself secrets.
     let project = match &options.target {
@@ -771,9 +784,19 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
                     .disabled("mcp", BUILTIN_MCP_NAME, adapter.id)
                     .is_none()
             {
+                // Unreadable files are reported when the adapter is planned.
+                let current: Current = adapter
+                    .files
+                    .iter()
+                    .filter_map(|file| {
+                        let path = roots.locate(file, &options.target)?;
+                        Some((file.path, read_optional(&path).ok()??))
+                    })
+                    .collect();
+                let command = kept_builtin_mcp_command(adapter, &current, command, false);
                 agent_mcp.insert(
                     BUILTIN_MCP_NAME.to_owned(),
-                    builtin_mcp_server(command, adapter.id),
+                    builtin_mcp_server(&command, adapter.id),
                 );
             }
         }
@@ -1011,6 +1034,7 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
     if let Some(declared) = declared_dotfiles {
         dotfiles::approvals(&entries, &declared, &ours, &mut approved, &mut approvals);
     }
+    let declared_sources = declared_sources(&ctx.config_dir, &manifest, &merged)?;
     let bin_dir = installer::bin_dir()?;
     let installs = agent_installs(ctx, options.agent, &bin_dir)?;
     for (agent, pin) in &installs {
@@ -1040,12 +1064,14 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         }
     }
 
-    let has_agent_pins = installer::Lock::load_or_default(&ctx.config_dir)
-        .map(|l| !l.agents.is_empty())
-        .unwrap_or(true);
     let cacheable_inputs = options.target == Target::Global
         && options.agent.is_none()
-        && !has_agent_pins
+        && installs.is_empty()
+        // A skills folder that is the whole repo would include its `.git`.
+        && [merged.skills_path()?, merged.subagents_path()?]
+            .iter()
+            .flatten()
+            .all(|dir| *dir != ctx.config_dir)
         && secrets
             .keys()
             .all(|k| k.starts_with("native://") || k.starts_with("existing:"))
@@ -1059,8 +1085,11 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         && merged
             .ai_providers
             .values()
-            .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")));
+            .all(|p| p.key.as_deref().is_none_or(|k| k.starts_with("native://")))
+        // Last: it may read whole executables.
+        && pinned::verify(ctx);
     let diag_end = ctx.diagnostics().len();
+    interrupt_sync("after-plan");
 
     Ok(Plan {
         target: options.target.clone(),
@@ -1077,9 +1106,32 @@ pub fn plan(ctx: &mut Context, options: &Options) -> Result<Plan, MusterError> {
         layers,
         codex_hooks,
         cacheable_inputs,
+        declared_sources,
+        started,
         diag_start,
         diag_end,
     })
+}
+
+/// What a global plan reads at the paths the manifest declares, which may be
+/// outside the folders the stat cache always watches.
+fn declared_sources(
+    config_dir: &Path,
+    manifest: &Manifest,
+    merged: &layer::Merged,
+) -> Result<Vec<PathBuf>, MusterError> {
+    let instructions = merged.instructions_path()?.0;
+    let mut sources: Vec<PathBuf> = adapters::ADAPTERS
+        .iter()
+        .map(|adapter| instructions.with_file_name(format!("AGENTS.{}.md", adapter.id)))
+        .collect();
+    // Listed to warn about overlays of unknown agents.
+    sources.extend(instructions.parent().map(Path::to_path_buf));
+    sources.push(instructions);
+    sources.extend(merged.skills_path()?);
+    sources.extend(merged.subagents_path()?);
+    sources.extend(manifest.files.values().map(|f| config_dir.join(&f.source)));
+    Ok(sources)
 }
 
 /// The hooks the Codex adapter writes for `target`, if any.
@@ -1226,9 +1278,8 @@ fn left_behind(
                     .map(|key| key[..key.len() - 1].to_vec()),
             );
     }
-    let version = adapters::definitions::installed_version(adapter)
-        .map(adapters::definitions::format_version)
-        .unwrap_or_else(|| "as installed".into());
+    // Asked for on the first key to report: reading it launches the agent.
+    let mut installed: Option<String> = None;
     let mut diagnostics = Vec::new();
     for (old, (format, parents, new)) in candidates {
         let Some(text) = read_optional(&old)? else {
@@ -1240,6 +1291,11 @@ fn left_behind(
             if keys.is_empty() {
                 continue;
             }
+            let version = installed.get_or_insert_with(|| {
+                adapters::definitions::installed_version(adapter)
+                    .map(adapters::definitions::format_version)
+                    .unwrap_or_else(|| "as installed".into())
+            });
             let instead = new
                 .as_ref()
                 .map(|new| format!(" (it reads {})", new.display()))
@@ -1857,7 +1913,7 @@ impl Plan {
     /// Persist a stat-cache entry when this plan represents a converged Global
     /// run with no pending changes, approvals, or failures.
     pub fn maybe_save_stat_cache(&self, ctx: &Context, json_value: &Value, include_apply: bool) {
-        let Some(generation) = self.base_generation() else {
+        let (Some(generation), Some(started)) = (self.base_generation(), &self.started) else {
             return;
         };
         if !self.cacheable_inputs
@@ -1868,6 +1924,7 @@ impl Plan {
             || !self.approvals.is_empty()
             || self.agents.values().any(Option::is_some)
             || (!include_apply && self.codex_hooks.is_some())
+            || self.entries.iter().any(|e| e.before.is_none())
         {
             return;
         }
@@ -1888,7 +1945,8 @@ impl Plan {
             &plan_diagnostics,
             &apply_diagnostics,
             &targets,
-            &[],
+            &self.declared_sources,
+            started,
         );
     }
 
@@ -1991,6 +2049,22 @@ pub(crate) fn interrupted(state_dir: &std::path::Path) -> bool {
     store::recovery::interrupted(state_dir)
 }
 
+/// How long one sync may spend on the file copies of old generations.
+#[cfg(all(feature = "native", unix))]
+const SHARING_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Replace some of the file copies old generations hold with links to one shared
+/// file. Only under the mutation lock; it never fails the command.
+#[cfg(all(feature = "native", unix))]
+pub(crate) fn share_generation_files(ctx: &Context) {
+    if ctx.dry_run || ctx.read_only || !crate::lock::held_by_this_thread() {
+        return;
+    }
+    for note in store::share::run(&ctx.state_dir, SHARING_BUDGET) {
+        ctx.detail(&note);
+    }
+}
+
 /// Apply a plan: approvals, backups, atomic writes, ownership records and a
 /// new generation. With `--dry-run` this only reports the plan. Returns the
 /// plan JSON with `applied`/`generation` filled in.
@@ -2091,7 +2165,9 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
     };
     let mut pending = Applying::begin(&ctx.state_dir, &key, &plan.approved)?;
     let mut failed: BTreeSet<&'static str> = BTreeSet::new();
+    let mut batch = batch::Batch::new(confine);
     for (index, entry) in plan.entries.iter().enumerate() {
+        batch.prepare(&mut pending, &plan.entries, index, &next, &failed)?;
         let path = entry.path.to_string_lossy();
         let record = next.files.get(path.as_ref());
         if entry.action() == Action::Unchanged {
@@ -2104,18 +2180,36 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                     }
                 }
                 let change = pending.stage(index, &entry.path, Effect::RecordOnly, record, None)?;
+                interrupt_sync("staged");
                 change.ready()?;
+                interrupt_sync("ready");
                 change.complete()?;
+                interrupt_sync("done");
             }
             continue;
         }
         if entry.agents.iter().any(|a| failed.contains(a)) {
             restore_record(&mut next, &base_state, entry);
+            if let Some(change) = batch.take(index) {
+                batch.cancel(&change, &entry.path)?;
+            }
             continue;
         }
-        let mut staged = None;
+        let mut staged = batch.take(index);
         let result = (|| {
             check_symlinks(&entry.path, confine)?;
+            if let (Some(change), Some(after)) = (&staged, &entry.after) {
+                return write_file_with_permissions(
+                    &entry.path,
+                    after,
+                    entry.private,
+                    entry.executable,
+                    confine,
+                    None,
+                    Some(change),
+                    true,
+                );
+            }
             let effect = if entry.after.is_some() {
                 Effect::replace(&entry.path)?
             } else {
@@ -2128,6 +2222,7 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                 record,
                 entry.before.as_deref(),
             )?);
+            interrupt_sync("staged");
             match &entry.after {
                 Some(after) => write_file_with_permissions(
                     &entry.path,
@@ -2141,9 +2236,11 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
                         .filter(|mode| mode.changed && entry.before == entry.after)
                         .map(|mode| mode.permissions.clone()),
                     Some(change),
+                    false,
                 ),
                 None => {
                     change.ready()?;
+                    interrupt_sync("ready");
                     crate::platform::fs::remove_file(&entry.path)
                         .map_err(|e| io_error(&entry.path, e))?;
                     // Whole files (skills) leave no empty skill directories.
@@ -2157,8 +2254,9 @@ pub fn apply(ctx: &mut Context, mut plan: Plan) -> Result<Value, MusterError> {
         if let Some(change) = staged {
             if result.is_ok() {
                 change.complete()?;
+                interrupt_sync("done");
             } else {
-                change.cancel(confine)?;
+                batch.cancel(&change, &entry.path)?;
             }
         }
         match result {
@@ -2296,10 +2394,29 @@ fn restore_record(next: &mut State, base: &State, entry: &Entry) {
 
 fn interrupt_sync(point: &str) {
     #[cfg(debug_assertions)]
-    if crate::platform::env::var_os("MUSTER_TEST_SYNC_CRASH").as_deref()
-        == Some(std::ffi::OsStr::new(point))
+    if let Ok(wanted) = crate::platform::env::var("MUSTER_TEST_SYNC_CRASH") {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(1);
+        // The name of a point, or `#7` for the seventh point of any name.
+        let step = STEP.fetch_add(1, Ordering::SeqCst);
+        if wanted == point || wanted == format!("#{step}") {
+            std::process::exit(86);
+        }
+    }
+    // `<point>:<file>`: create the file and wait until the test removes it.
+    #[cfg(debug_assertions)]
+    if let Some(marker) = crate::platform::env::var("MUSTER_TEST_SYNC_PAUSE")
+        .ok()
+        .as_deref()
+        .and_then(|pause| pause.strip_prefix(point)?.strip_prefix(':'))
     {
-        std::process::exit(86);
+        let _ = crate::platform::fs::write(marker, "");
+        for _ in 0..12_000 {
+            if !crate::platform::exists(Path::new(marker)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     let _ = point;
 }
@@ -2307,6 +2424,15 @@ fn interrupt_sync(point: &str) {
 /// Metadata of every generation (for history views); no file contents.
 pub fn generations(state_dir: &std::path::Path) -> Result<Vec<Value>, MusterError> {
     store::summaries(state_dir)
+}
+
+/// The newest `limit` generations numbered below `before`; see [`store::page`].
+pub(crate) fn generation_page(
+    state_dir: &std::path::Path,
+    limit: usize,
+    before: Option<u64>,
+) -> Result<(Vec<Value>, usize, Option<u64>), MusterError> {
+    store::page(state_dir, limit, before)
 }
 
 /// Restore the exact managed files of generation `n`; recorded as a new
@@ -2837,6 +2963,29 @@ fn builtin_mcp_command() -> Result<String, MusterError> {
     exe.into_os_string()
         .into_string()
         .map_err(|_| MusterError::Operational("Muster executable path is not valid UTF-8".into()))
+}
+
+/// `command`, unless `current` (the adapter's files) already starts this very
+/// executable by its full path: a timer and a terminal with another `PATH`
+/// would otherwise rewrite each other's files for ever. Only that path is kept.
+/// It names the binary that is running, while a bare `muster` that this `PATH`
+/// does not resolve to it could start anything.
+fn kept_builtin_mcp_command<'a>(
+    adapter: &Adapter,
+    current: &Current,
+    command: &'a str,
+    project: bool,
+) -> Cow<'a, str> {
+    if command == BUILTIN_MCP_NAME {
+        if let Some(exe) = crate::platform::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.into_os_string().into_string().ok())
+            .filter(|exe| effective::starts_builtin_mcp(adapter, current, exe, project))
+        {
+            return Cow::Owned(exe);
+        }
+    }
+    Cow::Borrowed(command)
 }
 
 fn builtin_mcp_server(command: &str, agent: &str) -> McpServer {
@@ -3520,9 +3669,13 @@ fn write_file(
     executable: bool,
     confine: Option<&Path>,
 ) -> Result<Written, MusterError> {
-    write_file_with_permissions(path, contents, private, executable, confine, None, None)
+    write_file_with_permissions(
+        path, contents, private, executable, confine, None, None, false,
+    )
 }
 
+/// `flushed`: the contents already are in the staged temporary, on disk.
+#[allow(clippy::too_many_arguments)]
 fn write_file_with_permissions(
     path: &Path,
     contents: &str,
@@ -3531,6 +3684,7 @@ fn write_file_with_permissions(
     confine: Option<&Path>,
     permissions: Option<crate::platform::fs::Permissions>,
     staged: Option<&Staged>,
+    flushed: bool,
 ) -> Result<Written, MusterError> {
     check_symlinks(path, confine)?;
     let symlink_target = crate::platform::fs::symlink_metadata(path)
@@ -3538,9 +3692,6 @@ fn write_file_with_permissions(
         .filter(|m| m.file_type().is_symlink())
         .map(|_| crate::platform::fs::read_link(path).map_err(|e| io_error(path, e)))
         .transpose()?;
-    if let Some(parent) = path.parent() {
-        crate::platform::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
-    }
     let tmp = if let Some(temporary) = staged.and_then(Staged::temporary) {
         temporary.to_path_buf()
     } else {
@@ -3550,26 +3701,16 @@ fn write_file_with_permissions(
         let _ = crate::platform::fs::remove_file(&tmp);
         tmp
     };
-    let mut options = crate::platform::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if let Some(permissions) = &permissions {
-            options.mode(permissions.mode() & if private { 0o700 } else { 0o666 });
-        } else if private {
-            // The plaintext never exists with looser permissions, even briefly.
-            options.mode(if executable { 0o700 } else { 0o600 });
-        }
+    if !flushed {
+        write_temporary(
+            path,
+            &tmp,
+            contents,
+            private,
+            executable,
+            permissions.as_ref(),
+        )?;
     }
-    let mut file = options.open(&tmp).map_err(|e| io_error(&tmp, e))?;
-    std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|e| io_error(&tmp, e))?;
-    if let Some(permissions) = permissions.as_ref().filter(|_| private) {
-        file.set_permissions(permissions.clone())
-            .map_err(|e| io_error(&tmp, e))?;
-    }
-    file.sync_all().map_err(|e| io_error(&tmp, e))?;
-    drop(file);
     if !private {
         let permissions = permissions.or_else(|| {
             if symlink_target.is_none() {
@@ -3609,7 +3750,10 @@ fn write_file_with_permissions(
         change.ready()?;
         interrupt_sync("before-file-rename");
     }
-    crate::platform::fs::rename(&tmp, path).map_err(|e| {
+    batch::trace("rename", path);
+    let renamed =
+        batch::fail_point("rename", path).and_then(|()| crate::platform::fs::rename(&tmp, path));
+    renamed.map_err(|e| {
         if staged.is_none() {
             let _ = crate::platform::fs::remove_file(&tmp);
         }
@@ -3622,6 +3766,44 @@ fn write_file_with_permissions(
         Some(target) => Written::ReplacedSymlink { target },
         None => Written::File,
     })
+}
+
+/// Create `tmp`, next to `path`, with the contents flushed to disk.
+fn write_temporary(
+    path: &Path,
+    tmp: &Path,
+    contents: &str,
+    private: bool,
+    executable: bool,
+    permissions: Option<&crate::platform::fs::Permissions>,
+) -> Result<(), MusterError> {
+    if let Some(parent) = path.parent() {
+        crate::platform::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
+    }
+    let mut options = crate::platform::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Some(permissions) = permissions {
+            options.mode(permissions.mode() & if private { 0o700 } else { 0o666 });
+        } else if private {
+            // The plaintext never exists with looser permissions, even briefly.
+            options.mode(if executable { 0o700 } else { 0o600 });
+        }
+    }
+    let mut file = options.open(tmp).map_err(|e| io_error(tmp, e))?;
+    std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|e| io_error(tmp, e))?;
+    if let Some(permissions) = permissions.filter(|_| private) {
+        file.set_permissions(permissions.clone())
+            .map_err(|e| io_error(tmp, e))?;
+    }
+    interrupt_sync("written");
+    batch::fail_point("flush", path).map_err(|e| io_error(tmp, e))?;
+    file.sync_all().map_err(|e| io_error(tmp, e))?;
+    batch::trace("flush", path);
+    interrupt_sync("flushed");
+    Ok(())
 }
 
 fn io_error(path: &Path, e: std::io::Error) -> MusterError {
