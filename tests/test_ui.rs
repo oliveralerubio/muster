@@ -42,13 +42,33 @@ impl Ui {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("muster"));
         command
             .args(["ui", "--no-open", "--port", "0"])
+            .stdin(Stdio::null());
+        Self::launch(env, command)
+    }
+
+    /// Like [`Ui::start`], on a terminal whose keyboard is the child's stdin.
+    #[cfg(target_os = "linux")]
+    fn start_on_a_terminal(env: &support::MusterEnv) -> Self {
+        env.link_system_exe("git");
+        let muster = assert_cmd::cargo::cargo_bin("muster");
+        let mut command = Command::new("/usr/bin/script");
+        command
+            .arg("-qec")
+            .arg(format!("'{}' ui --no-open --port 0", muster.display()))
+            .arg("/dev/null")
+            .env("SHELL", "/bin/sh")
+            .stdin(Stdio::piped());
+        Self::launch(env, command)
+    }
+
+    fn launch(env: &support::MusterEnv, mut command: Command) -> Self {
+        command
             .env("HOME", env.home.path())
             .env("XDG_CONFIG_HOME", env.home.path().join(".config"))
             .env("XDG_STATE_HOME", env.home.path().join(".local/state"))
             .env("XDG_DATA_HOME", env.home.path().join(".local/share"))
             .env("XDG_CACHE_HOME", env.home.path().join(".cache"))
             .env("PATH", &env.bin)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (key, _) in std::env::vars() {
@@ -71,7 +91,8 @@ impl Ui {
         }
         let (url, address) = parse_url(line.trim());
         let token = url.split("token=").nth(1).expect("URL token").to_string();
-        // Retain the startup pipe's reader through the child handle; the line is the contract.
+        // The line is the contract; a terminal goes on writing after it.
+        std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
         Self {
             child,
             token,
@@ -369,6 +390,119 @@ fn ui_quick_reads_do_not_wait_for_a_running_command() {
     assert!(change.starts_with("HTTP/1.1 200"), "{change}");
     let (_, _, body) = ui.request("GET", "/api/profiles", Some(&cookie), None);
     assert!(body.contains("queued"), "{body}");
+}
+
+/// The text of a request, for connections that send several at once.
+fn request_text(ui: &Ui, headers: &str, method: &str, path: &str, body: &str) -> String {
+    format!(
+        "{method} {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        ui.address,
+        body.len()
+    )
+}
+
+/// The status codes of the replies on `stream`, up to the one that closes it.
+fn codes(stream: TcpStream) -> Vec<u16> {
+    let mut raw = Vec::new();
+    let mut stream = stream;
+    stream.read_to_end(&mut raw).unwrap();
+    String::from_utf8_lossy(&raw)
+        .split("HTTP/1.1 ")
+        .skip(1)
+        .map(|reply| reply[..3].parse().unwrap())
+        .collect()
+}
+
+/// Several requests sent at once on one connection are answered in their
+/// order. The ones behind a slow command wait for it without holding up any
+/// other connection, whatever their reply is.
+#[test]
+fn ui_pipelined_requests_wait_without_holding_up_the_panel() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (started, gate) = hanging_secret_manager(&env);
+    let mut ui = Ui::start(&env);
+    let cookie = ui.session();
+    let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
+    wait_for(&started);
+
+    let signed = format!("Cookie: {cookie}\r\nContent-Type: application/json\r\n");
+    let set = r#"{"name":"piped","toml":"","confirm":true}"#;
+    let requests = [
+        request_text(&ui, &signed, "GET", "/api/status", ""),
+        request_text(&ui, &signed, "GET", "/style.css", ""),
+        request_text(&ui, &signed, "GET", "/nope", ""),
+        request_text(&ui, "", "GET", "/api/status", ""),
+        // Reading this body writes `100 Continue` first.
+        request_text(
+            &ui,
+            &format!("{signed}Expect: 100-continue\r\n"),
+            "POST",
+            "/api/profile/set",
+            set,
+        ),
+        request_text(&ui, &signed, "GET", "/api/profile?name=piped", ""),
+        request_text(
+            &ui,
+            &format!("{signed}Connection: close\r\n"),
+            "GET",
+            "/api/machines",
+            "",
+        ),
+    ];
+    let mut piped = TcpStream::connect(&ui.address).unwrap();
+    piped.write_all(requests.concat().as_bytes()).unwrap();
+
+    for _ in 0..10 {
+        for path in ["/style.css", "/api/machines", "/nope"] {
+            let (status, _, _) = ui.request("GET", path, Some(&cookie), None);
+            assert_eq!(status, if path == "/nope" { 404 } else { 200 });
+        }
+    }
+    std::fs::write(&gate, "").unwrap();
+    assert!(receive(slow).starts_with("HTTP/1.1 200"));
+    assert_eq!(codes(piped), [200, 200, 404, 401, 100, 200, 200, 200]);
+}
+
+/// Ctrl-D ends the panel once the running command has answered, whatever else
+/// waits: a connection with several requests, or one that never reads.
+#[cfg(target_os = "linux")]
+#[test]
+fn ui_ctrl_d_never_waits_for_a_reply() {
+    let env = support::MusterEnv::new();
+    env.run(&["--yes", "init"]).assert().success();
+    let (started, gate) = hanging_secret_manager(&env);
+    let mut ui = Ui::start_on_a_terminal(&env);
+    let cookie = ui.session();
+    let slow = send(&ui, &cookie, "GET", "/api/secret/check", "");
+    wait_for(&started);
+
+    let signed = format!("Cookie: {cookie}\r\n");
+    let mut piped = TcpStream::connect(&ui.address).unwrap();
+    let status = request_text(&ui, &signed, "GET", "/api/status", "");
+    let style = request_text(&ui, &signed, "GET", "/style.css", "");
+    piped.write_all((status + &style).as_bytes()).unwrap();
+    // More than the system keeps for a client that does not read.
+    let mut deaf = TcpStream::connect(&ui.address).unwrap();
+    let script = request_text(&ui, &signed, "GET", "/app.js", "");
+    deaf.write_all(script.repeat(200).as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut keyboard = ui.child.stdin.take().unwrap();
+    keyboard.write_all(b"\x04").unwrap();
+    keyboard.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(ui.child.try_wait().unwrap().is_none(), "a command runs");
+    std::fs::write(&gate, "").unwrap();
+    assert!(receive(slow).starts_with("HTTP/1.1 200"));
+    for _ in 0..300 {
+        if let Some(status) = ui.child.try_wait().unwrap() {
+            assert!(status.success(), "{status}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the panel still runs 30 s after Ctrl-D");
 }
 
 /// What each quick route answers.

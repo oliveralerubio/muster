@@ -19,16 +19,17 @@
 //!   the same slot from stdin via `--value-stdin`) and the normal `secret.add` /
 //!   `secret.rotate` handler runs; it never reaches ordinary parameters, the
 //!   `cli` footer, responses or history.
-//! - Two threads answer. The loop in `serve` checks every request, reads its
-//!   body and answers what is quick and only reads (assets, sign-in and
-//!   `QUICK`). Everything else runs on one worker, one command at a time and in
-//!   the order it came (`Queue`), so a slow command never holds up a quick read.
+//! - Two threads answer. The loop checks every request, reads its body and
+//!   answers what is quick and only reads (assets, sign-in and `QUICK`).
+//!   Everything else runs on one worker, one command at a time and in the order
+//!   it came (`Queue`), so a slow command never holds up a quick read. The loop
+//!   takes up a request only when it can answer it without waiting for the
+//!   worker (`Queue::receive`).
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -253,8 +254,10 @@ const QUICK: &[&str] = &[
 /// that is refused; a change never is: the loop itself waits. One browser holds
 /// about six requests open, so it cannot get there.
 const MAX_WAITING: usize = 64;
-/// Stack of the worker: what the main thread of a CLI run gets.
-const WORKER_STACK: usize = 8 * 1024 * 1024;
+/// Stack of the threads that run commands: what the main thread of a CLI run gets.
+const STACK: usize = 8 * 1024 * 1024;
+/// How long the end of the panel waits for the last replies to be read.
+const LAST_REPLIES: Duration = Duration::from_secs(2);
 
 /// Reference schemes the panel may reveal. `env://` is excluded: it would read
 /// the panel process's own environment.
@@ -310,17 +313,13 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
     }
 
     let server = Arc::new(server);
-    let stop = Arc::new(AtomicBool::new(false));
     let queue = Arc::new(Queue::default());
     if std::io::stdin().is_terminal() {
         // Ctrl-D ends the session like Ctrl-C does, once the running command ends.
-        let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-        let queue = Arc::clone(&queue);
+        let end = End(Arc::clone(&server), Arc::clone(&queue));
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            stop.store(true, Ordering::SeqCst);
-            queue.stop();
-            server.unblock();
+            drop(end);
         });
     }
 
@@ -329,48 +328,58 @@ pub fn serve(ctx: &Context, port: Option<u16>, open: bool) -> Result<Value, Must
         state_dir: ctx.state_dir.clone(),
         attempts: Arc::default(),
     });
-    let worker = {
-        let (api, queue) = (Arc::clone(&api), Arc::clone(&queue));
-        let (server, stop) = (Arc::clone(&server), Arc::clone(&stop));
-        std::thread::Builder::new()
-            .name("commands".into())
-            .stack_size(WORKER_STACK)
-            .spawn(move || {
-                let work = std::panic::AssertUnwindSafe(|| queue.work(&api));
-                let ended = std::panic::catch_unwind(work);
-                // A panic ends the panel, as it does on the main thread.
-                queue.stop();
-                stop.store(true, Ordering::SeqCst);
-                server.unblock();
-                if let Err(panic) = ended {
-                    std::panic::resume_unwind(panic);
-                }
-            })
-            .map_err(|e| MusterError::Operational(format!("cannot start a thread: {e}")))?
-    };
     let mut ui = Ui {
         port,
         token: Some(token),
         sessions: load_sessions(&ctx.state_dir),
-        api,
+        api: Arc::clone(&api),
         queue: Arc::clone(&queue),
     };
-    while !stop.load(Ordering::SeqCst) {
-        match server.recv() {
-            Ok(request) => ui.handle(request),
-            Err(_) => break,
+    start("commands", &server, &queue, move |server, queue| {
+        queue.work(server, &api);
+    })?;
+    start("requests", &server, &queue, move |server, queue| {
+        while let Some(request) = queue.receive(server) {
+            ui.handle(request);
         }
-    }
-    // The running command ends and answers; what waits behind it never starts.
-    queue.stop();
-    if let Err(panic) = worker.join() {
-        std::panic::resume_unwind(panic);
-    }
-    // Its clients see the panel go away when the process ends. Dropped here,
-    // each request would get an empty reply, which a view shows as no data.
-    std::mem::forget(queue);
+    })?;
+    let ended = queue.wait_until_over();
+    // The clients still waiting see the panel go away when the process ends.
+    // Dropped here, each request would get an empty reply, which a view shows as
+    // no data, and a client that does not read could hold up the end.
+    std::mem::forget((server, queue));
     let _ = std::fs::remove_file(ctx.state_dir.join(INSTANCE_FILE));
-    Ok(Value::Null)
+    ended.map(|()| Value::Null)
+}
+
+/// Ends the panel when dropped: a thread of it finished, or the user is done.
+struct End(Arc<Server>, Arc<Queue>);
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.1.stop();
+        self.0.unblock();
+    }
+}
+
+/// Run `body` on a thread of its own; the panel ends when it does.
+fn start(
+    name: &str,
+    server: &Arc<Server>,
+    queue: &Arc<Queue>,
+    body: impl FnOnce(&Server, &Queue) + Send + 'static,
+) -> Result<(), MusterError> {
+    let end = End(Arc::clone(server), Arc::clone(queue));
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let run = std::panic::AssertUnwindSafe(|| body(&end.0, &end.1));
+            let panicked = std::panic::catch_unwind(run).is_err();
+            end.1.finished(panicked);
+        })
+        .map(|_| ())
+        .map_err(|e| MusterError::Operational(format!("cannot start a thread: {e}")))
 }
 
 /// Print the login line (`url` alone as text, standard envelope as JSON).
@@ -557,6 +566,20 @@ struct Job {
     cookie: Option<String>,
 }
 
+impl Job {
+    fn client(&self) -> Client {
+        client(&self.request)
+    }
+}
+
+/// The connection a request came on. Replies leave it in the order of its
+/// requests: writing one waits until every earlier one is written.
+type Client = Option<SocketAddr>;
+
+fn client(request: &Request) -> Client {
+    request.remote_addr().copied()
+}
+
 /// The commands waiting for the worker, in the order they came.
 #[derive(Default)]
 struct Queue {
@@ -567,8 +590,26 @@ struct Queue {
 #[derive(Default)]
 struct QueueState {
     jobs: VecDeque<Job>,
+    /// A command runs now.
     running: bool,
+    /// Whose reply the worker computes or writes now.
+    answering: Vec<Client>,
+    /// Requests sent behind one that is not answered yet (pipelining). The loop
+    /// takes each up once it can answer without waiting.
+    parked: VecDeque<Request>,
+    /// Times the worker woke the loop to look at `parked`.
+    wakes: usize,
     stopped: bool,
+    /// Threads of the panel that ended, and whether one panicked.
+    ended: usize,
+    panicked: bool,
+}
+
+impl QueueState {
+    /// Whether an earlier request of `client` waits for the worker's answer.
+    fn owes(&self, client: Client) -> bool {
+        self.answering.contains(&client) || self.jobs.iter().any(|j| j.client() == client)
+    }
 }
 
 impl Queue {
@@ -578,6 +619,29 @@ impl Queue {
 
     fn wait<'a>(&self, state: MutexGuard<'a, QueueState>) -> MutexGuard<'a, QueueState> {
         self.changed.wait(state).unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next request the loop can answer at once: every earlier one of its
+    /// connection has its reply. `None` when the panel ends.
+    fn receive(&self, server: &Server) -> Option<Request> {
+        loop {
+            let mut state = self.lock();
+            if state.stopped {
+                return None;
+            }
+            let free = (state.parked.iter()).position(|r| !state.owes(client(r)));
+            if let Some(request) = free.and_then(|i| state.parked.remove(i)) {
+                return Some(request);
+            }
+            drop(state);
+            let received = server.recv();
+            let mut state = self.lock();
+            match received {
+                Ok(request) => state.parked.push_back(request),
+                Err(_) if state.wakes > 0 => state.wakes -= 1,
+                Err(_) => return None,
+            }
+        }
     }
 
     /// Nothing runs and nothing waits. Only the loop adds work, so on the loop
@@ -618,6 +682,7 @@ impl Queue {
             }
             if let Some(job) = state.jobs.pop_front() {
                 state.running = true;
+                state.answering = vec![job.client()];
                 self.changed.notify_all();
                 return Some(job);
             }
@@ -626,11 +691,18 @@ impl Queue {
     }
 
     /// Run the jobs one after another until [`Queue::stop`].
-    fn work(&self, api: &Api) {
+    fn work(&self, server: &Server, api: &Api) {
         while let Some(job) = self.next() {
             let reply = api.run(job.work);
             self.lock().running = false;
+            self.changed.notify_all();
             respond(job.request, &reply, job.cookie.as_deref());
+            let mut state = self.lock();
+            let answered = std::mem::take(&mut state.answering);
+            if (state.parked.iter()).any(|r| answered.contains(&client(r))) {
+                state.wakes += 1;
+                server.unblock();
+            }
         }
     }
 
@@ -638,6 +710,31 @@ impl Queue {
     fn stop(&self) {
         self.lock().stopped = true;
         self.changed.notify_all();
+    }
+
+    /// A thread of the panel ended.
+    fn finished(&self, panicked: bool) {
+        let mut state = self.lock();
+        state.ended += 1;
+        state.panicked |= panicked;
+        self.changed.notify_all();
+    }
+
+    /// Wait for [`Queue::stop`] and then for the running command, however long it
+    /// takes, but not for ever for a client that does not read its reply.
+    fn wait_until_over(&self) -> Result<(), MusterError> {
+        let mut state = self.lock();
+        while !state.stopped || (state.running && !state.panicked) {
+            state = self.wait(state);
+        }
+        let writing = |state: &mut QueueState| state.ended < 2;
+        let (state, _) = (self.changed)
+            .wait_timeout_while(state, LAST_REPLIES, writing)
+            .unwrap_or_else(|e| e.into_inner());
+        if state.panicked {
+            return Err(MusterError::Operational("the panel crashed".into()));
+        }
+        Ok(())
     }
 }
 
